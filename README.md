@@ -30,7 +30,7 @@
 需要 Node.js 22+ 与 MySQL 8.0：
 
 ```sh
-git clone https://github.com/AbBossH/pingpang.git
+git clone https://github.com/jinyu918228/pingpang.git
 cd pingpang
 docker compose up -d db
 cp .env.example .env

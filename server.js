@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import pg from 'pg';
+import { createDatabasePool } from './database.js';
 import {
   QR_MIN,
   QR_MAX,
@@ -30,14 +30,14 @@ import {
   ratingGuide,
 } from './rules.js';
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = createDatabasePool();
 const derive = promisify(scrypt);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const sessionAge = 7 * 86400;
 const secure = process.env.COOKIE_SECURE === 'true' ? '; Secure' : '';
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
-const row = async (db, sql, args = []) => (await db.query(sql, args)).rows[0];
-const rows = async (db, sql, args = []) => (await db.query(sql, args)).rows;
+const rows = async (db, sql, args = []) => (await db.execute(sql, args))[0];
+const row = async (db, sql, args = []) => (await rows(db, sql, args))[0];
 
 const clean = (value, label, max = 100) => {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > max) fail(400, `请输入有效的${label}`);
@@ -82,14 +82,14 @@ function application(data) {
 }
 
 async function transaction(run) {
-  const db = await pool.connect();
+  const db = await pool.getConnection();
   try {
-    await db.query('BEGIN');
+    await db.beginTransaction();
     const result = await run(db);
-    await db.query('COMMIT');
+    await db.commit();
     return result;
   } catch (error) {
-    await db.query('ROLLBACK');
+    await db.rollback();
     throw error;
   } finally {
     db.release();
@@ -116,7 +116,7 @@ async function body(req) {
 
 async function issueSession(req, res, playerId) {
   const token = randomBytes(32).toString('hex');
-  await pool.query('INSERT INTO sessions VALUES ($1,$2,now() + make_interval(secs => $3))', [digest(token), playerId, sessionAge]);
+  await pool.execute('INSERT INTO sessions VALUES (?,?,DATE_ADD(NOW(3), INTERVAL ? SECOND))', [digest(token), playerId, sessionAge]);
   if (req.headers['x-club-client'] === 'miniprogram') return { ok: true, sessionToken: token };
   res.setHeader('Set-Cookie', `club_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${sessionAge}${secure}`);
   return { ok: true };
@@ -127,11 +127,10 @@ const isPlatformAdmin = me => Boolean(me && (me.admin || me.role === 'platform_a
 async function canOrganizeEvent(db, me, clubId) {
   if (!me) return false;
   if (isPlatformAdmin(me) || me.role === 'city_partner') return true;
-  if (me.role !== 'club_admin' && !clubId) return false;
   if (!clubId) return false;
-  const club = await row(db, 'SELECT id, owner_id FROM clubs WHERE id=$1', [clubId]);
+  const club = await row(db, 'SELECT id, owner_id FROM clubs WHERE id=?', [clubId]);
   if (!club) return false;
-  return club.owner_id === me.id || me.club_id === club.id;
+  return club.owner_id === me.id || (me.role === 'club_admin' && me.club_id === club.id);
 }
 
 async function getActiveSeason(db) {
@@ -143,10 +142,10 @@ async function getActiveSeason(db) {
 
 async function getPlayerGraduations(db, playerId = null) {
   const args = playerId ? [playerId] : [];
-  const where = playerId ? 'AND q.player_id=$1' : '';
+  const where = playerId ? 'AND q.player_id=?' : '';
   const list = await rows(
     db,
-    `SELECT q.player_id, q.track, count(*)::int AS titles
+    `SELECT q.player_id, q.track, count(*) AS titles
      FROM qp_awards q
      JOIN events e ON e.id = q.event_id
      WHERE q.placement = 'champion' AND e.tier IN ('T2','T3','T4','T5') ${where}
@@ -174,8 +173,8 @@ async function loadClubsWithScores(db, filters = {}) {
   const eventStats = await rows(
     db,
     `SELECT e.club_id,
-            count(DISTINCT e.id) FILTER (WHERE e.tier <> 'T0')::int AS hosted_events,
-            count(r.player_id) FILTER (WHERE e.tier <> 'T0')::int AS completed_entries
+            count(DISTINCT CASE WHEN e.tier <> 'T0' THEN e.id END) AS hosted_events,
+            count(CASE WHEN e.tier <> 'T0' THEN r.player_id END) AS completed_entries
      FROM events e
      LEFT JOIN registrations r ON r.event_id = e.id
      WHERE e.club_id IS NOT NULL
@@ -183,7 +182,7 @@ async function loadClubsWithScores(db, filters = {}) {
   );
   const crossRows = await rows(
     db,
-    `SELECT pa.club_id AS ca, pb.club_id AS cb, count(*)::int AS total
+    `SELECT pa.club_id AS ca, pb.club_id AS cb, count(*) AS total
      FROM matches m
      JOIN players pa ON pa.id = m.a
      JOIN players pb ON pb.id = m.b
@@ -250,13 +249,13 @@ async function syncClubStars(db, clubIds) {
   for (const cid of clubIds) {
     const club = byId.get(cid);
     if (club) {
-      await db.query('UPDATE clubs SET star_level=$2 WHERE id=$1', [cid, club.starLevel]);
+      await db.execute('UPDATE clubs SET star_level=? WHERE id=?', [club.starLevel, cid]);
     }
   }
 }
 
 async function settleMatch(db, match) {
-  const event = await row(db, 'SELECT id, tier, best_of FROM events WHERE id=$1', [match.event_id]);
+  const event = await row(db, 'SELECT id, tier, best_of FROM events WHERE id=?', [match.event_id]);
   const tierMeta = eventTiers[event?.tier ?? 'T1'] ?? eventTiers.T1;
   const bestOf = event?.best_of ?? 3;
   const winSide = winner(match.games, bestOf);
@@ -268,7 +267,7 @@ async function settleMatch(db, match) {
   // Lock both players in deterministic id order to prevent deadlocks
   const pRows = await rows(
     db,
-    'SELECT id, rating, rd, peak_rating_12m, last_match_at FROM players WHERE id IN ($1,$2) ORDER BY id FOR UPDATE',
+    'SELECT id, rating, rd, peak_rating_12m, last_match_at FROM players WHERE id IN (?,?) ORDER BY id FOR UPDATE',
     [Math.min(winningId, losingId), Math.max(winningId, losingId)]
   );
   const winPlayer = pRows.find(p => p.id === winningId);
@@ -278,13 +277,13 @@ async function settleMatch(db, match) {
   const refTime = match.confirmed_at ?? new Date();
   const priorRes = await row(
     db,
-    `SELECT count(*)::int AS cnt
+    `SELECT count(*) AS cnt
      FROM matches
      WHERE status='confirmed'
-       AND confirmed_order < $3
-       AND COALESCE(confirmed_at, starts_at) >= ($4::timestamptz - interval '30 days')
-       AND ((a=$1 AND b=$2) OR (a=$2 AND b=$1))`,
-    [winningId, losingId, match.confirmed_order, refTime]
+       AND confirmed_order < ?
+       AND COALESCE(confirmed_at, starts_at) >= DATE_SUB(CAST(? AS DATETIME(3)), INTERVAL 30 DAY)
+       AND ((a=? AND b=?) OR (a=? AND b=?))`,
+    [match.confirmed_order, refTime, winningId, losingId, losingId, winningId]
   );
   const repeatFactor = repeatDecayFactor(priorRes?.cnt ?? 0);
 
@@ -297,9 +296,9 @@ async function settleMatch(db, match) {
     bestOf,
   });
 
-  await db.query(
+  await db.execute(
     `INSERT INTO rating_ledger (match_id, player_id, before_rating, after_rating, before_rd, after_rd, qr_weight, repeat_factor)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8),($1,$9,$10,$11,$12,$13,$7,$8)`,
+     VALUES (?,?,?,?,?,?,?,?),(?,?,?,?,?,?,?,?)`,
     [
       match.id,
       winningId,
@@ -309,40 +308,48 @@ async function settleMatch(db, match) {
       settled.winnerRdAfter,
       tierMeta.qrWeight,
       repeatFactor,
+      match.id,
       losingId,
       settled.loserBefore,
       settled.loserAfter,
       settled.loserRdBefore,
       settled.loserRdAfter,
+      tierMeta.qrWeight,
+      repeatFactor,
     ]
   );
 
-  await db.query(
+  await db.execute(
     `UPDATE players
-     SET rating = CASE WHEN id=$1 THEN $3::integer ELSE $4::integer END,
-         rd = CASE WHEN id=$1 THEN $5::integer ELSE $6::integer END,
-         peak_rating_12m = GREATEST(peak_rating_12m, CASE WHEN id=$1 THEN $3::integer ELSE $4::integer END),
-         last_match_at = $7
-     WHERE id IN ($1,$2)`,
+     SET rating = CASE WHEN id=? THEN ? ELSE ? END,
+         rd = CASE WHEN id=? THEN ? ELSE ? END,
+         peak_rating_12m = GREATEST(peak_rating_12m, CASE WHEN id=? THEN ? ELSE ? END),
+         last_match_at = ?
+     WHERE id IN (?,?)`,
     [
       winningId,
-      losingId,
       settled.winnerAfter,
       settled.loserAfter,
+      winningId,
       settled.winnerRdAfter,
       settled.loserRdAfter,
+      winningId,
+      settled.winnerAfter,
+      settled.loserAfter,
       refTime,
+      winningId,
+      losingId,
     ]
   );
 
   // Dual-ledger coupling ("一赛双算"): if part of a team match, update team wins & team_elo
   if (match.team_match_id) {
-    const tm = await row(db, 'SELECT * FROM team_matches WHERE id=$1 FOR UPDATE', [match.team_match_id]);
+    const tm = await row(db, 'SELECT * FROM team_matches WHERE id=? FOR UPDATE', [match.team_match_id]);
     if (tm) {
       const rubbers = await rows(
         db,
-        `SELECT m.id, m.games FROM matches m WHERE m.team_match_id=$1 AND m.status='confirmed' ORDER BY m.rubber_no, m.id`,
-        [tm.id]
+        `SELECT m.id, m.games FROM matches m WHERE m.team_match_id=? AND m.status='confirmed' AND m.confirmed_order <= ? ORDER BY m.rubber_no, m.id`,
+        [tm.id, match.confirmed_order]
       );
       let aWins = 0;
       let bWins = 0;
@@ -355,7 +362,7 @@ async function settleMatch(db, match) {
       if (tm.status === 'scheduled' && (aWins >= majority || bWins >= majority)) {
         const clubRows = await rows(
           db,
-          'SELECT id, team_elo FROM clubs WHERE id IN ($1,$2) ORDER BY id FOR UPDATE',
+          'SELECT id, team_elo FROM clubs WHERE id IN (?,?) ORDER BY id FOR UPDATE',
           [Math.min(tm.club_a_id, tm.club_b_id), Math.max(tm.club_a_id, tm.club_b_id)]
         );
         const clubA = clubRows.find(c => c.id === tm.club_a_id);
@@ -367,23 +374,18 @@ async function settleMatch(db, match) {
         const aAfter = aWonTeam ? clubA.team_elo + delta : clubA.team_elo - delta;
         const bAfter = aWonTeam ? clubB.team_elo - delta : clubB.team_elo + delta;
 
-        await db.query('UPDATE clubs SET team_elo = CASE WHEN id=$1 THEN $3::integer ELSE $4::integer END WHERE id IN ($1,$2)', [
-          tm.club_a_id,
-          tm.club_b_id,
-          aAfter,
-          bAfter,
-        ]);
-        await db.query(
+        await db.execute('UPDATE clubs SET team_elo = CASE WHEN id=? THEN ? ELSE ? END WHERE id IN (?,?)', [tm.club_a_id, aAfter, bAfter, tm.club_a_id, tm.club_b_id]);
+        await db.execute(
           `UPDATE team_matches
-           SET club_a_wins=$2, club_b_wins=$3, winner_club_id=$4,
-               club_a_elo_before=$5, club_a_elo_after=$6,
-               club_b_elo_before=$7, club_b_elo_after=$8,
-               status='confirmed', confirmed_at=$9
-           WHERE id=$1`,
-          [tm.id, aWins, bWins, winnerClub.id, clubA.team_elo, aAfter, clubB.team_elo, bAfter, refTime]
+           SET club_a_wins=?, club_b_wins=?, winner_club_id=?,
+               club_a_elo_before=?, club_a_elo_after=?,
+               club_b_elo_before=?, club_b_elo_after=?,
+               status='confirmed', confirmed_at=?
+           WHERE id=?`,
+          [aWins, bWins, winnerClub.id, clubA.team_elo, aAfter, clubB.team_elo, bAfter, refTime, tm.id]
         );
       } else {
-        await db.query('UPDATE team_matches SET club_a_wins=$2, club_b_wins=$3 WHERE id=$1', [tm.id, aWins, bWins]);
+        await db.execute('UPDATE team_matches SET club_a_wins=?, club_b_wins=? WHERE id=?', [aWins, bWins, tm.id]);
       }
     }
   }
@@ -396,49 +398,47 @@ async function recomputeFromOrder(db, fromOrder) {
     `SELECT min(tm.confirmed_at) AS min_at
      FROM matches m
      JOIN team_matches tm ON tm.id = m.team_match_id
-     WHERE m.confirmed_order >= $1 AND tm.status = 'confirmed'`,
+     WHERE m.confirmed_order >= ? AND tm.status = 'confirmed'`,
     [fromOrder]
   );
   if (affectedTm?.min_at) {
     const tmsToRevert = await rows(
       db,
-      `SELECT * FROM team_matches WHERE status='confirmed' AND confirmed_at >= $1 ORDER BY confirmed_at DESC, id DESC FOR UPDATE`,
+      `SELECT * FROM team_matches WHERE status='confirmed' AND confirmed_at >= ? ORDER BY confirmed_at DESC, id DESC FOR UPDATE`,
       [affectedTm.min_at]
     );
     for (const tm of tmsToRevert) {
-      await db.query('UPDATE clubs SET team_elo=$2 WHERE id=$1', [tm.club_a_id, tm.club_a_elo_before]);
-      await db.query('UPDATE clubs SET team_elo=$2 WHERE id=$1', [tm.club_b_id, tm.club_b_elo_before]);
-      await db.query(
+      await db.execute('UPDATE clubs SET team_elo=? WHERE id=?', [tm.club_a_elo_before, tm.club_a_id]);
+      await db.execute('UPDATE clubs SET team_elo=? WHERE id=?', [tm.club_b_elo_before, tm.club_b_id]);
+      await db.execute(
         `UPDATE team_matches
          SET status='scheduled', winner_club_id=NULL, club_a_wins=0, club_b_wins=0,
              club_a_elo_before=NULL, club_a_elo_after=NULL,
              club_b_elo_before=NULL, club_b_elo_after=NULL, confirmed_at=NULL
-         WHERE id=$1`,
+         WHERE id=?`,
         [tm.id]
       );
     }
   }
 
   // Restore rating & RD from earliest affected ledger entry
-  await db.query(
+  await db.execute(
     `UPDATE players p
-     SET rating = x.before_rating,
-         rd = x.before_rd
-     FROM (
-       SELECT DISTINCT ON (l.player_id) l.player_id, l.before_rating, l.before_rd
+     JOIN (
+       SELECT l.player_id, l.before_rating, l.before_rd,
+              ROW_NUMBER() OVER (PARTITION BY l.player_id ORDER BY m.confirmed_order) AS position_no
        FROM rating_ledger l
        JOIN matches m ON m.id = l.match_id
-       WHERE m.confirmed_order >= $1
-       ORDER BY l.player_id, m.confirmed_order
-     ) x
-     WHERE p.id = x.player_id`,
+       WHERE m.confirmed_order >= ?
+     ) x ON x.player_id = p.id AND x.position_no = 1
+     SET p.rating = x.before_rating, p.rd = x.before_rd`,
     [fromOrder]
   );
 
-  await db.query('DELETE FROM rating_ledger l USING matches m WHERE l.match_id=m.id AND m.confirmed_order >= $1', [fromOrder]);
+  await db.execute('DELETE l FROM rating_ledger l JOIN matches m ON l.match_id=m.id WHERE m.confirmed_order >= ?', [fromOrder]);
 
   // Reset peak_rating_12m to max historical remaining rating before replay
-  await db.query(
+  await db.execute(
     `UPDATE players p
      SET peak_rating_12m = GREATEST(p.rating, COALESCE((
        SELECT max(GREATEST(l.before_rating, l.after_rating)) FROM rating_ledger l WHERE l.player_id = p.id
@@ -447,7 +447,7 @@ async function recomputeFromOrder(db, fromOrder) {
 
   const replayMatches = await rows(
     db,
-    'SELECT * FROM matches WHERE confirmed_order >= $1 ORDER BY confirmed_order',
+    'SELECT * FROM matches WHERE confirmed_order >= ? ORDER BY confirmed_order',
     [fromOrder]
   );
   for (const next of replayMatches) {
@@ -463,7 +463,7 @@ async function computePlayerCard(db, playerId) {
             c.name AS club_name, c.star_level AS club_star
      FROM players p
      LEFT JOIN clubs c ON c.id = p.club_id
-     WHERE p.id=$1`,
+     WHERE p.id=?`,
     [playerId]
   );
   if (!player) return null;
@@ -483,9 +483,9 @@ async function computePlayerCard(db, playerId) {
      JOIN rating_ledger lb ON lb.match_id = m.id AND lb.player_id = m.b
      JOIN players pa ON pa.id = m.a
      JOIN players pb ON pb.id = m.b
-     WHERE m.status = 'confirmed' AND (m.a = $1 OR m.b = $1)
+     WHERE m.status = 'confirmed' AND (m.a = ? OR m.b = ?)
      ORDER BY m.confirmed_order ASC`,
-    [playerId]
+    [playerId, playerId]
   );
 
   let wins = 0;
@@ -517,7 +517,7 @@ async function computePlayerCard(db, playerId) {
         `SELECT q.*, e.title AS event_title, e.tier
          FROM qp_awards q
          JOIN events e ON e.id = q.event_id
-         WHERE q.player_id=$1 AND q.season_id=$2
+         WHERE q.player_id=? AND q.season_id=?
          ORDER BY q.points DESC`,
         [playerId, season.id]
       )
@@ -556,7 +556,7 @@ async function api(req, res, path, urlObj) {
          FROM sessions s
          JOIN players p ON p.id = s.player_id
          LEFT JOIN clubs c ON c.id = p.club_id
-         WHERE s.token_hash=$1 AND s.expires_at>now()`,
+         WHERE s.token_hash=? AND s.expires_at>NOW(3)`,
         [digest(token)]
       )
     : null;
@@ -628,10 +628,10 @@ async function api(req, res, path, urlObj) {
       const cities = await rows(
         pool,
         `SELECT p.city,
-                count(DISTINCT p.id)::int AS players,
-                round(avg(p.rating))::int AS avg_qr,
-                round(avg(p.rd))::int AS avg_rd,
-                count(DISTINCT m.id)::int AS confirmed_matches
+                count(DISTINCT p.id) AS players,
+                CAST(ROUND(AVG(p.rating)) AS SIGNED) AS avg_qr,
+                CAST(ROUND(AVG(p.rd)) AS SIGNED) AS avg_rd,
+                count(DISTINCT m.id) AS confirmed_matches
          FROM players p
          LEFT JOIN rating_ledger l ON l.player_id = p.id
          LEFT JOIN matches m ON m.id = l.match_id AND m.status = 'confirmed'
@@ -681,14 +681,12 @@ async function api(req, res, path, urlObj) {
         pool,
         `SELECT e.*, c.name AS club_name, c.star_level AS club_star, c.org_type AS club_type,
                 s.name AS season_name,
-                count(DISTINCT r.player_id)::int AS enrolled,
-                coalesce(bool_or(r.player_id=$1), false) AS joined,
-                (SELECT count(*)::int FROM qp_awards q WHERE q.event_id = e.id) AS qp_awarded_count
+                (SELECT COUNT(*) FROM registrations r WHERE r.event_id=e.id) AS enrolled,
+                EXISTS (SELECT 1 FROM registrations r WHERE r.event_id=e.id AND r.player_id=?) AS joined,
+                (SELECT count(*) FROM qp_awards q WHERE q.event_id = e.id) AS qp_awarded_count
          FROM events e
          LEFT JOIN clubs c ON c.id = e.club_id
          LEFT JOIN seasons s ON s.id = e.season_id
-         LEFT JOIN registrations r ON r.event_id = e.id
-         GROUP BY e.id, c.id, s.id
          ORDER BY e.starts_at DESC, e.id DESC`,
         [me?.id ?? null]
       );
@@ -697,6 +695,7 @@ async function api(req, res, path, urlObj) {
         const elig = me ? checkDivisionEligibility(event.division, me, graduated) : { eligible: null, entryRating: null, reason: null };
         return {
           ...event,
+          joined: Boolean(event.joined),
           tierMeta,
           entryRating: elig.entryRating,
           eligible: elig.eligible,
@@ -715,19 +714,24 @@ async function api(req, res, path, urlObj) {
         pool,
         `SELECT p.id, p.nickname, p.rating, p.rd, p.peak_rating_12m, p.rating_floor,
                 p.city, p.gender, p.last_match_at, p.club_id, c.name AS club_name,
-                count(*)::int AS played,
-                greatest(max(l.before_rating), max(l.after_rating))::int AS peak,
-                count(*) FILTER (WHERE (m.a=p.id AND results.a_wins >= results.needed) OR (m.b=p.id AND results.a_wins < results.needed))::int AS wins
+                count(*) AS played,
+                greatest(max(l.before_rating), max(l.after_rating)) AS peak,
+                COUNT(CASE WHEN (m.a=p.id AND results.a_wins >= CEIL(e.best_of / 2))
+                             OR (m.b=p.id AND results.a_wins < CEIL(e.best_of / 2)) THEN 1 END) AS wins
          FROM players p
          JOIN rating_ledger l ON l.player_id = p.id
          JOIN matches m ON m.id = l.match_id
          JOIN events e ON e.id = m.event_id
          LEFT JOIN clubs c ON c.id = p.club_id
-         CROSS JOIN LATERAL (
-           SELECT count(*) FILTER (WHERE (g->>0)::int > (g->>1)::int) AS a_wins,
-                  ceil(e.best_of::numeric / 2)::int AS needed
-           FROM jsonb_array_elements(m.games) AS games(g)
-         ) results
+         JOIN (
+           SELECT played_match.id, COUNT(CASE WHEN game.a_score > game.b_score THEN 1 END) AS a_wins
+           FROM matches played_match
+           JOIN JSON_TABLE(played_match.games, '$[*]' COLUMNS (
+             a_score INT PATH '$[0]', b_score INT PATH '$[1]'
+           )) AS game ON TRUE
+           WHERE played_match.status = 'confirmed'
+           GROUP BY played_match.id
+         ) results ON results.id = m.id
          WHERE m.status = 'confirmed'
          GROUP BY p.id, c.name
          ORDER BY p.rating DESC, p.id`
@@ -773,7 +777,7 @@ async function api(req, res, path, urlObj) {
              FROM qp_awards q
              JOIN players p ON p.id = q.player_id
              LEFT JOIN clubs c ON c.id = p.club_id
-             WHERE q.season_id = $1`,
+             WHERE q.season_id = ?`,
             [season.id]
           )
         : [];
@@ -828,8 +832,8 @@ async function api(req, res, path, urlObj) {
       return rows(
         pool,
         `SELECT m.id, m.event_id, m.team_match_id, m.rubber_no, m.a, m.b, m.starts_at, m.venue, m.status, m.games,
-                CASE WHEN $2 OR $1 IN (m.a, m.b) THEN m.reporter END AS reporter,
-                CASE WHEN $2 OR $1 IN (m.a, m.b) THEN m.dispute END AS dispute,
+                CASE WHEN ? OR ? IN (m.a, m.b) THEN m.reporter END AS reporter,
+                CASE WHEN ? OR ? IN (m.a, m.b) THEN m.dispute END AS dispute,
                 a.nickname AS a_name, b.nickname AS b_name,
                 ca.name AS a_club, cb.name AS b_club,
                 e.title AS event_title, e.tier AS event_tier, e.best_of AS best_of,
@@ -846,7 +850,7 @@ async function api(req, res, path, urlObj) {
          LEFT JOIN rating_ledger lb ON lb.match_id = m.id AND lb.player_id = m.b
          WHERE m.status = 'confirmed' OR m.event_id IS NOT NULL
          ORDER BY m.starts_at DESC, m.id DESC`,
-        [me?.id ?? null, canSeePrivate]
+        [canSeePrivate, me?.id ?? null, canSeePrivate, me?.id ?? null]
       );
     }
 
@@ -867,7 +871,7 @@ async function api(req, res, path, urlObj) {
     if (roster) {
       if (!me) fail(401, '请先登录');
       const eventId = integer(roster[1]);
-      const ev = await row(pool, 'SELECT club_id FROM events WHERE id=$1', [eventId]);
+      const ev = await row(pool, 'SELECT club_id FROM events WHERE id=?', [eventId]);
       if (!ev) fail(404, '赛事不存在');
       if (!(await canOrganizeEvent(pool, me, ev.club_id))) fail(403, '需要赛事管理员权限');
       return rows(
@@ -876,7 +880,7 @@ async function api(req, res, path, urlObj) {
          FROM registrations r
          JOIN players p ON p.id = r.player_id
          LEFT JOIN clubs c ON c.id = p.club_id
-         WHERE r.event_id=$1
+         WHERE r.event_id=?
          ORDER BY p.rating DESC, p.id`,
         [eventId]
       );
@@ -889,8 +893,10 @@ async function api(req, res, path, urlObj) {
   const data = await body(req);
 
   if (path === '/api/auth/wechat') {
-    let openid = optionalClean(req.headers['x-wx-openid'], 128);
-    let unionid = optionalClean(req.headers['x-wx-unionid'], 128);
+    // Only a private CloudBase ingress can vouch for these headers.
+    const trustCloudIdentity = process.env.WECHAT_TRUST_CLOUD_IDENTITY === 'true';
+    let openid = trustCloudIdentity ? optionalClean(req.headers['x-wx-openid'], 128) : null;
+    let unionid = trustCloudIdentity ? optionalClean(req.headers['x-wx-unionid'], 128) : null;
     if (!openid) {
       const code = typeof data.code === 'string' ? data.code.trim() : '';
       if (process.env.WECHAT_APPID && process.env.WECHAT_SECRET && code) {
@@ -907,7 +913,8 @@ async function api(req, res, path, urlObj) {
         }
         openid = wxData.openid;
         unionid = unionid || optionalClean(wxData.unionid, 128);
-      } else if (!process.env.WECHAT_SECRET && process.env.DEV_WECHAT_LOGIN === 'true') {
+      } else if (!process.env.WECHAT_SECRET && process.env.DEV_WECHAT_LOGIN === 'true'
+        && process.env.HOST === '127.0.0.1' && process.env.COOKIE_SECURE !== 'true') {
         openid = optionalClean(data.dev_openid, 128) || (code ? `dev_wx_${digest(code).slice(0, 16)}` : null);
       }
     }
@@ -916,25 +923,24 @@ async function api(req, res, path, urlObj) {
     }
 
     let isNew = false;
-    let player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=$1', [openid]);
+    let player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=?', [openid]);
     if (!player) {
       isNew = true;
       const fallbackNick = optionalClean(data.nickname, 30) || `微信球友${randomBytes(2).toString('hex').toUpperCase()}`;
       try {
-        player = await row(
-          pool,
+        const [inserted] = await pool.execute(
           `INSERT INTO players(email,nickname,password_hash,wechat_openid,wechat_unionid,review_status,rating,initial_rating,peak_rating_12m,rd,gender,city)
-           VALUES (NULL,$1,NULL,$2,$3::text,'incomplete',1100,1100,1100,$4,'M','徐州市')
-           RETURNING *`,
+           VALUES (NULL,?,NULL,?,?,'incomplete',1100,1100,1100,?,'M','徐州市')`,
           [fallbackNick, openid, unionid, RD_INIT]
         );
+        player = { id: inserted.insertId, review_status: 'incomplete' };
       } catch (err) {
-        if (err.code !== '23505') throw err;
+        if (err.code !== 'ER_DUP_ENTRY') throw err;
         isNew = false;
-        player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=$1', [openid]);
+        player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=?', [openid]);
       }
     } else if (unionid && !player.wechat_unionid) {
-      await pool.query('UPDATE players SET wechat_unionid=$2 WHERE id=$1', [player.id, unionid]);
+      await pool.execute('UPDATE players SET wechat_unionid=? WHERE id=?', [unionid, player.id]);
     }
     const sessionRes = await issueSession(req, res, player.id);
     return { ...sessionRes, isNew, needsProfile: player.review_status === 'incomplete' };
@@ -948,8 +954,8 @@ async function api(req, res, path, urlObj) {
     }
     const isPhone = /^1[3-9]\d{9}$/.test(rawAccount);
     const candidates = isPhone
-      ? await rows(pool, 'SELECT * FROM players WHERE phone=$1 AND password_hash IS NOT NULL ORDER BY id DESC', [rawAccount])
-      : await rows(pool, 'SELECT * FROM players WHERE email=$1 AND password_hash IS NOT NULL', [rawAccount.toLowerCase()]);
+      ? await rows(pool, 'SELECT * FROM players WHERE phone=? AND password_hash IS NOT NULL ORDER BY id DESC', [rawAccount])
+      : await rows(pool, 'SELECT * FROM players WHERE email=? AND password_hash IS NOT NULL', [rawAccount.toLowerCase()]);
     let matched = null;
     for (const cand of candidates) {
       const [salt, hash] = cand.password_hash.split(':');
@@ -979,26 +985,38 @@ async function api(req, res, path, urlObj) {
     const nickname = clean(data.nickname, '昵称', 30);
     const details = application(data);
     if (email) {
-      if (await row(pool, 'SELECT id FROM players WHERE email=$1', [email])) fail(409, '邮箱已注册');
-    } else if (await row(pool, 'SELECT id FROM players WHERE phone=$1 AND password_hash IS NOT NULL', [details.phone])) {
+      if (await row(pool, 'SELECT id FROM players WHERE email=?', [email])) fail(409, '邮箱已注册');
+    } else if (await row(pool, 'SELECT id FROM players WHERE phone=? AND password_hash IS NOT NULL', [details.phone])) {
       fail(409, '该手机号已注册');
     }
     let clubId = null;
     if (data.club_id !== undefined && data.club_id !== null && data.club_id !== '') {
       clubId = integer(data.club_id, '俱乐部编号');
-      const clubExists = await row(pool, 'SELECT id FROM clubs WHERE id=$1', [clubId]);
+      const clubExists = await row(pool, 'SELECT id FROM clubs WHERE id=?', [clubId]);
       if (!clubExists) fail(400, '所选俱乐部不存在');
     }
     const salt = randomBytes(16).toString('hex');
     const hash = (await derive(password, salt, 64)).toString('hex');
-    const created = await row(
-      pool,
+    const [created] = await pool.execute(
       `INSERT INTO players(email,nickname,password_hash,real_name,phone,initial_rating,rating,peak_rating_12m,rd,gender,city,club_id,club_bound_at)
-       VALUES ($1::text,$2,$3,$4,$5,$6,$6,$6,$7,$8,$9,$10::integer,$11)
-       RETURNING id`,
-      [email, nickname, `${salt}:${hash}`, details.name, details.phone, details.points, RD_INIT, details.gender, details.city, clubId, clubId ? new Date() : null]
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [
+        email,
+        nickname,
+        `${salt}:${hash}`,
+        details.name,
+        details.phone,
+        details.points,
+        details.points,
+        details.points,
+        RD_INIT,
+        details.gender,
+        details.city,
+        clubId,
+        clubId ? new Date() : null,
+      ]
     );
-    return issueSession(req, res, created.id);
+    return issueSession(req, res, created.insertId);
   }
 
   if (!me) fail(401, '请先登录');
@@ -1032,7 +1050,7 @@ async function api(req, res, path, urlObj) {
   }
 
   if (path === '/api/logout') {
-    await pool.query('DELETE FROM sessions WHERE token_hash=$1', [digest(token)]);
+    await pool.execute('DELETE FROM sessions WHERE token_hash=?', [digest(token)]);
     res.setHeader('Set-Cookie', `club_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`);
     return { ok: true };
   }
@@ -1040,13 +1058,13 @@ async function api(req, res, path, urlObj) {
   if (path === '/api/profile') {
     const nickname = clean(data.nickname, '昵称', 30);
     const city = optionalClean(data.city, 40) ?? me.city;
-    await pool.query('UPDATE players SET nickname=$1, city=$2 WHERE id=$3', [nickname, city, me.id]);
+    await pool.execute('UPDATE players SET nickname=?, city=? WHERE id=?', [nickname, city, me.id]);
     return { ok: true };
   }
 
   if (path === '/api/me/club') {
     const clubId = integer(data.club_id, '俱乐部编号');
-    const club = await row(pool, 'SELECT id, name FROM clubs WHERE id=$1', [clubId]);
+    const club = await row(pool, 'SELECT id, name FROM clubs WHERE id=?', [clubId]);
     if (!club) fail(404, '俱乐部不存在');
     if (me.club_id === clubId) return { ok: true, club_id: clubId };
     if (me.club_id && me.club_bound_at) {
@@ -1056,7 +1074,7 @@ async function api(req, res, path, urlObj) {
         fail(409, `季度转会窗未开启：主战俱乐部绑定满 ${TRANSFER_COOLDOWN_DAYS} 天后方可变更（还剩 ${remain} 天）`);
       }
     }
-    await pool.query('UPDATE players SET club_id=$1, club_bound_at=now() WHERE id=$2', [clubId, me.id]);
+    await pool.execute('UPDATE players SET club_id=?, club_bound_at=NOW(3) WHERE id=?', [clubId, me.id]);
     return { ok: true, club_id: clubId };
   }
 
@@ -1066,31 +1084,44 @@ async function api(req, res, path, urlObj) {
     let clubId = null;
     if (data.club_id !== undefined && data.club_id !== null && data.club_id !== '') {
       clubId = integer(data.club_id, '俱乐部编号');
-      const clubExists = await row(pool, 'SELECT id FROM clubs WHERE id=$1', [clubId]);
+      const clubExists = await row(pool, 'SELECT id FROM clubs WHERE id=?', [clubId]);
       if (!clubExists) fail(400, '所选俱乐部不存在');
     }
-    const updated = await row(
-      pool,
+    const [updated] = await pool.execute(
       `UPDATE players
-       SET nickname = COALESCE($7::text, nickname),
-           real_name=$2,
-           phone=$3,
-           gender=$5,
-           city=$6,
-           club_id = CASE WHEN club_id IS NULL AND $8::integer IS NOT NULL THEN $8::integer ELSE club_id END,
-           club_bound_at = CASE WHEN club_id IS NULL AND $8::integer IS NOT NULL THEN now() ELSE club_bound_at END,
-           initial_rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=$1) THEN initial_rating ELSE $4 END,
-           rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=$1) THEN rating ELSE $4 END,
-           peak_rating_12m=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=$1) THEN peak_rating_12m ELSE $4 END,
+       SET nickname = COALESCE(?, nickname),
+           real_name=?,
+           phone=?,
+           gender=?,
+           city=?,
+           club_bound_at = CASE WHEN club_id IS NULL AND ? IS NOT NULL THEN NOW(3) ELSE club_bound_at END,
+           club_id = COALESCE(club_id, ?),
+           initial_rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN initial_rating ELSE ? END,
+           rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN rating ELSE ? END,
+           peak_rating_12m=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN peak_rating_12m ELSE ? END,
            review_status='pending',
            review_reason=NULL,
            reviewed_at=NULL,
            reviewed_by=NULL
-       WHERE id=$1 AND review_status IN ('incomplete','rejected')
-       RETURNING id`,
-      [me.id, details.name, details.phone, details.points, details.gender, details.city, nickname, clubId]
+       WHERE id=? AND review_status IN ('incomplete','rejected')`,
+      [
+        nickname,
+        details.name,
+        details.phone,
+        details.gender,
+        details.city,
+        clubId,
+        clubId,
+        me.id,
+        details.points,
+        me.id,
+        details.points,
+        me.id,
+        details.points,
+        me.id,
+      ]
     );
-    if (!updated) fail(409, '当前状态无法修改申请，如需改昵称或城市请在个人资料修改');
+    if (!updated.affectedRows) fail(409, '当前状态无法修改申请，如需改昵称或城市请在个人资料修改');
     return { ok: true };
   }
 
@@ -1107,21 +1138,19 @@ async function api(req, res, path, urlObj) {
       if (!Number.isInteger(ov) || ov < QR_MIN || ov > QR_MAX) fail(400, `校准起点分需在 ${QR_MIN}–${QR_MAX} 之间`);
       overrideRating = ov;
     }
-    const updated = await row(
-      pool,
+    const [updated] = await pool.execute(
       `UPDATE players
-       SET review_status=$2,
-           review_reason=$3,
-           reviewed_by=$4,
-           reviewed_at=now(),
-           rating = COALESCE($5::integer, rating),
-           initial_rating = COALESCE($5::integer, initial_rating),
-           peak_rating_12m = COALESCE($5::integer, peak_rating_12m)
-       WHERE id=$1 AND review_status='pending'
-       RETURNING id`,
-      [targetId, approved ? 'approved' : 'rejected', reason, me.id, overrideRating]
+       SET review_status=?,
+           review_reason=?,
+           reviewed_by=?,
+           reviewed_at=NOW(3),
+           rating = COALESCE(?, rating),
+           initial_rating = COALESCE(?, initial_rating),
+           peak_rating_12m = COALESCE(?, peak_rating_12m)
+       WHERE id=? AND review_status='pending'`,
+      [approved ? 'approved' : 'rejected', reason, me.id, overrideRating, overrideRating, overrideRating, targetId]
     );
-    if (!updated) fail(409, '申请已处理或不存在');
+    if (!updated.affectedRows) fail(409, '申请已处理或不存在');
     return { ok: true };
   }
 
@@ -1136,18 +1165,17 @@ async function api(req, res, path, urlObj) {
     const tableCount = nonNegInt(data.table_count, orgType === 'venue' ? 4 : 0);
 
     return transaction(async db => {
-      const created = await row(
-        db,
+      const [inserted] = await db.execute(
         `INSERT INTO clubs (name, org_type, province, city, district, address, table_count, owner_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-         RETURNING *`,
+         VALUES (?,?,?,?,?,?,?,?)`,
         [name, orgType, province, city, district, address, tableCount, me.id]
       );
+      const created = await row(db, 'SELECT * FROM clubs WHERE id=?', [inserted.insertId]);
       if (me.role === 'player' && !me.admin) {
-        await db.query("UPDATE players SET role='club_admin' WHERE id=$1", [me.id]);
+        await db.execute("UPDATE players SET role='club_admin' WHERE id=?", [me.id]);
       }
       if (!me.club_id) {
-        await db.query('UPDATE players SET club_id=$1, club_bound_at=now() WHERE id=$2', [created.id, me.id]);
+        await db.execute('UPDATE players SET club_id=?, club_bound_at=NOW(3) WHERE id=?', [created.id, me.id]);
       }
       return created;
     });
@@ -1163,19 +1191,19 @@ async function api(req, res, path, urlObj) {
     const suspendDays = nonNegInt(data.suspend_days, 30);
 
     return transaction(async db => {
-      const club = await row(db, 'SELECT * FROM clubs WHERE id=$1 FOR UPDATE', [clubId]);
+      const club = await row(db, 'SELECT * FROM clubs WHERE id=? FOR UPDATE', [clubId]);
       if (!club) fail(404, '俱乐部不存在');
-      await db.query(
-        'INSERT INTO club_penalties (club_id, admin_id, reason, penalty_points, star_deduction, suspend_days) VALUES ($1,$2,$3,$4,$5,$6)',
+      await db.execute(
+        'INSERT INTO club_penalties (club_id, admin_id, reason, penalty_points, star_deduction, suspend_days) VALUES (?,?,?,?,?,?)',
         [clubId, me.id, reason, penaltyPoints, starDeduction, suspendDays]
       );
-      await db.query(
+      await db.execute(
         `UPDATE clubs
-         SET penalty_points = penalty_points + $2,
-             star_deduction = star_deduction + $3,
-             suspended_until = CASE WHEN $4::integer > 0 THEN GREATEST(COALESCE(suspended_until, now()), now()) + make_interval(days => $4::integer) ELSE suspended_until END
-         WHERE id=$1`,
-        [clubId, penaltyPoints, starDeduction, suspendDays]
+         SET penalty_points = penalty_points + ?,
+             star_deduction = star_deduction + ?,
+             suspended_until = CASE WHEN ? > 0 THEN DATE_ADD(GREATEST(COALESCE(suspended_until, NOW(3)), NOW(3)), INTERVAL ? DAY) ELSE suspended_until END
+         WHERE id=?`,
+        [penaltyPoints, starDeduction, suspendDays, suspendDays, clubId]
       );
       await syncClubStars(db, [clubId]);
       return { ok: true };
@@ -1199,7 +1227,6 @@ async function api(req, res, path, urlObj) {
     const format = data.format === 'team' ? 'team' : 'singles';
     const bestOf = Number(data.best_of) === 5 ? 5 : 3;
     const feeYuan = nonNegInt(data.fee_yuan, 0);
-    const insuranceYuan = nonNegInt(data.insurance_yuan, tierMeta.requireInsurance ? 3 : 0);
     const rewardType = ['honor', 'supplies', 'tickets', 'sponsored_cash'].includes(data.reward_type)
       ? data.reward_type
       : 'supplies';
@@ -1237,18 +1264,13 @@ async function api(req, res, path, urlObj) {
         fail(400, '合规红线：T4/T5 现金奖金须由商业赞助方提供并填写赞助商名称');
       }
     }
-    if (tierMeta.requireInsurance && insuranceYuan < 1) {
-      fail(400, '安全红线：T1 及以上认证赛事必须包含单日赛事意外险（至少 1 元/人）');
-    }
 
     const season = await getActiveSeason(pool);
     const city = optionalClean(data.city, 40) ?? me.city ?? '徐州市';
-    const created = await row(
-      pool,
+    const [created] = await pool.execute(
       `INSERT INTO events(title, venue, starts_at, deadline, capacity, division, tier, format, best_of,
                           season_id, club_id, city, fee_yuan, insurance_yuan, reward_type, sponsor_name, cash_pool_yuan, team_rating_cap)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-       RETURNING id`,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         clean(data.title, '赛事名称'),
         clean(data.venue, '地点'),
@@ -1263,7 +1285,7 @@ async function api(req, res, path, urlObj) {
         clubId,
         city,
         feeYuan,
-        insuranceYuan,
+        0,
         rewardType,
         sponsorName,
         cashPoolYuan,
@@ -1271,7 +1293,7 @@ async function api(req, res, path, urlObj) {
       ]
     );
     if (clubId) await syncClubStars(pool, [clubId]);
-    return { ok: true, id: created.id };
+    return { ok: true, id: created.insertId };
   }
 
   const eventAction = path.match(/^\/api\/events\/(\d+)\/(join|leave|pair|auto-pair|award-qp|team-matches)$/);
@@ -1280,7 +1302,7 @@ async function api(req, res, path, urlObj) {
     const id = integer(rawId);
 
     return transaction(async db => {
-      const event = await row(db, 'SELECT * FROM events WHERE id=$1 FOR UPDATE', [id]);
+      const event = await row(db, 'SELECT * FROM events WHERE id=? FOR UPDATE', [id]);
       if (!event) fail(404, '赛事不存在');
       const tierMeta = eventTiers[event.tier] ?? eventTiers.T1;
       const closed = event.deadline <= new Date();
@@ -1293,18 +1315,18 @@ async function api(req, res, path, urlObj) {
         if (!closed) fail(409, '报名截止后才能安排对阵');
         const a = integer(data.a);
         const b = integer(data.b);
-        const roster = await rows(db, 'SELECT player_id FROM registrations WHERE event_id=$1 AND player_id IN ($2,$3)', [id, a, b]);
+        const roster = await rows(db, 'SELECT player_id FROM registrations WHERE event_id=? AND player_id IN (?,?)', [id, a, b]);
         if (roster.length !== 2) fail(400, '请选择两位不同的已报名选手');
         if (data.allow_rematch === false) {
           const existing = await row(
             db,
-            `SELECT id FROM matches WHERE event_id=$1 AND status <> 'void'
-             AND ((a=$2 AND b=$3) OR (a=$3 AND b=$2)) LIMIT 1`,
-            [id, a, b]
+            `SELECT id FROM matches WHERE event_id=? AND status <> 'void'
+             AND ((a=? AND b=?) OR (a=? AND b=?)) LIMIT 1`,
+            [id, a, b, b, a]
           );
           if (existing) fail(409, '这两位选手已有对阵，请返回刷新后确认是否再安排');
         }
-        await db.query("INSERT INTO matches(event_id,a,b,starts_at,venue,status) VALUES ($1,$2,$3,$4,$5,'scheduled')", [
+        await db.execute("INSERT INTO matches(event_id,a,b,starts_at,venue,status) VALUES (?,?,?,?,?,'scheduled')", [
           id,
           a,
           b,
@@ -1321,12 +1343,12 @@ async function api(req, res, path, urlObj) {
           `SELECT r.player_id, p.rating
            FROM registrations r
            JOIN players p ON p.id = r.player_id
-           WHERE r.event_id=$1
+           WHERE r.event_id=?
              AND NOT EXISTS (
-               SELECT 1 FROM matches m WHERE m.event_id=$1 AND m.status <> 'void' AND (m.a=r.player_id OR m.b=r.player_id)
+               SELECT 1 FROM matches m WHERE m.event_id=? AND m.status <> 'void' AND (m.a=r.player_id OR m.b=r.player_id)
              )
            ORDER BY p.rating DESC, r.player_id ASC`,
-          [id]
+          [id, id]
         );
         if (unpaired.length < 2) fail(409, '待排赛的已报名选手不足 2 人');
         const half = Math.floor(unpaired.length / 2);
@@ -1334,7 +1356,7 @@ async function api(req, res, path, urlObj) {
         for (let i = 0; i < half; i++) {
           const pA = unpaired[i];
           const pB = unpaired[i + half];
-          await db.query("INSERT INTO matches(event_id,a,b,starts_at,venue,status) VALUES ($1,$2,$3,$4,$5,'scheduled')", [
+          await db.execute("INSERT INTO matches(event_id,a,b,starts_at,venue,status) VALUES (?,?,?,?,?,'scheduled')", [
             id,
             pA.player_id,
             pB.player_id,
@@ -1366,7 +1388,7 @@ async function api(req, res, path, urlObj) {
           db,
           `SELECT r.player_id, p.rating, p.club_id
            FROM registrations r JOIN players p ON p.id = r.player_id
-           WHERE r.event_id = $1`,
+           WHERE r.event_id = ?`,
           [id]
         );
         const rosterMap = new Map(rosterRows.map(r => [r.player_id, r]));
@@ -1393,20 +1415,19 @@ async function api(req, res, path, urlObj) {
           }
         }
 
-        const tm = await row(
-          db,
-          'INSERT INTO team_matches (event_id, club_a_id, club_b_id, total_rubbers) VALUES ($1,$2,$3,$4) RETURNING *',
+        const [tm] = await db.execute(
+          'INSERT INTO team_matches (event_id, club_a_id, club_b_id, total_rubbers) VALUES (?,?,?,?)',
           [id, clubAId, clubBId, totalRubbers]
         );
         for (let idx = 0; idx < data.pairs.length; idx++) {
           const pair = data.pairs[idx];
-          await db.query(
+          await db.execute(
             `INSERT INTO matches (event_id, team_match_id, rubber_no, a, b, starts_at, venue, status)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,'scheduled')`,
-            [id, tm.id, idx + 1, integer(pair.a), integer(pair.b), event.starts_at, event.venue]
+             VALUES (?,?,?,?,?,?,?,'scheduled')`,
+            [id, tm.insertId, idx + 1, integer(pair.a), integer(pair.b), event.starts_at, event.venue]
           );
         }
-        return { ok: true, team_match_id: tm.id };
+        return { ok: true, team_match_id: tm.insertId };
       }
 
       if (action === 'award-qp') {
@@ -1420,15 +1441,14 @@ async function api(req, res, path, urlObj) {
           const playerId = integer(item.player_id, '选手编号');
           const placement = item.placement;
           if (!qpPlacements.some(p => p.code === placement)) fail(400, '名次档位无效');
-          const reg = await row(db, 'SELECT 1 FROM registrations WHERE event_id=$1 AND player_id=$2', [id, playerId]);
+          const reg = await row(db, 'SELECT 1 FROM registrations WHERE event_id=? AND player_id=?', [id, playerId]);
           if (!reg) fail(400, '仅可为本场已报名选手颁发赛季 QP');
           const pts = qpForPlacement(event.tier, placement);
-          await db.query(
+          await db.execute(
             `INSERT INTO qp_awards (season_id, event_id, player_id, track, placement, points)
-             VALUES ($1,$2,$3,$4,$5,$6)
-             ON CONFLICT (event_id, player_id)
-             DO UPDATE SET placement=EXCLUDED.placement, points=EXCLUDED.points, track=EXCLUDED.track`,
-            [seasonId, id, playerId, event.division, placement, pts]
+             VALUES (?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE placement=?, points=?, track=?`,
+            [seasonId, id, playerId, event.division, placement, pts, placement, pts, event.division]
           );
         }
         return { ok: true };
@@ -1437,32 +1457,32 @@ async function api(req, res, path, urlObj) {
       // join / leave
       if (closed) fail(409, '报名已截止');
       if (action === 'leave') {
-        await db.query('DELETE FROM registrations WHERE event_id=$1 AND player_id=$2', [id, me.id]);
+        await db.execute('DELETE FROM registrations WHERE event_id=? AND player_id=?', [id, me.id]);
         return { ok: true };
       }
 
       if (me.review_status !== 'approved') fail(403, '注册审核通过后才能报名');
       const state = await row(
         db,
-        'SELECT count(*)::int AS total, bool_or(player_id=$2) AS joined FROM registrations WHERE event_id=$1',
-        [id, me.id]
+        'SELECT count(*) AS total, MAX(player_id=?) AS joined FROM registrations WHERE event_id=?',
+        [me.id, id]
       );
       if (state.joined) return { ok: true };
 
-      if (tierMeta.requireInsurance && (!data.insurance_agreed || !data.waiver_agreed)) {
-        fail(400, '安全红线：请先勾选单日赛事意外险并签署健康安全免责声明');
+      if (tierMeta.requireWaiver && !data.waiver_agreed) {
+        fail(400, '请先确认健康安全声明');
       }
 
-      const player = await row(db, 'SELECT * FROM players WHERE id=$1 FOR SHARE', [me.id]);
+      const player = await row(db, 'SELECT * FROM players WHERE id=? FOR SHARE', [me.id]);
       const gradMap = await getPlayerGraduations(db, me.id);
       const elig = checkDivisionEligibility(event.division, player, gradMap.get(me.id) ?? []);
       if (!elig.eligible) fail(409, elig.reason);
       if (state.total >= event.capacity) fail(409, '赛事已满员');
 
-      await db.query(
+      await db.execute(
         `INSERT INTO registrations (event_id, player_id, club_id, insurance_agreed, waiver_agreed, entry_rating)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [id, me.id, player.club_id, Boolean(data.insurance_agreed), Boolean(data.waiver_agreed), elig.entryRating]
+         VALUES (?,?,?,?,?,?)`,
+        [id, me.id, player.club_id, false, Boolean(data.waiver_agreed), elig.entryRating]
       );
       return { ok: true };
     });
@@ -1473,10 +1493,11 @@ async function api(req, res, path, urlObj) {
   const [, rawId, action] = matchAction;
 
   return transaction(async db => {
-    if (['confirm', 'correct'].includes(action)) await db.query('SELECT pg_advisory_xact_lock(821615)');
-    const match = await row(db, 'SELECT * FROM matches WHERE id=$1 FOR UPDATE', [integer(rawId)]);
+    // The same transactional row serializes confirmations and correction replays across instances.
+    if (action !== 'report') await row(db, 'SELECT confirmation_order FROM rating_state WHERE id=1 FOR UPDATE');
+    const match = await row(db, 'SELECT * FROM matches WHERE id=? FOR UPDATE', [integer(rawId)]);
     if (!match?.event_id) fail(404, '比赛不存在');
-    const event = await row(db, 'SELECT club_id, best_of FROM events WHERE id=$1', [match.event_id]);
+    const event = await row(db, 'SELECT club_id, best_of FROM events WHERE id=?', [match.event_id]);
     const allowed = await canOrganizeEvent(db, me, event?.club_id);
     const bestOf = event?.best_of ?? 3;
 
@@ -1488,34 +1509,30 @@ async function api(req, res, path, urlObj) {
     switch (action) {
       case 'report':
         verify('scheduled');
-        await db.query("UPDATE matches SET status='reported', games=$2, reporter=$3 WHERE id=$1", [
-          match.id,
-          checkGames(data.games, bestOf),
-          me.id,
-        ]);
+        await db.execute("UPDATE matches SET status='reported', games=?, reporter=? WHERE id=?", [checkGames(data.games, bestOf), me.id, match.id]);
         break;
       case 'confirm': {
         verify('reported');
-        const gamesJson = JSON.stringify(match.games);
-        const confirmed = await row(
-          db,
-          "UPDATE matches SET status='confirmed', confirmed_order=nextval('confirmation_order'), confirmed_at=now(), games=$2 WHERE id=$1 RETURNING *",
-          [match.id, gamesJson]
+        await db.execute('UPDATE rating_state SET confirmation_order=confirmation_order+1 WHERE id=1');
+        await db.execute(
+          "UPDATE matches SET status='confirmed', confirmed_order=(SELECT confirmation_order FROM rating_state WHERE id=1), confirmed_at=NOW(3) WHERE id=?",
+          [match.id]
         );
+        const confirmed = await row(db, 'SELECT * FROM matches WHERE id=?', [match.id]);
         await settleMatch(db, confirmed);
         if (event?.club_id) await syncClubStars(db, [event.club_id]);
         break;
       }
       case 'correct':
         verify('confirmed');
-        await db.query('INSERT INTO corrections(match_id,admin_id,old_games,new_games,reason) VALUES ($1,$2,$3,$4,$5)', [
+        await db.execute('INSERT INTO corrections(match_id,admin_id,old_games,new_games,reason) VALUES (?,?,?,?,?)', [
           match.id,
           me.id,
           JSON.stringify(match.games),
           checkGames(data.games, bestOf),
           clean(data.reason, '更正原因', 500),
         ]);
-        await db.query('UPDATE matches SET games=$2 WHERE id=$1', [match.id, JSON.stringify(data.games)]);
+        await db.execute('UPDATE matches SET games=? WHERE id=?', [JSON.stringify(data.games), match.id]);
         await recomputeFromOrder(db, match.confirmed_order);
         break;
     }
@@ -1529,7 +1546,29 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript']],
 ]);
 
-await pool.query(await readFile(new URL('./schema.sql', import.meta.url), 'utf8'));
+// MySQL DDL commits independently. Idempotent statements plus a per-database lock allow
+// a restarted deployment to finish initialization without racing another container.
+const schema = await readFile(new URL('./schema.sql', import.meta.url), 'utf8');
+const migration = await pool.getConnection();
+try {
+  const { version, db_name } = await row(migration, 'SELECT VERSION() AS version, DATABASE() AS db_name');
+  const [major, minor, patch] = version.split(/[.-]/).slice(0, 3).map(Number);
+  if (/mariadb/i.test(version) || !(major > 8 || (major === 8 && (minor > 0 || patch >= 16)))) {
+    throw new Error(`当前数据库版本为 ${version}，请在微信云托管选择 MySQL 8.0.16 或以上版本`);
+  }
+  const lock = 'qiutai:' + digest(db_name).slice(0, 48);
+  const result = await row(migration, 'SELECT GET_LOCK(?, 60) AS acquired', [lock]);
+  if (!result.acquired) throw new Error('等待初始化数据库超时');
+  try {
+    for (const sql of schema.split(';').map(part => part.trim()).filter(Boolean)) {
+      await migration.query(sql);
+    }
+  } finally {
+    await migration.execute('SELECT RELEASE_LOCK(?)', [lock]);
+  }
+} finally {
+  migration.release();
+}
 
 createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1551,7 +1590,7 @@ createServer(async (req, res) => {
     res.end(JSON.stringify(await api(req, res, path, urlObj)));
   } catch (error) {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.statusCode = error.status ?? (error.code === '23505' ? 409 : 500);
+    res.statusCode = error.status ?? (error.code === 'ER_DUP_ENTRY' ? 409 : 500);
     if (res.statusCode === 500) console.error(error);
     res.end(
       JSON.stringify({

@@ -72,11 +72,7 @@
       <view wx:if="{{fieldError && fieldError.index === index}}" class="field-error">{{fieldError.message}}</view>
     </view>
 
-    <view wx:if="{{editor.action === 'join' && editor.needIns}}">
-      <view class="check-box" bindtap="toggleInsurance">
-        <view class="check-indicator {{insuranceAgreed ? 'checked' : ''}}">{{insuranceAgreed ? '✓' : ''}}</view>
-        <text>我同意赛务费中包含单日赛事意外险投保。</text>
-      </view>
+    <view wx:if="{{editor.action === 'join' && editor.needWaiver}}">
       <view class="check-box" bindtap="toggleWaiver">
         <view class="check-indicator {{waiverAgreed ? 'checked' : ''}}">{{waiverAgreed ? '✓' : ''}}</view>
         <text>我确认近期身体健康、无心脏病等不适宜剧烈运动情况，并同意安全声明。</text>
@@ -122,6 +118,19 @@
       </block>
     </view>
 
+    <navigator wx:if="{{eventPromotion}}" url="{{eventPromotion.url}}" class="card event-promotion" hover-class="event-promotion-hover">
+      <view class="event-promotion-copy">
+        <text class="tag">推广</text>
+        <view class="event-promotion-title">{{eventPromotion.title}}</view>
+        <view class="sub-text">{{eventPromotion.description}}</view>
+        <view class="event-promotion-action">{{eventPromotion.action}} ›</view>
+      </view>
+      <view class="event-promotion-art" aria-hidden="{{true}}">
+        <view class="event-promotion-paddle"></view>
+        <view class="event-promotion-ball"></view>
+      </view>
+    </navigator>
+
     <button wx:if="{{me && me.canPublish}}" class="plain publish-btn" data-action="publish" bindtap="act">+ 发布新比赛</button>
 
     <view class="filters">
@@ -130,22 +139,22 @@
 
     <view wx:if="{{loadError}}" class="card">
       <view class="error">{{loadError}}</view>
-      <button class="plain" bindtap="refresh">重新加载</button>
+      <button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="refresh">重新加载</button>
     </view>
     <view wx:elif="{{loading && !loaded}}" class="empty">正在加载近期比赛…</view>
-    <block wx:elif="{{loaded}}">
+    <block wx:if="{{loaded}}">
       <template wx:for="{{visibleEvents}}" wx:key="id" is="eventCard" data="{{item:item, labels:labels, busy:busy, expandedEvent:expandedEvent}}"/>
-      <view wx:if="{{!visibleEvents.length}}" class="empty">当前筛选下暂无即将开赛的比赛</view>
+      <view wx:if="{{!visibleEvents.length && !loadError}}" class="empty">{{filter === 'all' ? '近期暂无比赛' : '这个分类暂无比赛，可切换到全部查看'}}</view>
 
       <button wx:if="{{history.length}}" class="plain history-btn" bindtap="toggleHistory">{{showHistory ? '收起往期比赛' : '查看往期比赛'}}</button>
       <block wx:if="{{showHistory}}">
         <template wx:for="{{history}}" wx:key="id" is="eventCard" data="{{item:item, labels:labels, busy:busy, expandedEvent:expandedEvent}}"/>
       </block>
 
-      <navigator url="/pages/rules/index" class="entry-row">
-        <text>计分与分组说明</text>
-        <text class="entry-arrow">查看 ›</text>
-      </navigator>
     </block>
+    <navigator url="/pages/rules/index" class="entry-row">
+      <text>计分与分组说明</text>
+      <text class="entry-arrow">查看 ›</text>
+    </navigator>
   </block>
 </view>

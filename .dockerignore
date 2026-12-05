@@ -8,6 +8,7 @@
 !rules.js
 !schema.sql
 !server.js
+!database.js
 !deploy
 !deploy/Dockerfile
 **/.DS_Store

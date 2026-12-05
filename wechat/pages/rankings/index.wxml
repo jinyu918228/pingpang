@@ -13,11 +13,11 @@
 
   <view wx:if="{{loadError}}" class="card">
     <view class="error">{{loadError}}</view>
-    <button class="plain" bindtap="refresh">重新加载</button>
+    <button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="refresh">重新加载</button>
   </view>
   <view wx:elif="{{loading && !loaded}}" class="empty">正在加载排行榜…</view>
 
-  <block wx:elif="{{loaded}}">
+  <block wx:if="{{loaded}}">
     <view wx:if="{{rankMode === 'qr'}}">
       <view wx:if="{{ranksQr.length}}" class="panel-list">
         <view wx:for="{{ranksQr}}" wx:key="id" class="rank-row {{item.isMine ? 'mine' : ''}} {{index === ranksQr.length - 1 ? 'last' : ''}}">
@@ -35,7 +35,7 @@
           </view>
         </view>
       </view>
-      <view wx:else class="empty">暂无上榜球友</view>
+      <view wx:elif="{{!loadError}}" class="empty">暂无上榜球友</view>
     </view>
 
     <view wx:else>
@@ -55,7 +55,7 @@
           </view>
         </view>
       </view>
-      <view wx:else class="empty">暂无赛季积分记录</view>
+      <view wx:elif="{{!loadError}}" class="empty">暂无赛季积分记录</view>
     </view>
 
     <view wx:if="{{ownSummary}}" class="my-bar">

@@ -4,6 +4,6 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 COPY public ./public
 COPY scripts ./scripts
-COPY server.js rules.js schema.sql ./
+COPY server.js database.js rules.js schema.sql ./
 USER node
 CMD ["node","server.js"]

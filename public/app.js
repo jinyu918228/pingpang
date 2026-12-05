@@ -199,7 +199,7 @@ function eventCard(event) {
     </div>
     <p class="ev-when">${time(event.starts_at)} · ${escape(event.venue)}</p>
     <p>${escape(tierText)} · ${escape(divText)}${event.team_rating_cap ? `（团队上限 ${event.team_rating_cap}）` : ''}</p>
-    <p>赛务费 ¥${event.fee_yuan} · ${event.tierMeta?.requireInsurance ? `含 ¥${event.insurance_yuan} 单日意外险` : '无强制险'} · ${escape(rewardLabels[event.reward_type] || '用球与练球券')}</p>
+    <p>赛务费 ¥${event.fee_yuan} · ${escape(rewardLabels[event.reward_type] || '用球与练球券')}</p>
     ${me && event.eligible === false && !event.joined ? `<div class="warn-note">${escape(event.ineligibleReason || '当前核定分不符合本组别')}</div>` : ''}
     <div class="progress"><span class="${widthClass(ratio)}"></span></div>
     <p>已报 <strong>${event.enrolled}/${event.capacity}</strong> 人 · 截止 ${time(event.deadline)}</p>
@@ -705,7 +705,6 @@ async function handle(action, id, extra) {
           inputField('人数上限', 'capacity', 'number', '16', 'required min="2" max="512"') +
           inputField('团体总分上限（团体赛选填）', 'team_rating_cap', 'number', '', 'min="1000" max="20000"') +
           inputField('赛务费（元）', 'fee_yuan', 'number', '30', 'required min="0" max="2000"') +
-          inputField('单日意外险（元/人）', 'insurance_yuan', 'number', '3', 'required min="0" max="100"') +
           selectField('奖励形式', 'reward_type', [
             { value: 'supplies', label: '用球与练球券' },
             { value: 'honor', label: '荣誉奖牌' },
@@ -721,15 +720,14 @@ async function handle(action, id, extra) {
 
     case 'join': {
       const ev = events.find(e => e.id === id);
-      const needIns = ev?.tierMeta?.requireInsurance !== false;
+      const needWaiver = ev?.tierMeta?.requireWaiver !== false;
       return openForm(
         `报名 · ${ev?.title || ''}`,
         `<p>报名核定分：<strong>${ev?.entryRating ?? me.entryRating} 分</strong></p>` +
-          (needIns
-            ? `<label class="check-row"><input type="checkbox" name="insurance_agreed" value="1" required><span>同意赛务费中包含 ¥${ev?.insurance_yuan ?? 3} 单日意外险。</span></label>
-               <label class="check-row"><input type="checkbox" name="waiver_agreed" value="1" required><span>确认近期身体健康、适宜打球，并同意安全声明。</span></label>`
+          (needWaiver
+            ? `<label class="check-row"><input type="checkbox" name="waiver_agreed" value="1" required><span>确认近期身体健康、适宜打球，并同意安全声明。</span></label>`
             : '<p class="muted">确认后即可完成报名。</p>'),
-        data => api(`events/${id}/join`, { insurance_agreed: Boolean(data.insurance_agreed), waiver_agreed: Boolean(data.waiver_agreed) }),
+        data => api(`events/${id}/join`, { waiver_agreed: Boolean(data.waiver_agreed) }),
         '确认报名'
       );
     }

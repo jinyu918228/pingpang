@@ -1,5 +1,6 @@
 const api = require('../../api');
 const theme = require('../../theme');
+const { eventPromotion } = require('../../config');
 const {
   labels,
   friendlyTierMap,
@@ -13,6 +14,7 @@ const {
 
 Page({
   data: {
+    eventPromotion,
     largeFont: false,
     seasonName: '2026 春夏赛季',
     me: null,
@@ -38,7 +40,6 @@ Page({
     loadError: '',
     error: '',
     fieldError: null,
-    insuranceAgreed: false,
     waiverAgreed: false,
   },
 
@@ -97,9 +98,6 @@ Page({
     this.setData({ expandedEvent: this.data.expandedEvent === id ? null : id });
   },
 
-  toggleInsurance() {
-    this.setData({ insuranceAgreed: !this.data.insuranceAgreed, error: '' });
-  },
 
   toggleWaiver() {
     this.setData({ waiverAgreed: !this.data.waiverAgreed, error: '' });
@@ -121,7 +119,7 @@ Page({
 
   async refresh() {
     const revision = (this.revision = (this.revision || 0) + 1);
-    this.setData({ loading: true, loadError: '' });
+    this.setData({ loading: true });
     try {
       const [meRes, eventsRes, matchesRes, clubsRes, metaRes] = await Promise.allSettled([
         api('me'),
@@ -161,7 +159,7 @@ Page({
         const canManage = Boolean(
           me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.role === 'club_admin' && me.club_id === ev.club_id))
         );
-        const needIns = !ev.tierMeta || ev.tierMeta.requireInsurance !== false;
+        const needWaiver = !ev.tierMeta || ev.tierMeta.requireWaiver !== false;
         const unit = ev.format === 'team' ? '人/队' : '人';
         const remaining = ev.capacity - ev.enrolled;
 
@@ -194,7 +192,7 @@ Page({
         const divShort = friendlyDivShort[ev.division] || ev.division;
         const tierShort = friendlyTierMap[ev.tier] || ev.tier;
         const groupText = ev.team_rating_cap ? '团队上限 ' + ev.team_rating_cap + ' 分' : divShort;
-        const feeText = '¥' + ev.fee_yuan + (needIns ? '（含意外险）' : '');
+        const feeText = '¥' + ev.fee_yuan;
         const quotaAmber = !closed && !ev.joined && remaining > 0 && remaining <= 4;
         const quotaText = '已报 ' + ev.enrolled + '/' + ev.capacity + ' ' + unit + (quotaAmber ? ' · 余' + remaining + '位' : '');
 
@@ -204,7 +202,7 @@ Page({
           elapsed,
           closed,
           full,
-          needIns,
+          needWaiver,
           pairings,
           canManage,
           action,
@@ -224,7 +222,7 @@ Page({
 
       const events = cards.filter(c => !c.elapsed);
       const history = cards.filter(c => c.elapsed);
-      this.setData({ me, seasonName, events, history, matches, clubs, loaded: true }, () => this.applyFilter());
+      this.setData({ me, seasonName, events, history, matches, clubs, loaded: true, loadError: '' }, () => this.applyFilter());
     } catch (err) {
       if (revision === this.revision) this.setData({ loadError: err.message });
     } finally {
@@ -292,7 +290,7 @@ Page({
     let summary = [];
     let games = null;
 
-    this.setData({ busy: true, error: '', fieldError: null, insuranceAgreed: false, waiverAgreed: false });
+    this.setData({ busy: true, error: '', fieldError: null, waiverAgreed: false });
     try {
       if (action === 'publish') {
         const meta = await api('meta');
@@ -312,7 +310,6 @@ Page({
           ...schedule('end', '截止', start - 3600000),
           field('capacity', '人数上限', 'number', '16'),
           field('fee_yuan', '赛务费（元）', 'number', '30'),
-          field('insurance_yuan', '单日意外险（元）', 'number', '3'),
         ];
       } else if (action === 'pair') {
         const people = await api('events/' + id + '/roster');
@@ -336,7 +333,7 @@ Page({
         if (action === 'join' && event) {
           summary = [
             '报名核定分：' + (event.entryRating || me.entryRating) + ' 分',
-            '赛务费 ¥' + event.fee_yuan + (event.needIns ? '（含 ¥' + event.insurance_yuan + ' 单日意外险）' : ''),
+            '赛务费 ¥' + event.fee_yuan,
           ];
         } else {
           summary = ['确定退出本场报名吗？'];
@@ -360,7 +357,7 @@ Page({
           title: labels[action] || action,
           path,
           action,
-          needIns: event ? event.needIns : true,
+          needWaiver: event ? event.needWaiver : true,
           fields,
           summary,
           games,
@@ -379,7 +376,7 @@ Page({
   async submit() {
     if (this.data.busy || !this.data.editor) return;
     this.errorScroll = null;
-    const { path, action, needIns, fields, games } = this.data.editor;
+    const { path, action, needWaiver, fields, games } = this.data.editor;
     this.setData({ busy: true, error: '', fieldError: null });
     try {
       const data = {};
@@ -396,11 +393,10 @@ Page({
       if (data.startDay) data.starts_at = instant(data, 'start');
       if (data.endDay) data.deadline = instant(data, 'end');
 
-      if (action === 'join' && needIns) {
-        if (!this.data.insuranceAgreed || !this.data.waiverAgreed) {
-          throw new Error('请先勾选单日意外险与健康安全声明');
+      if (action === 'join' && needWaiver) {
+        if (!this.data.waiverAgreed) {
+          throw new Error('请先确认健康安全声明');
         }
-        data.insurance_agreed = true;
         data.waiver_agreed = true;
       }
 

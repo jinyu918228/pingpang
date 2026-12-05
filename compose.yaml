@@ -1,14 +1,15 @@
 services:
   db:
-    image: postgres:16
+    image: mysql:8.0
     environment:
-      POSTGRES_USER: pingpang
-      POSTGRES_PASSWORD: pingpang_local
-      POSTGRES_DB: pingpang
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_USER: pingpang
+      MYSQL_PASSWORD: pingpang_local
+      MYSQL_DATABASE: pingpang
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:3306:3306"
     volumes:
-      - pingpang_data:/var/lib/postgresql/data
+      - pingpang_mysql_data:/var/lib/mysql
 
 volumes:
-  pingpang_data:
+  pingpang_mysql_data:

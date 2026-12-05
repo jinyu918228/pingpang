@@ -1,3 +1,58 @@
+.event-promotion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16rpx;
+  border-color: var(--accent-border);
+  background: linear-gradient(120deg, var(--surface), var(--accent-soft));
+}
+
+.event-promotion-hover { opacity: .82; }
+.event-promotion-copy { min-width: 0; }
+.event-promotion-title { margin: 6rpx 0; font-size: var(--fs-title); font-weight: 700; color: var(--text); }
+.event-promotion-action { margin-top: 10rpx; font-size: var(--fs-sm); font-weight: 600; color: var(--accent); }
+
+.event-promotion-art {
+  position: relative;
+  flex: 0 0 124rpx;
+  height: 124rpx;
+  border-radius: 50%;
+  background: var(--accent-soft);
+}
+
+.event-promotion-paddle {
+  position: absolute;
+  top: 18rpx;
+  left: 24rpx;
+  width: 58rpx;
+  height: 62rpx;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: rotate(32deg);
+}
+
+.event-promotion-paddle::after {
+  content: '';
+  position: absolute;
+  top: 56rpx;
+  left: 22rpx;
+  width: 14rpx;
+  height: 32rpx;
+  border-radius: 0 0 6rpx 6rpx;
+  background: var(--accent);
+}
+
+.event-promotion-ball {
+  position: absolute;
+  top: 58rpx;
+  right: 16rpx;
+  width: 19rpx;
+  height: 19rpx;
+  border: 1px solid var(--accent-border);
+  border-radius: 50%;
+  background: var(--surface);
+}
+
 .status-card {
   display: flex;
   align-items: center;

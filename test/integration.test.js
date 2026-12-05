@@ -1,21 +1,44 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
-import pg from 'pg';
+import { promisify } from 'node:util';
+import { createDatabasePool } from '../database.js';
 
 const database = process.env.TEST_DATABASE_URL;
 
-test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规全流程', { skip: !database, timeout: 45000 }, async t => {
-  const schema = 'test_' + randomBytes(8).toString('hex');
-  const pool = new pg.Pool({ connectionString: database });
-  await pool.query('CREATE SCHEMA ' + schema);
+test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流程', { skip: !database, timeout: 45000 }, async t => {
+  const schema = 'qiutai_test_' + randomBytes(8).toString('hex');
   const scoped = new URL(database);
-  scoped.searchParams.set('options', '-c search_path=' + schema);
+  assert.equal(scoped.protocol, 'mysql:', 'TEST_DATABASE_URL must refer to a MySQL test server');
+  if (!scoped.pathname || scoped.pathname === '/') scoped.pathname = '/information_schema';
+  const adminConnection = createDatabasePool({ ...process.env, DATABASE_URL: scoped.href });
+  let pool;
+  let child;
+  let createdDatabase = false;
+  async function stopServer() {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+  }
+  t.after(async () => {
+    try {
+      await stopServer();
+      if (pool) await pool.end();
+      if (createdDatabase) await adminConnection.query('DROP DATABASE ' + schema);
+    } finally {
+      await adminConnection.end();
+    }
+  });
+  await adminConnection.query('CREATE DATABASE ' + schema + ' CHARACTER SET utf8mb4');
+  createdDatabase = true;
+  scoped.pathname = '/' + schema;
+  pool = createDatabasePool({ ...process.env, DATABASE_URL: scoped.href });
 
   const probe = createServer();
   probe.listen(0, '127.0.0.1');
@@ -23,22 +46,18 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
 
-  const child = spawn(process.execPath, ['server.js'], {
-    env: { ...process.env, DATABASE_URL: scoped.href, HOST: '127.0.0.1', PORT: String(port) },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill();
-      await once(child, 'exit');
-    }
-    await pool.query('DROP SCHEMA ' + schema + ' CASCADE');
-    await pool.end();
-  });
-
-  const [output] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit')]);
-  assert.match(String(output), /已启动/);
+  async function startServer(databaseEnv) {
+    child = spawn(process.execPath, ['server.js'], {
+      env: {
+        ...process.env, ...databaseEnv, HOST: '127.0.0.1', PORT: String(port), TZ: 'Asia/Shanghai',
+        WECHAT_TRUST_CLOUD_IDENTITY: 'true', DEV_WECHAT_LOGIN: 'false',
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const [output] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit')]);
+    assert.match(String(output), /已启动/);
+  }
+  await startServer({ DATABASE_URL: scoped.href });
 
   const base = 'http://127.0.0.1:' + port;
   async function api(path, data, cookie, expected = 200) {
@@ -81,7 +100,9 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
   }
 
   const admin = await register('admin', 1600, { club_id: flagshipId });
-  await pool.query('UPDATE ' + schema + ".players SET admin=true,role='platform_admin',review_status='approved' WHERE id=$1", [admin.id]);
+  await promisify(execFile)(process.execPath, ['scripts/grant-admin.js', 'admin@example.test'], {
+    env: { ...process.env, DATABASE_URL: scoped.href },
+  });
 
   const a = await register('alpha', 1350, { club_id: flagshipId, city: '徐州市' });
   const b = await register('beta', 1350, { club_id: flagshipId, city: '徐州市' });
@@ -132,23 +153,6 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
     400
   );
 
-  // T1 missing insurance prohibited (400)
-  await api(
-    'events',
-    {
-      title: '无保险周赛',
-      venue: '一号台',
-      tier: 'T1',
-      club_id: flagshipId,
-      capacity: 8,
-      starts_at: futureStart,
-      deadline: futureDeadline,
-      insurance_yuan: 0,
-    },
-    admin.cookie,
-    400
-  );
-
   // 1-star club owner trying to host T3 city league rejected (403)
   await api(
     'events',
@@ -180,34 +184,44 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
         starts_at: futureStart,
         deadline: futureDeadline,
         fee_yuan: 30,
-        insurance_yuan: 3,
         reward_type: 'supplies',
       },
       admin.cookie
     )
   ).result;
 
-  // 5. Insurance/waiver mandatory + peak rating sandbagging lock + concurrency race
+  // 5. Health waiver mandatory + peak rating sandbagging lock + concurrency race
+  const createdEvent = (await api('events')).result.find(event => event.id === evSingles.id);
+  assert.equal(createdEvent.insurance_yuan, 0);
   await api(`events/${evSingles.id}/join`, {}, a.cookie, 400);
-  await pool.query('UPDATE ' + schema + '.players SET peak_rating_12m=1750, rating=1550 WHERE id=$1', [sandbag.id]);
-  await api(`events/${evSingles.id}/join`, { insurance_agreed: true, waiver_agreed: true }, sandbag.cookie, 409);
+  await pool.execute('UPDATE players SET peak_rating_12m=1750, rating=1550 WHERE id=?', [sandbag.id]);
+  await api(`events/${evSingles.id}/join`, { waiver_agreed: true }, sandbag.cookie, 409);
 
-  await api(`events/${evSingles.id}/join`, { insurance_agreed: true, waiver_agreed: true }, a.cookie);
+  await api(`events/${evSingles.id}/join`, { waiver_agreed: true }, a.cookie);
   const joinRace = await Promise.all([
-    api(`events/${evSingles.id}/join`, { insurance_agreed: true, waiver_agreed: true }, b.cookie, null),
-    api(`events/${evSingles.id}/join`, { insurance_agreed: true, waiver_agreed: true }, c.cookie, null),
+    api(`events/${evSingles.id}/join`, { waiver_agreed: true }, b.cookie, null),
+    api(`events/${evSingles.id}/join`, { waiver_agreed: true }, c.cookie, null),
   ]);
   assert.deepEqual(joinRace.map(r => r.response.status).sort(), [200, 409]);
   const joinedOpp = joinRace[0].response.ok ? b : c;
+  await api(`events/${evSingles.id}/roster`, undefined, a.cookie, 403);
+  await api(`events/${evSingles.id}/roster`, undefined, admin.cookie);
 
   // Close deadline & run auto-pair
-  await pool.query('UPDATE ' + schema + ".events SET deadline=now()-interval '1 minute' WHERE id=$1", [evSingles.id]);
+  await pool.execute('UPDATE events SET deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?', [evSingles.id]);
+  await api(`events/${evSingles.id}/auto-pair`, {}, a.cookie, 403);
   const paired = (await api(`events/${evSingles.id}/auto-pair`, {}, admin.cookie)).result;
   assert.equal(paired.createdCount, 1);
 
   const [m1] = (await api('matches')).result;
   await api(`matches/${m1.id}/report`, { games: [[11, 5], [11, 6]] }, admin.cookie);
-  await api(`matches/${m1.id}/confirm`, {}, admin.cookie);
+  const confirmations = await Promise.all([
+    api(`matches/${m1.id}/confirm`, {}, admin.cookie, null),
+    api(`matches/${m1.id}/confirm`, {}, admin.cookie, null),
+  ]);
+  assert.deepEqual(confirmations.map(r => r.response.status).sort(), [200, 409]);
+  const [ledger] = await pool.execute('SELECT player_id FROM rating_ledger WHERE match_id=? ORDER BY player_id', [m1.id]);
+  assert.deepEqual(ledger.map(r => r.player_id), [a.id, joinedOpp.id].sort((x, y) => x - y));
 
   const rankings1 = (await api('rankings')).result;
   assert.equal(rankings1.qr.length, 2);
@@ -252,7 +266,7 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
       admin.cookie
     )
   ).result;
-  await api(`events/${evSingles2.id}/join`, { insurance_agreed: true, waiver_agreed: true }, a.cookie);
+  await api(`events/${evSingles2.id}/join`, { waiver_agreed: true }, a.cookie);
   await api(`events/${evSingles2.id}/award-qp`, { player_id: a.id, placement: 'champion' }, admin.cookie);
   const evSingles3 = (
     await api(
@@ -270,7 +284,7 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
       admin.cookie
     )
   ).result;
-  await api(`events/${evSingles3.id}/join`, { insurance_agreed: true, waiver_agreed: true }, a.cookie, 409);
+  await api(`events/${evSingles3.id}/join`, { waiver_agreed: true }, a.cookie, 409);
 
   // Verify QP leaderboard
   const qpBoard = (await api('rankings?track=U1600')).result.qp;
@@ -302,9 +316,9 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
   ).result;
 
   for (const p of [a, b, c, d, ePlayer]) {
-    await api(`events/${evTeam.id}/join`, { insurance_agreed: true, waiver_agreed: true }, p.cookie);
+    await api(`events/${evTeam.id}/join`, { waiver_agreed: true }, p.cookie);
   }
-  await pool.query('UPDATE ' + schema + ".events SET deadline=now()-interval '1 minute' WHERE id=$1", [evTeam.id]);
+  await pool.execute('UPDATE events SET deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?', [evTeam.id]);
 
   const tmRes = (
     await api(
@@ -420,5 +434,20 @@ test('PostgreSQL V2：双轨积分、俱乐部一赛双算、反作弊与合规�
     assert.equal(storage.size, 0);
     const stale = await fetch(base + '/api/me', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(await stale.json(), null);
+  });
+
+  await t.test('切换为微信云托管连接变量后，重启仍保留账号、赛事和已结算的积分', async () => {
+    await stopServer();
+    await startServer({
+      DATABASE_URL: '',
+      MYSQL_ADDRESS: scoped.host,
+      MYSQL_USERNAME: decodeURIComponent(scoped.username),
+      MYSQL_PASSWORD: decodeURIComponent(scoped.password),
+      MYSQL_DATABASE: schema,
+    });
+    assert.equal((await api('me', undefined, admin.cookie)).result.id, admin.id);
+    assert.ok((await api('events')).result.some(event => event.id === evTeam.id));
+    assert.equal((await api('me/card', undefined, a.cookie)).result.seasonQp, 200);
+    assert.equal((await api('clubs')).result.length, 2);
   });
 });

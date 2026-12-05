@@ -1,15 +1,16 @@
 services:
   db:
-    image: postgres:16
+    image: mysql:8.0
     restart: unless-stopped
     environment:
-      POSTGRES_DB: pingpang
-      POSTGRES_USER: pingpang
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      MYSQL_DATABASE: pingpang
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_USER: pingpang
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
     volumes:
-      - club_data:/var/lib/postgresql/data
+      - club_mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pingpang -d pingpang"]
+      test: ["CMD", "mysqladmin", "ping", "--host=127.0.0.1", "--silent"]
       interval: 5s
       timeout: 4s
       retries: 12
@@ -22,11 +23,16 @@ services:
       db:
         condition: service_healthy
     environment:
-      PGHOST: db
-      PGUSER: pingpang
-      PGPASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
-      PGDATABASE: pingpang
+      MYSQL_ADDRESS: db:3306
+      MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL: "true"
+      MYSQL_USERNAME: pingpang
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      MYSQL_DATABASE: pingpang
       COOKIE_SECURE: "true"
+      DEV_WECHAT_LOGIN: "false"
+      WECHAT_TRUST_CLOUD_IDENTITY: "false"
+      WECHAT_APPID: ${WECHAT_APPID:?set WECHAT_APPID}
+      WECHAT_SECRET: ${WECHAT_SECRET:?set WECHAT_SECRET}
       HOST: 0.0.0.0
       PORT: 3000
   https:
@@ -42,5 +48,5 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - certificates:/data
 volumes:
-  club_data:
+  club_mysql_data:
   certificates:

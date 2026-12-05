@@ -39,7 +39,7 @@ Page({
   switchTrack(e) {
     const rankTrack = e.currentTarget.dataset.track;
     if (rankTrack === this.data.rankTrack) return;
-    this.setData({ rankTrack }, () => this.refresh());
+    this.setData({ rankTrack, loaded: false, loadError: '', ownSummary: null }, () => this.refresh());
   },
 
   updateOwnSummary() {
@@ -64,7 +64,7 @@ Page({
 
   async refresh() {
     const revision = (this.revision = (this.revision || 0) + 1);
-    this.setData({ loading: true, loadError: '' });
+    this.setData({ loading: true });
     try {
       const rankPath = 'rankings?track=' + encodeURIComponent(this.data.rankTrack);
       const [meRes, rankRes] = await Promise.allSettled([api('me'), api(rankPath)]);
@@ -98,7 +98,7 @@ Page({
         };
       });
 
-      this.setData({ meId, ranksQr, ranksQp, loaded: true }, () => this.updateOwnSummary());
+      this.setData({ meId, ranksQr, ranksQp, loaded: true, loadError: '' }, () => this.updateOwnSummary());
     } catch (err) {
       if (revision === this.revision) this.setData({ loadError: err.message });
     } finally {

@@ -53,7 +53,7 @@ Page({
 
   async refresh() {
     const revision = (this.revision = (this.revision || 0) + 1);
-    this.setData({ loading: true, loadError: '' });
+    this.setData({ loading: true });
     try {
       const [meRes, clubsRes] = await Promise.allSettled([api('me'), api('clubs')]);
       if (revision !== this.revision) return;
@@ -83,6 +83,7 @@ Page({
           canBind: Boolean(me),
           meCity: (me && me.city) || '徐州市',
           loaded: true,
+          loadError: '',
         },
         () => this.applyFilter()
       );

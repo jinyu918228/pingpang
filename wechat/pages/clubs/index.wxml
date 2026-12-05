@@ -24,11 +24,11 @@
 
     <view wx:if="{{loadError}}" class="card">
       <view class="error">{{loadError}}</view>
-      <button class="plain" bindtap="refresh">重新加载</button>
+      <button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="refresh">重新加载</button>
     </view>
     <view wx:elif="{{loading && !loaded}}" class="empty">正在加载俱乐部…</view>
 
-    <block wx:elif="{{loaded}}">
+    <block wx:if="{{loaded}}">
       <view wx:for="{{visibleClubs}}" wx:key="id" class="card">
         <view class="club-head">
           <view class="club-title-col">
@@ -55,7 +55,7 @@
           <button wx:elif="{{item.isMine}}" class="plain sm club-action-btn" disabled="{{true}}">当前主战</button>
         </view>
       </view>
-      <view wx:if="{{!visibleClubs.length}}" class="empty">当前分类下暂无俱乐部</view>
+      <view wx:if="{{!visibleClubs.length && !loadError}}" class="empty">{{filter === 'all' ? '暂无俱乐部' : '这个分类暂无俱乐部，可切换到全部查看'}}</view>
     </block>
   </block>
 </view>

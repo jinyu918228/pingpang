@@ -34,7 +34,7 @@
     </view>
 
     <view class="field">
-      <view class="field-label">真实姓名（核对参赛名单与意外险用）</view>
+      <view class="field-label">真实姓名（用于核对参赛名单）</view>
       <input class="control" maxlength="40" placeholder="请输入真实姓名" placeholder-class="control-placeholder" value="{{real_name}}" data-key="real_name" bindinput="onInput"/>
     </view>
 

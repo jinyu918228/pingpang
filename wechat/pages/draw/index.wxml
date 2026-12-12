@@ -1,0 +1,134 @@
+<view class="shell {{largeFont ? 'large-font' : ''}}">
+  <view wx:if="{{error}}" class="card"><view class="error">{{error}}</view><button class="plain" bindtap="refresh">重新核对</button></view>
+  <view wx:if="{{loading}}" class="empty">正在加载赛程…</view>
+  <block wx:if="{{page}}">
+    <view class="card draw-hero">
+      <view class="draw-row"><text class="draw-label">{{page.event.tier}} · {{page.mode}}</text><text>{{page.cancelled?'已取消':page.ended?'已结束':page.active?'进行中':page.phase?'签到中':'待设置'}}</text></view>
+      <view class="draw-name">{{page.event.title}}</view>
+      <view>{{page.start}} · {{page.event.venue}}</view>
+      <view class="draw-row"><text>已签到 {{page.checked}} / {{page.roster.length}} 人</text><text wx:if="{{page.config}}">{{page.config.tables}} 张球台</text></view>
+    </view>
+    <view wx:if="{{page.pendingRuling}}" class="card">
+      <view class="heading">平台正在复核赛程</view>
+      <view class="sub-text">原成绩暂时保留。复核期间请暂停比赛，待处理后刷新赛程。</view>
+      <button class="plain draw-note" bindtap="refresh">刷新赛程</button>
+    </view>
+    <view wx:if="{{page.rulings.length}}" class="card">
+      <view class="heading">平台赛程裁定</view>
+      <view wx:for="{{page.rulings}}" wx:key="index" class="line">第 {{item.matchId}} 场 · {{item.summary}}</view>
+    </view>
+    <view wx:if="{{!page.phase && !page.canEdit}}" class="card">主办方暂未启用固定赛程，请返回赛事页查看其他排赛方式。</view>
+    <view wx:if="{{page.canCheck && page.enrolled}}" class="card">
+      <button disabled="{{busy}}" data-id="{{page.meId}}" data-checked="{{page.signed}}" bindtap="sign">{{page.signed?'我已签到 · 取消签到':'到场签到'}}</button>
+      <view class="sub-text draw-note">仅签到球员进入正式赛程，锁定名单前可取消。</view>
+    </view>
+
+    <view wx:if="{{page.config || page.canEdit}}" class="card">
+      <view class="draw-row"><text class="heading">竞赛规程</text><text wx:if="{{page.canEdit && page.config}}" class="draw-link" bindtap="toggleSettings">{{editing?'收起':'修改设置'}}</text></view>
+      <block wx:if="{{editing}}">
+        <view wx:for="{{fields}}" wx:key="key" class="draw-row line">
+          <text>{{item.title}}</text>
+          <picker wx:if="{{item.kind==='picker'}}" data-key="{{item.key}}" range="{{item.choices}}" range-key="name" value="{{item.index}}" bindchange="input">
+            <view class="draw-link">{{item.display}} ›</view>
+          </picker>
+          <switch wx:elif="{{item.kind==='switch'}}" checked="{{item.value}}" data-key="{{item.key}}" color="#2F5B97" bindchange="input"/>
+          <input wx:else class="draw-input" type="number" maxlength="5" data-key="{{item.key}}" value="{{item.value}}" bindinput="input"/>
+        </view>
+        <view wx:if="{{config.mode==='group' && config.bracket==='fixed'}}" class="sub-text">固定交叉会锁定轮空位置，不另行抽签。</view>
+        <view class="sub-text draw-note">保存后开启签到。名单锁定前可调整规程，锁定后不能切换排赛方式。</view>
+        <input wx:if="{{page.config && page.roster.length}}" class="control" maxlength="160" value="{{reason}}" bindinput="reasonInput" placeholder="填写规程变更原因，通知已报名球员"/>
+        <button disabled="{{busy}}" bindtap="configure">保存规程并开放签到</button>
+      </block>
+      <block wx:else>
+        <view wx:for="{{fields}}" wx:key="key" class="draw-row line"><text class="sub-text">{{item.title}}</text><text>{{item.kind==='switch'?(item.value?'是':'否'):item.display}}</text></view>
+      </block>
+    </view>
+
+    <block wx:if="{{page.canCheck && page.manager && !editing}}">
+      <view class="card">
+        <view class="heading">到场核对</view>
+        <view wx:if="{{!page.roster.length}}" class="sub-text">暂无有效报名，先按比赛容量预估。</view>
+        <view wx:for="{{page.roster}}" wx:key="id" class="draw-row line">
+          <text>{{item.title}}</text>
+          <button disabled="{{busy}}" class="sm {{item.checked?'plain':''}}" data-id="{{item.id}}" data-checked="{{item.checked}}" bindtap="sign">{{item.checked?'撤销签到':'代签到'}}</button>
+        </view>
+        <button class="draw-note" disabled="{{busy}}" bindtap="preview">预排并估算时长</button>
+      </view>
+      <view wx:if="{{preview}}" class="card">
+        <view class="heading">{{preview.count>=2?'实到预排':'报名预估'}} · {{preview.summary.n}} 人</view>
+        <view class="draw-stats"><text>共 {{preview.summary.total}} 场</text><text>每人至少 {{preview.summary.guaranteed}} 场</text></view>
+        <view wx:if="{{preview.sizeText}}">每组人数 {{preview.sizeText}}</view>
+        <view wx:if="{{config.mode==='group'}}">推荐 {{preview.recommended}} 组 · 当前晋级 {{preview.summary.slots}} 人</view>
+        <view wx:if="{{preview.summary.rounds}}">淘汰 {{preview.summary.rounds}} 轮，首轮 {{preview.summary.byes}} 人轮空</view>
+        <view class="draw-note">预计 {{preview.summary.minutes}} 分钟 · {{preview.end}} 结束</view>
+        <view class="sub-text">按各批次全部打完再开下一批估算，不含临时停赛、加赛和休息。</view>
+        <view wx:if="{{preview.summary.minutes>config.window}}" class="draw-alert">超过计划时间，建议增加球台或调整分组。</view>
+        <view wx:for="{{preview.groups}}" wx:key="title" class="line"><text class="draw-link">{{item.title}}</text>　{{item.text}}</view>
+        <view wx:if="{{preview.byes}}" class="line">首轮轮空　{{preview.byes}}</view>
+        <view wx:if="{{preview.fixtures.length}}" class="draw-link" bindtap="toggleSchedule">{{scheduleOpen?'收起':'展开'}}预排对阵</view>
+        <block wx:if="{{scheduleOpen}}"><view wx:for="{{preview.fixtures}}" wx:key="index" class="line sub-text">第 {{item.wave}} 批 · {{item.table}} 台　{{item.pair}}</view></block>
+        <button wx:if="{{preview.count>=2}}" data-start="{{true}}" disabled="{{busy}}" bindtap="confirm">锁定 {{preview.count}} 人并生成赛程</button>
+        <view wx:else class="draw-alert">至少需 2 人签到才可锁定。</view>
+      </view>
+    </block>
+
+    <view wx:if="{{page.active}}" class="card">
+      <view class="draw-row"><text class="heading">{{page.stageName}} · 第 {{page.round}} 轮</text><text class="tag blue">第 {{page.wave}} 批</text></view>
+      <view wx:for="{{page.games}}" wx:key="table_no" class="draw-game">
+        <view class="draw-row"><text class="tag blue">{{item.table_no}} 号台</text><text wx:if="{{item.bronze}}">季军赛</text><text class="sub-text">{{item.state}}</text></view>
+        <view class="heading">{{item.pair}}</view>
+        <view wx:if="{{item.score}}" class="draw-score">{{item.score}}</view>
+        <block wx:if="{{page.manager && !page.pendingRuling && !item.win && !item.skip}}">
+          <button wx:if="{{page.stage==='tie'}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">{{item.reported?'复核单局':'登记加赛结果'}}</button>
+          <view wx:elif="{{item.status==='scheduled'}}" class="draw-row">
+            <button class="plain sm" data-index="{{index}}" data-id="{{item.a}}" bindtap="openJudge">左方弃权</button>
+            <button class="plain sm" data-index="{{index}}" data-id="{{item.b}}" bindtap="openJudge">右方弃权</button>
+          </view>
+        </block>
+      </view>
+      <view wx:if="{{judge}}" class="draw-game">
+        <view class="heading">{{judge.title}}</view>
+        <view wx:if="{{judge.tie}}" class="draw-row">
+          <input class="control" type="number" data-key="a" value="{{judge.a}}" disabled="{{judge.pending}}" placeholder="左方" bindinput="judgeInput"/> 比
+          <input class="control" type="number" data-key="b" value="{{judge.b}}" disabled="{{judge.pending}}" placeholder="右方" bindinput="judgeInput"/>
+        </view>
+        <block wx:else>
+          <input class="control" data-key="reason" placeholder="必填 · 缺席或伤退原因" maxlength="150" bindinput="judgeInput"/>
+          <input class="control" data-key="partial" placeholder="中断局分，例 11:9 3:5，未打留空" bindinput="judgeInput"/>
+        </block>
+        <view class="draw-row"><button disabled="{{busy}}" bindtap="submitJudge">核对提交</button><button class="plain" bindtap="cancelJudge">取消</button></view>
+      </view>
+      <view wx:if="{{page.upNext}}" class="draw-note">我的下一场 · 第 {{page.upNext.wave}} 批　{{page.upNext.pair}}</view>
+      <button wx:if="{{!page.pendingRuling && page.stage!=='tie' && !page.action}}" bindtap="score">去赛事页记分或核对</button>
+      <button class="plain draw-note" bindtap="refresh">刷新赛况</button>
+    </view>
+    <view wx:if="{{page.byeText}}" class="card">首轮轮空　{{page.byeText}}</view>
+    <view wx:if="{{page.lotText}}" class="card">同分抽签结果　{{page.lotText}}</view>
+    <view wx:if="{{page.groups.length}}" class="card">
+      <view class="heading">分组与排名</view>
+      <view wx:for="{{page.groups}}" wx:key="title" class="line">
+        <text class="draw-link">{{item.title}}</text>　{{item.text}}
+        <view wx:for="{{item.players}}" wx:for-item="p" wx:key="id" class="sub-text line">第 {{p.rank}} 名　{{p.name}}　{{p.wins}}胜{{p.losses}}负 · {{p.reason}}</view>
+      </view>
+    </view>
+    <view wx:if="{{page.standings.length}}" class="card">
+      <view class="heading">{{page.ended?'最终成绩单':'结算预览'}}</view>
+      <view class="sub-text">水平分变化仅作汇总，结赛时不会重复计入。</view>
+      <view wx:for="{{page.standings}}" wx:key="id" class="line">
+        <view class="draw-row"><text>{{item.rankText}} · {{item.name}}</text><text class="tag blue">赛季 {{item.points}} 分</text></view>
+        <view class="sub-text">{{item.wins}} 胜 {{item.losses}} 负 · 水平分 {{item.deltaText}}</view>
+      </view>
+    </view>
+    <view wx:if="{{page.manager && page.active && page.action}}" class="card">
+      <button disabled="{{busy}}" bindtap="confirm">{{page.nextLabel}}</button>
+    </view>
+    <view wx:if="{{page.upcoming.length}}" class="card">
+      <view class="heading" bindtap="toggleSchedule">待打赛程 · {{page.upcoming.length}} 场　{{scheduleOpen?'收起':'展开'}}</view>
+      <block wx:if="{{scheduleOpen}}"><view wx:for="{{page.upcoming}}" wx:key="index" class="line sub-text">第 {{item.wave}} 批 · {{item.pair}}</view></block>
+    </view>
+    <view wx:if="{{page.history.length}}" class="card">
+      <view class="heading" bindtap="toggleHistory">已赛对阵 · {{page.history.length}} 场　{{historyOpen?'收起':'展开'}}</view>
+      <block wx:if="{{historyOpen}}"><view wx:for="{{page.history}}" wx:key="index" class="line"><view>{{item.pair}}</view><view class="sub-text">{{item.score}}　{{item.state}}</view></view></block>
+    </view>
+  </block>
+</view>

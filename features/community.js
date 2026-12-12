@@ -1,0 +1,226 @@
+import {numberOf,playerNo} from './official.js';
+import {publicName} from './public.js';
+const img=(v,fail)=>{
+  if(typeof v==='string' && v.length<=84000 && /^data:image\/(?:jpeg;base64,\/9j\/|png;base64,iVBORw0KGgo)[A-Za-z0-9+/]{8,}={0,2}$/.test(v))return v;
+  if(!/^cloud:\/\/[\w./-]{5,380}$/.test(v)) fail(400,'请上传图片');
+  return v;
+};
+const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
+export async function communityApi(ctx) {
+  const {path,me,data,method,pool,integer,clean,fail,transaction,row,rows,isPlatformAdmin,clubAuthority,removeDelegate,hasTeamLock}=ctx;
+  if(!me) fail(401,'请先登录');
+  const action=path.split('/')[3], admin=isPlatformAdmin(me);
+  if(method==='GET') {
+    if(action==='notices') return rows(pool,'SELECT * FROM notices WHERE player_id=? ORDER BY id DESC LIMIT 100',[me.id]);
+    if(action==='inbox') {
+      const cases=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,w.detail,w.status,w.reply,w.created_at,
+        ${publicName('p')} nickname, IF(w.kind IN ('identity','feedback'),NULL,c.name) name,
+        IF(w.kind='certify',NULL,CAST(w.payload AS CHAR)) payload FROM casework w JOIN players p ON p.id=w.author LEFT JOIN clubs c ON c.id=w.object_id
+        WHERE w.kind IN ('certify','handover','nominate','feedback','identity','move','close','reopen') AND
+         (? OR w.author=? OR w.kind='handover' AND w.payload->>'$.target'=? OR w.kind='nominate' AND c.owner_id=?)
+         ORDER BY w.id DESC`,[admin,me.id,String(me.id),me.id]);
+      const grants=admin?await rows(pool,`SELECT g.*,${publicName('p')} nickname FROM city_grants g JOIN players p ON p.id=g.player_id WHERE g.expires_at>NOW(3)`):[];
+      const admins=admin?await rows(pool,`SELECT id,${publicName('p')} nickname FROM players p WHERE admin=1 OR role='platform_admin'`):[];
+      return {admins:admins.map(p=>({...p,number:numberOf(p.id)})),cases:cases.map(w=>{w.payload=w.payload?JSON.parse(w.payload):{};return ({...w,number:numberOf(w.author),canAct:w.status==='pending'&&w.author!==me.id&&
+        (w.kind==='handover'?w.payload.target===me.id:admin||w.kind==='nominate')})}),grants:grants.map(g=>({...g,number:numberOf(g.player_id)}))};
+    }
+    if(action==='evidence') {
+      const w=await row(pool,"SELECT author,payload FROM casework WHERE kind='certify' AND id=?",[integer(ctx.urlObj.searchParams.get('id'))]);
+      if(!w||(!admin&&w.author!==me.id)) fail(403,'无权查看材料');
+      return w.payload;
+    }
+    fail(404,'页面不存在');
+  }
+  return transaction(async db=>{
+    const record=async(target,detail={})=>db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',
+      [me.id,action,target,JSON.stringify(detail)]);
+    const tell=async(to,title,detail)=>db.execute('INSERT INTO notices(player_id,title,detail) VALUES (?,?,?)',[to,title,detail.slice(0,500)]);
+    const submit=async(kind,id,detail,payload={})=>{
+      if(kind!=='feedback' && await row(db,"SELECT 1 FROM casework WHERE kind=? AND object_id=? AND status='pending' FOR UPDATE",[kind,id])) fail(409,'已有申请，请先查看进度');
+      const [r]=await db.execute('INSERT INTO casework(author,kind,object_id,detail,payload) VALUES (?,?,?,?,?)',[me.id,kind,id,clean(detail,'说明',500),JSON.stringify(payload)]);
+      return {ok:true,id:r.insertId};
+    };
+    if(action==='add-admin'||action==='remove-admin'){
+      if(!admin) fail(403,'仅平台管理员可操作');
+      const id=playerNo(data.number,fail),add=action==='add-admin';
+      const admins=await rows(db,"SELECT id FROM players WHERE admin=1 OR role='platform_admin' ORDER BY id FOR UPDATE");
+      if(!admins.some(p=>p.id===me.id)) fail(403,'权限已变更');
+      const target=await row(db,'SELECT id,review_status,wechat_openid FROM players WHERE id=? FOR UPDATE',[id]);
+      if(!target||add&&(!target.wechat_openid||target.review_status!=='approved')) fail(409,'请使用已登记的微信账号');
+      if(add===admins.some(p=>p.id===id)) fail(409,'管理员名单已变更，请刷新');
+      if(!add&&!await row(db,"SELECT 1 FROM players WHERE id<>? AND wechat_openid IS NOT NULL AND (role='platform_admin' OR admin=1) AND review_status='approved' FOR SHARE",[id])) fail(409,'请先设置另一位有效的微信管理员');
+      const reason=clean(data.reason,'原因',200);
+      await db.execute(`UPDATE players SET admin=?,role=IF(?,'platform_admin',IF(
+        EXISTS(SELECT 1 FROM clubs WHERE owner_id=?) OR EXISTS(SELECT 1 FROM club_admins WHERE player_id=?),'club_admin','player')) WHERE id=?`,
+        [add,add,id,id,id]);
+      await record(id,{reason});
+      await tell(id,'平台权限变更',add?'已设为平台管理员':'已撤销平台管理权限');
+      return {ok:true};
+    }
+    if(action==='seen') {
+      await db.execute('UPDATE notices SET seen=1 WHERE player_id=? AND id<=?',[me.id,integer(data.id)]);
+      return {ok:true};
+    }
+    if(action==='feedback') return submit('feedback',me.id,data.detail);
+    if(action==='identity') return submit('identity',me.id,data.detail);
+    if(['approve','reject'].includes(action)) {
+      const w=await row(db,"SELECT * FROM casework WHERE id=? AND kind IN ('certify','handover','nominate','feedback','identity','move','close','reopen') FOR UPDATE",[integer(data.id)]);
+      if(!w||w.status!=='pending') fail(409,'申请已处理');
+      const ok=action==='approve', clubId=w.object_id, target=w.payload?.target;
+      const club=await row(db,'SELECT * FROM clubs WHERE id=? FOR UPDATE',[clubId]);
+      const reply=clean(data.reply,'处理说明',500);
+      if(w.author===me.id) fail(403,'不能审核自己的申请');
+      if(w.kind==='handover' ? target!==me.id : !admin && !(w.kind==='nominate'&&club.owner_id===me.id)) fail(403,'无审核权限');
+      if(ok && ['certify','nominate'].includes(w.kind)&&club.suspended_until>Date.now()) fail(409,'停赛期间不可增加授权或认证');
+      if(ok && ['move','close','reopen'].includes(w.kind)) {
+        if(club.owner_id!==w.author) fail(409,'负责人已更换，请现任负责人重新申请');
+        if(w.kind==='reopen') await db.execute('DELETE FROM club_closures WHERE club_id=?',[clubId]);
+        else {
+          if(await row(db,`SELECT 1 FROM events e LEFT JOIN event_control ec ON ec.event_id=e.id
+            LEFT JOIN live_sessions l ON l.event_id=e.id WHERE e.club_id=? AND ec.cancelled_at IS NULL
+            AND COALESCE(ec.ended_at,l.ended_at) IS NULL AND (e.starts_at>=NOW(3) OR l.opened_at IS NOT NULL
+            OR EXISTS(SELECT 1 FROM matches m WHERE m.event_id=e.id AND m.status IN ('scheduled','reported'))) LIMIT 1 FOR UPDATE`,[clubId])) fail(409,'请先处理未结束的赛事');
+          if(w.kind==='close') await db.execute('INSERT INTO club_closures(club_id,reason) VALUES (?,?)',[clubId,w.detail.slice(0,300)]);
+          if(w.kind==='move'){
+            const v=w.payload;
+            await db.execute('UPDATE clubs SET name=?,province=?,city=?,district=?,address=?,verified=0 WHERE id=?',[v.name,v.province,v.city,v.district,v.address,clubId]);
+            await db.execute('UPDATE club_details SET certified=0 WHERE club_id=?',[clubId]);
+          }
+        }
+      }
+      if(ok && w.kind==='certify') {
+        await db.execute('UPDATE club_details SET certified=1 WHERE club_id=?',[clubId]);
+        await db.execute('UPDATE clubs SET verified=1 WHERE id=?',[clubId]);
+      }
+      if(ok && w.kind==='identity') {
+        const name=clean(data.real_name,'核验后的姓名',40), phone=clean(data.phone,'核验后的手机号',11);
+        if(!/^1[3-9]\d{9}$/.test(phone)) fail(400,'手机号码格式不正确');
+        if(await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? FOR UPDATE',[phone,w.author])) fail(409,'已有其他账号使用该手机，请核实身份');
+        await db.execute('UPDATE players SET real_name=?,phone=? WHERE id=?',[name,phone,w.author]);
+      }
+      if(ok && ['handover','nominate'].includes(w.kind)) {
+        if(!await row(db,"SELECT 1 FROM club_members m JOIN players p ON p.id=m.player_id WHERE m.club_id=? AND m.player_id=? AND p.review_status='approved' FOR UPDATE",[clubId,target])) fail(409,'候选人已不在本馆');
+        if(w.kind==='handover'){
+          if(club.owner_id!==w.author) fail(409,'负责人已经变动');
+          await db.execute('UPDATE clubs SET owner_id=? WHERE id=?',[target,clubId]);
+          await db.execute('DELETE FROM club_admins WHERE club_id=? AND player_id IN (?,?)',[clubId,target,w.author]);
+          await db.execute("UPDATE players SET role='player' WHERE id=? AND role='club_admin' AND NOT EXISTS(SELECT 1 FROM clubs WHERE owner_id=?) AND NOT EXISTS(SELECT 1 FROM club_admins WHERE player_id=?)",[w.author,w.author,w.author]);
+        } else {
+          if(!await row(db,'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=?',[clubId,w.author])) fail(409,'提名人已无管理权限');
+          await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)',[clubId,target,me.id]);
+        }
+        await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player' AND admin=0",[target]);
+        await tell(target,'俱乐部权限更新',club.name);
+      }
+      await db.execute('UPDATE casework SET reply=?,handler=?,status=?,handled_at=NOW(3) WHERE id=?',[reply,me.id,ok?'approved':'rejected',w.id]);
+      await tell(w.author,ok?'申请已处理':'申请退回',reply);
+      await record(w.id,{kind:w.kind,reply}); return {ok:true};
+    }
+    if(['authorize','revoke-city'].includes(action)){
+      if(!admin) fail(403,'仅平台管理员可授权');
+      const player=playerNo(data.number,fail);
+      if(!await row(db,"SELECT 1 FROM players WHERE id=? AND review_status='approved' FOR SHARE",[player])) fail(404,'请核实球员编号');
+      const province=clean(data.province,'省份',30), city=clean(data.city,'城市',30);
+      if(action==='authorize'){
+        const days=integer(data.days);
+        if(days>365) fail(400,'单次授权不超过一年');
+        await db.execute('INSERT INTO city_grants(player_id,province,city,expires_at) VALUES (?,?,?,DATE_ADD(NOW(3),INTERVAL ? DAY)) ON DUPLICATE KEY UPDATE expires_at=DATE_ADD(NOW(3),INTERVAL ? DAY)',[player,province,city,days,days]);
+      } else await db.execute('DELETE FROM city_grants WHERE player_id=? AND province=? AND city=?',[player,province,city]);
+      await tell(player,'城市赛事管理权限更新',province+' '+city+(action==='authorize'?' · 有效 '+data.days+' 天':' · 已收回'));
+      await record(player,{province,city,days:data.days}); return {ok:true};
+    }
+    const player=await row(db,'SELECT * FROM players WHERE id=? FOR UPDATE',[me.id]);
+    await db.execute('INSERT IGNORE INTO player_details(player_id) VALUES (?)',[me.id]);
+    const d=await row(db,'SELECT * FROM player_details WHERE player_id=? FOR UPDATE',[me.id]);
+    if(action==='region'){
+      if(!Array.isArray(data.region)) fail(400,'请选择地区');
+      const region=fields(data.region,clean);
+      if([d.province,d.city,d.district].every((v,i)=>v===region[i])) return {ok:true};
+      const official=await row(db,'SELECT 1 FROM rating_ledger WHERE player_id=? AND qr_weight>0 LIMIT 1',[me.id]);
+      if(official&&d.moved_at&&Date.now()-new Date(d.moved_at).getTime()<90*86400000) fail(409,'修改常住地区未满 90 天');
+      await db.execute('UPDATE player_details SET province=?,city=?,district=?,moved_at=IF(?,NOW(3),NULL) WHERE player_id=?',[...region,Boolean(official&&d.district),me.id]);
+      await db.execute('UPDATE players SET city=? WHERE id=?',[region[1],me.id]);
+      return {ok:true};
+    }
+    if(action==='avatar'){
+      await db.execute('UPDATE player_details SET avatar_url=? WHERE player_id=?',[img(data.url,fail),me.id]);return {ok:true};
+    }
+    const id=integer(data.club_id);
+    const club=await row(db,'SELECT * FROM clubs WHERE id=? FOR UPDATE',[id]);
+    const auth=await clubAuthority(db,id,me,true);
+    if(['primary','leave'].includes(action)){
+      if(!await row(db,'SELECT 1 FROM club_members WHERE club_id=? AND player_id=? FOR UPDATE',[id,me.id])) fail(409,'请先入会');
+      if(action==='leave'&&auth.manager) fail(409,'请先完成管理交接或解除管理员身份');
+      if(action==='primary' && await row(db,'SELECT 1 FROM club_closures WHERE club_id=?',[id])) fail(409,'组织已停业');
+      if(action==='primary' && player.club_id===id) return {ok:true};
+      if(action==='primary'||player.club_id===id) {
+        if(await hasTeamLock(db,me.id)||await row(db,`SELECT 1 FROM registrations r JOIN events e ON e.id=r.event_id LEFT JOIN event_control c ON c.event_id=e.id
+          WHERE r.player_id=? AND e.format='team' AND c.ended_at IS NULL AND c.cancelled_at IS NULL AND NOT EXISTS(SELECT 1 FROM team_settings t WHERE t.event_id=e.id) LIMIT 1`,[me.id])) fail(409,'有团体报名，请在截止前退队或等待结赛');
+        if(d.team_lock_until && Date.now()<new Date(d.team_lock_until).getTime()) fail(409,'团体出场或上次换队未满 90 天');
+        await db.execute('UPDATE players SET club_id=?,club_bound_at=NOW(3) WHERE id=?',[action==='primary'?id:null,me.id]);
+        if(d.team_lock_until && action==='primary') await db.execute('UPDATE player_details SET team_lock_until=NOW(3)+INTERVAL 90 DAY WHERE player_id=?',[me.id]);
+      }
+      if(action==='leave') await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,me.id]);
+      await record(id,{previous:player.club_id});return {ok:true};
+    }
+    if(action==='resign') {
+      if(auth.ownerId===me.id || !await removeDelegate(db,id,me.id)) fail(409,'负责人请先交接');
+      await record(id);return {ok:true};
+    }
+    if(!auth.manager&&!admin) fail(403,'仅本馆管理员可操作');
+    if(['certify','nominate'].includes(action)&&club.suspended_until>Date.now()) fail(409,'停赛期间不可增加授权或认证');
+    if(['move','close','reopen'].includes(action)){
+      if(club.owner_id!==me.id) fail(403,'仅现任负责人可提交');
+      const closed=await row(db,'SELECT 1 FROM club_closures WHERE club_id=?',[id]);
+      if((action==='reopen')!==Boolean(closed)) fail(409,'营业状态已变更，请刷新');
+      const before={name:club.name,province:club.province,city:club.city,district:club.district,address:club.address};
+      const after=action==='move'?{name:clean(data.name,'名称',60),province:clean(data.province,'省份',30),city:clean(data.city,'城市',30),district:clean(data.district,'区县',30),address:clean(data.address,'详细地址',120)}:{};
+      return submit(action,id,data.detail,{...after,before});
+    }
+    if(action==='remove'){
+      if(!auth.canRevoke) fail(403,'仅负责人或平台可清退会员');
+      const target=playerNo(data.number,fail);
+      if((await clubAuthority(db,id,{id:target},true)).manager) fail(409,'先解除管理权限');
+      const p=await row(db,'SELECT club_id FROM players WHERE id=? FOR UPDATE',[target]);
+      if(p?.club_id===id) {
+        if(await hasTeamLock(db,target)||await row(db,'SELECT 1 FROM player_details WHERE player_id=? AND team_lock_until>NOW(3)',[target])) fail(409,'球员仍在团体锁定期');
+        await db.execute('UPDATE players SET club_id=NULL WHERE id=?',[target]);
+      }
+      const [deleted]=await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,target]);
+      if(!deleted.affectedRows) fail(409,'该球员已不在本馆');
+      await tell(target,'会员关系已解除',club.name+' · '+clean(data.reason,'清退说明',200));
+    } else if(action==='edit') {
+      if(club.org_type==='venue'&&!data.table_count)fail(400,'实体球馆请填写实际可用球台数');
+      await db.execute('UPDATE clubs SET table_count=? WHERE id=?',[data.table_count===0?0:integer(data.table_count),id]);
+      await db.execute('UPDATE club_details SET intro=?,cover=COALESCE(?,cover) WHERE club_id=?',[clean(data.intro,'简介',240),data.cover?img(data.cover,fail):null,id]);
+    } else if(action==='certify') {
+      if(await row(db,'SELECT 1 FROM club_closures WHERE club_id=?',[id])) fail(409,'组织已停业');
+      const files=data.files;
+      const {kind}=await row(db,'SELECT kind FROM club_details WHERE club_id=?',[id]);
+      if(!Array.isArray(files)||files.length!==(['company','association'].includes(kind)?2:3)||files.some(f=>!/^data:image\/(jpeg|png);base64,[\w+/=]{30,230000}$/.test(f))) fail(400,'请按组织类型提交压缩后的材料');
+      return submit('certify',id,data.detail,{files});
+    } else if(action==='uncertify'&&admin) {
+      const reason=clean(data.reason,'原因',300);
+      await db.execute('UPDATE club_details SET certified=0 WHERE club_id=?',[id]);
+      await db.execute('UPDATE clubs SET verified=0 WHERE id=?',[id]);
+      if(club.owner_id) await tell(club.owner_id,'认证已撤销',reason);
+    } else if(['handover','nominate','takeover'].includes(action)) {
+      const target=playerNo(data.number,fail);
+      if(!await row(db,"SELECT 1 FROM club_members m JOIN players p ON p.id=m.player_id WHERE m.club_id=? AND m.player_id=? AND p.review_status='approved' FOR SHARE",[id,target])||target===club.owner_id||target===me.id) fail(409,'请指定其他已登记会员');
+      if(action==='takeover'){
+        if(!admin) fail(403,'仅平台核实后可接管');
+        clean(data.reason,'核实说明',300);
+        await db.execute('UPDATE clubs SET owner_id=? WHERE id=?',[target,id]);
+        await db.execute('DELETE FROM club_admins WHERE club_id=? AND player_id=?',[id,target]);
+        await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player'",[target]);
+        if(club.owner_id) await tell(club.owner_id,'负责人已变更',club.name+' '+data.reason);
+        await tell(target,'已接管俱乐部',club.name);
+      } else {
+        if(action==='handover' && me.id!==club.owner_id) fail(403,'仅现任负责人可以发起交接');
+        await tell(action==='handover'?target:club.owner_id||target,'俱乐部管理申请',club.name+' · 请在我的查看');
+        return submit(action,id,data.detail,{target});
+      }
+    } else fail(404,'操作不存在');
+    await record(id,{number:data.number,reason:data.reason,previous:club.owner_id,priorTableCount:club.table_count,newTableCount:data.table_count});return {ok:true};
+  });
+}

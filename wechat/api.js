@@ -2,7 +2,8 @@ const { apiBase, cloudEnv, cloudService } = require('./config');
 
 const AUTH_PATHS = ['login', 'register', 'auth/wechat'];
 
-async function request(path, data) {
+let refreshing;
+async function request(path, data, renewed=false) {
   const sessionKey = cloudEnv ? 'clubSession:' + cloudEnv + ':' + cloudService : 'clubSession';
   const session = wx.getStorageSync(sessionKey);
   const method = data === undefined ? 'GET' : 'POST';
@@ -27,6 +28,17 @@ async function request(path, data) {
       url: apiBase + path, method, header, data, success: resolve,
       fail() { reject(new Error('连接失败，请检查服务地址和网络后下拉刷新')); }
     }));
+  }
+  // Renew only a session that was already present. Never repeat a write
+  // implicitly, especially after changing the signed-in WeChat account.
+  if(cloudEnv && session && !renewed && !AUTH_PATHS.includes(path) && path!=='logout' &&
+      (response.statusCode===401 || (path==='me' && response.statusCode===200 && !response.data))) {
+    if(wx.getStorageSync(sessionKey)===session) {
+      if(!refreshing)refreshing=request.wechatLogin().finally(()=>{refreshing=null;});
+      await refreshing;
+    }
+    if(method==='GET')return request(path,undefined,true);
+    throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
   }
   if (response.statusCode < 200 || response.statusCode >= 300) {
     throw new Error((response.data && response.data.error) || '请求失败，请刷新重试');

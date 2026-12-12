@@ -15,6 +15,8 @@ Page({
     wechatPhoneConfigured: false,
     gender: 'M',
     city: '徐州市',
+    region: [],
+    regionText: '',
     initial_rating: 1100,
     club_id: '',
     clubDisplay: '',
@@ -30,7 +32,7 @@ Page({
     theme.apply(this);
   },
 
-  async loadInit() {
+  async loadInit(keepDraft = false) {
     try {
       const [me, meta, clubsRaw] = await Promise.all([
         api('me').catch(() => null),
@@ -42,15 +44,24 @@ Page({
         shortTitle: String(l.label || '').split(' · ')[0] || l.label,
       }));
       const clubs = (clubsRaw || []).map(c => ({ id: c.id, displayName: c.name + ' (' + c.city + ')' }));
+      if (clubs.length) clubs.unshift({ id: '', displayName: '暂不申请' });
       const next = { levels, clubs, wechatPhoneConfigured: Boolean(meta.wechatPhoneConfigured) };
       if (me) {
         next.me = me;
         next.reviewStatusText = reviewLabels[me.review_status] || '';
-        if (me.nickname && !String(me.nickname).startsWith('微信球友')) next.nickname = me.nickname;
+        if (keepDraft && me.review_status !== 'approved') {
+          this.setData(next);
+          return;
+        }
+        if (me.nickname && me.nickname!==me.real_name && !String(me.nickname).startsWith('微信球友')) next.nickname = me.nickname;
         if (me.real_name) next.real_name = me.real_name;
         if (me.phone) next.phone = me.phone;
         if (me.gender) next.gender = me.gender;
         if (me.city) next.city = me.city;
+        if (me.province && me.city && me.district) {
+          next.region=[me.province,me.city,me.district];
+          next.regionText=next.region.join(' · ');
+        }
         if (me.initial_rating) next.initial_rating = me.initial_rating;
         if (me.club_id) {
           const found = clubs.find(c => c.id === me.club_id);
@@ -72,6 +83,11 @@ Page({
     this.setData({ gender: e.currentTarget.dataset.gender, error: '' });
   },
 
+  pickRegion(e) {
+    const region=e.detail.value;
+    this.setData({region,regionText:region.join(' · '),city:region[1],error:''});
+  },
+
   pickLevel(e) {
     this.setData({ initial_rating: Number(e.currentTarget.dataset.points), error: '' });
   },
@@ -89,7 +105,7 @@ Page({
   async ensureWechatSession() {
     const extra = this.data.nickname.trim() ? { nickname: this.data.nickname.trim() } : {};
     const authRes = await api.wechatLogin(extra);
-    await this.loadInit();
+    await this.loadInit(true);
     return authRes;
   },
 
@@ -148,7 +164,7 @@ Page({
         await this.ensureWechatSession();
       }
       const result = await api('reapply', {
-        nickname: nickname || realName,
+        nickname: nickname || undefined,
         real_name: realName,
         phone,
         gender: this.data.gender,
@@ -156,6 +172,14 @@ Page({
         initial_rating: Number(this.data.initial_rating) || 1100,
         club_id: this.data.club_id || undefined,
       });
+      if (this.data.region.length===3) {
+        try {await api('community/region',{region:this.data.region});}
+        catch (err) {
+          wx.showModal({title:'参赛资料已保存',content:'常住地区未保存，请稍后在「我的」补充。'+err.message,
+            showCancel:false,complete:()=>this.backToEvents()});
+          return;
+        }
+      }
       wx.showToast({ title: result.review_status === 'approved' ? '已登记，可报名' : '资料已提交复核', icon: 'none' });
       wx.switchTab({ url: '/pages/events/index' });
     } catch (err) {

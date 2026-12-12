@@ -1,108 +1,117 @@
 const api = require('../../api');
 const theme = require('../../theme');
-const { friendlyDivShort } = require('../../utils');
+const {friendlyDivShort}=require('../../utils');
+
+function display(p,mode,me) {
+  const isMine=p.id===me;
+  const qr=mode==='qr';
+  return {id:p.id,isMine,rank:p.rank,medal:p.rank<=3?p.rank:0,avatar:p.avatar_url,initial:Array.from(p.nickname)[0],
+    name:p.nickname+(isMine?'（我）':''),badge:qr?p.streakLabel:p.champions?p.champions+' 冠':'',
+    meta:qr?p.wins+'胜 '+(p.played-p.wins)+'负 · 胜率 '+p.winRate+'%':
+      (friendlyDivShort[p.track]||p.track)+' · 计入 '+p.eventsCounted+' 站',
+    club:p.club_name||'自由球员',number:p.number,points:qr?p.rating:p.seasonQp};
+}
+function selfLine(own,mode,title,scope,hasClub) {
+  if(!own) return null;
+  const qr=mode==='qr';
+  const hit=own[mode];
+  if(hit) return {name:'我在'+title+'排第 '+hit.rank+' 名',action:'我的战绩',points:qr?hit.rating:hit.seasonQp};
+  if(scope==='club'&&!hasClub) return {name:'暂未选择主战俱乐部',action:'查看俱乐部',tab:'clubs'};
+  if(!own.included) return {name:'当前查看其他地区',action:'回到我的地区',local:true};
+  if(!qr) return {name:'该赛季和组别暂无我的赛季分',action:'我的战绩'};
+  if(own.remaining) return {name:'已完成 '+own.played+'/5 场，再打 '+own.remaining+' 场正式赛上榜',points:own.rating,action:'找比赛',tab:'events'};
+  if(own.inactive) return {name:'超过 90 天未参赛，打 1 场正式赛恢复排名',points:own.rating,action:'找比赛',tab:'events'};
+  return {name:'我的水平分不在当前分组',action:'查看全部组别',reset:true};
+}
 
 Page({
-  data: {
-    largeFont: false,
-    rankMode: 'qr',
-    rankTrack: 'all',
-    trackOptions: [
-      { key: 'all', label: '全部' },
-      { key: '精英公开组 Open', label: '公开组' },
-      { key: '高手组 U1900', label: '高手组' },
-      { key: '进阶组 U1600', label: '进阶组' },
-      { key: '新秀组 U1300', label: '新秀组' },
-    ],
-    ranksQr: [],
-    ranksQp: [],
-    ownSummary: null,
-    meId: null,
-    loading: true,
-    loaded: false,
-    loadError: '',
+  data:{
+    largeFont:false,rankMode:'qr',rankTrack:'all',
+    trackOptions:[{key:'all',label:'全部'},{key:'精英公开组 Open',label:'公开组'},
+      {key:'高手组 U1900',label:'高手组'},{key:'进阶组 U1600',label:'进阶组'},{key:'新秀组 U1300',label:'新秀组'}],
+    scopes:[{key:'national',label:'全国'},{key:'province',label:'省'},{key:'city',label:'市'},
+      {key:'district',label:'区县'},{key:'club',label:'主战俱乐部'}],
+    scope:'national',region:[],title:'全国',needRegion:false,keyword:'',seasons:[],seasonName:'',
+    list:[],count:0,ownSummary:null,loading:true,loaded:false,loadError:''
   },
-
-  onShow() {
-    theme.apply(this);
-    this.refresh();
+  onShow(){theme.apply(this);this.initialize();},
+  onHide(){clearTimeout(this.searchTimer);this.revision=(this.revision||0)+1;},
+  onUnload(){clearTimeout(this.searchTimer);this.revision=(this.revision||0)+1;},
+  async onPullDownRefresh(){try{await this.initialize();}finally{wx.stopPullDownRefresh();}},
+  onReachBottom(){this.more();},
+  async initialize(){
+    const rev=this.revision=(this.revision||0)+1;
+    this.setData({loading:true,loaded:false,loadError:'',list:[],ownSummary:null});
+    try{
+      const me=await api('me');
+      if(rev!==this.revision) return;
+      this.me=me||{};
+      this.storage='ranking-range-v1-'+(this.me.id||'visitor');
+      const saved=wx.getStorageSync(this.storage)||{};
+      const mine=[this.me.province,this.me.city,this.me.district];
+      this.home=mine.every(Boolean)?mine:[];
+      const region=saved.custom&&Array.isArray(saved.region)?saved.region:this.home;
+      this.custom=!!saved.custom;
+      let scope=saved.scope||(region.length?'district':'national');
+      if(!region.length&&scope!=='national'&&scope!=='club') scope='national';
+      this.setData({needRegion:!!this.me.id&&!this.home.length,region,scope});
+      await this.load();
+    }catch(e){if(rev===this.revision)this.setData({loadError:e.message,loading:false});}
   },
-
-  async onPullDownRefresh() {
-    try { await this.refresh(); } finally { wx.stopPullDownRefresh(); }
+  switchMode(e){this.setData({rankMode:e.currentTarget.dataset.mode});this.render();},
+  switchTrack(e){this.setData({rankTrack:e.currentTarget.dataset.track});this.load();},
+  saveScope(scope,region,custom){
+    this.custom=custom;
+    wx.setStorageSync(this.storage,{scope,region:custom?region:[],custom});
+    this.setData({scope,region});
+    this.load();
   },
-
-  switchMode(e) {
-    this.setData({ rankMode: e.currentTarget.dataset.mode }, () => this.updateOwnSummary());
+  switchScope(e){this.saveScope(e.currentTarget.dataset.key,this.data.region,this.custom);},
+  selectRegion(e){this.saveScope(e.currentTarget.dataset.key||'district',e.detail.value,true);},
+  selectSeason(e){this.season=this.data.seasons[Number(e.detail.value)].code;this.load();},
+  search(e){
+    this.setData({keyword:e.detail.value});
+    clearTimeout(this.searchTimer);
+    this.searchTimer=setTimeout(()=>this.load(),300);
   },
-
-  switchTrack(e) {
-    const rankTrack = e.currentTarget.dataset.track;
-    if (rankTrack === this.data.rankTrack) return;
-    this.setData({ rankTrack, loaded: false, loadError: '', ownSummary: null }, () => this.refresh());
+  clearSearch(){clearTimeout(this.searchTimer);this.setData({keyword:''});this.load();},
+  more(){if(!this.data.loading&&this.data.list.length<this.data.count) this.load(true);},
+  async load(append=false){
+    if(!this.me)return;
+    clearTimeout(this.searchTimer);
+    const rev=this.revision=(this.revision||0)+1;
+    const {scope,region,rankTrack,keyword}=this.data;
+    const title={national:'全国',club:this.me.club_name||'主战俱乐部',province:region[0],city:region[1],district:region[2]}[scope];
+    this.setData({title,loading:true,loadError:'',...(append?{}:{list:[],loaded:false,ownSummary:null})});
+    const page=append?this.page+1:1;
+    const params={scope,province:region[0],city:region[1],district:region[2],club_id:this.me.club_id,
+      track:rankTrack,q:keyword.trim(),season:this.season,page};
+    const query=Object.keys(params).filter(k=>params[k]).map(k=>k+'='+encodeURIComponent(params[k])).join('&');
+    try{
+      const res=await api('rankings?'+query);
+      if(rev!==this.revision)return;
+      this.page=page;
+      if(append){res.qr=this.boards.qr.concat(res.qr);res.qp=this.boards.qp.concat(res.qp);}
+      this.boards=res;
+      this.setData({seasonName:res.season.name,seasons:res.seasons,seasonIndex:Math.max(0,res.seasons.findIndex(s=>s.code===res.season.code))});
+      this.render();
+    }catch(e){if(rev===this.revision)this.setData({loadError:e.message});}
+    finally{if(rev===this.revision)this.setData({loading:false});}
   },
-
-  updateOwnSummary() {
-    const { meId, rankMode, ranksQr, ranksQp } = this.data;
-    if (!meId) {
-      this.setData({ ownSummary: null });
-      return;
-    }
-    const list = rankMode === 'qr' ? ranksQr : ranksQp;
-    const hit = list.find(item => item.id === meId);
-    if (!hit) {
-      this.setData({ ownSummary: null });
-      return;
-    }
-    this.setData({
-      ownSummary: {
-        left: '我的排名：第 ' + hit.rank + ' 名 · ' + hit.nickname,
-        right: (rankMode === 'qr' ? hit.rating + ' 分' : hit.seasonQp + ' 赛季分'),
-      },
-    });
+  render(){
+    if(!this.boards||!this.me)return;
+    const {rankMode,title,scope}=this.data;
+    const {own,totals}=this.boards;
+    this.setData({list:this.boards[rankMode].map(p=>display(p,rankMode,this.me.id)),count:totals[rankMode],
+      ownSummary:selfLine(own,rankMode,title,scope,!!this.me.club_id),loaded:true});
   },
-
-  async refresh() {
-    const revision = (this.revision = (this.revision || 0) + 1);
-    this.setData({ loading: true });
-    try {
-      const rankPath = 'rankings?track=' + encodeURIComponent(this.data.rankTrack);
-      const [meRes, rankRes] = await Promise.allSettled([api('me'), api(rankPath)]);
-      if (revision !== this.revision) return;
-      if (rankRes.status === 'rejected') throw rankRes.reason;
-
-      const me = meRes.status === 'fulfilled' ? meRes.value : null;
-      const meId = me ? me.id : null;
-      const raw = rankRes.value || { qr: [], qp: [] };
-
-      const ranksQr = (raw.qr || []).map(p => {
-        const isMine = Boolean(meId && p.id === meId);
-        const club = p.club_name || '自由球友';
-        return {
-          ...p,
-          isMine,
-          displayName: isMine ? p.nickname + '（我）' : p.nickname,
-          metaLine: club + ' · ' + p.wins + '胜 ' + (p.played - p.wins) + '负',
-        };
-      });
-
-      const ranksQp = (raw.qp || []).map(p => {
-        const isMine = Boolean(meId && p.id === meId);
-        const club = p.club_name || '自由球友';
-        const trackName = friendlyDivShort[p.track] || p.track;
-        return {
-          ...p,
-          isMine,
-          displayName: isMine ? p.nickname + '（我）' : p.nickname,
-          metaLine: trackName + ' · ' + club + ' · 计入 ' + p.eventsCounted + ' 站',
-        };
-      });
-
-      this.setData({ meId, ranksQr, ranksQp, loaded: true, loadError: '' }, () => this.updateOwnSummary());
-    } catch (err) {
-      if (revision === this.revision) this.setData({ loadError: err.message });
-    } finally {
-      if (revision === this.revision) this.setData({ loading: false });
-    }
+  fillRegion(){wx.switchTab({url:'/pages/profile/index'});},
+  visitOwn(){
+    const s=this.data.ownSummary;
+    if(s.tab)return wx.switchTab({url:'/pages/'+s.tab+'/index'});
+    if(s.local)return this.saveScope(this.home.length?'district':'national',this.home,false);
+    if(s.reset){this.setData({rankTrack:'all'});return this.load();}
+    wx.navigateTo({url:'/pages/player/index'});
   },
+  visit(e){wx.navigateTo({url:'/pages/player/index?id='+e.currentTarget.dataset.id});}
 });

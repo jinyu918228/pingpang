@@ -43,3 +43,23 @@ for (const configured of [false, true]) {
     assert.equal(destination, '/pages/events/index');
   });
 }
+
+test('首次登录保留已填写的性别、城市、自评和俱乐部',async()=>{
+  let page,submitted;
+  async function api(path,data) {
+    if (path==='me') return {review_status:'incomplete',gender:'M',city:'徐州市',initial_rating:1100};
+    if (path==='meta') return {};
+    if (path==='clubs') return [];
+    if (path==='reapply') {submitted=data; return {review_status:'approved'};}
+  }
+  api.wechatLogin=async()=>({needsProfile:true});
+  runInNewContext(source,{
+    Page(def){page=def;},require:path=>path.endsWith('/api')?api:{reviewLabels:{}},
+    wx:{showToast(){},switchTab(){}}
+  });
+  page.setData=patch=>Object.assign(page.data,patch);
+  const draft={gender:'F',city:'杭州市',initial_rating:1600,club_id:7};
+  page.setData({...draft,real_name:'球友',phone:'13900000003'});
+  await page.submitProfile();
+  for(const [key,value] of Object.entries(draft)) assert.equal(submitted[key],value);
+});

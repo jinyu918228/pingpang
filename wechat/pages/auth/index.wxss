@@ -105,3 +105,5 @@
   flex-direction: column;
   gap: 18rpx;
 }
+
+.recover-account {color:var(--accent);font-size:var(--fs-sm);text-align:center;padding:22rpx 0;}

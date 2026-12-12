@@ -7,6 +7,7 @@
     <view class="brand-title">球台</view>
     <view class="sub-text">首次登录后填写参赛资料，保存即可报名</view>
     <button class="wx-btn full-btn" disabled="{{busy}}" bindtap="handleWechatLogin">{{me ? '已授权微信登录' : '微信一键登录'}}</button>
+    <navigator wx:if="{{!me || me.review_status==='incomplete'}}" url="/pages/identity/index" class="recover-account">以前在电脑端注册过？找回原账号 ›</navigator>
     <view wx:if="{{me}}" class="authed-strip">已登录账号：{{me.nickname}}（{{reviewStatusText}}）</view>
   </view>
 
@@ -30,7 +31,7 @@
 
     <view class="field">
       <view class="field-label">球场昵称（对外展示）</view>
-      <input class="control" maxlength="30" placeholder="例如：睢宁老陈" placeholder-class="control-placeholder" value="{{nickname}}" data-key="nickname" bindinput="onInput"/>
+      <input class="control" maxlength="30" placeholder="新用户留空使用系统昵称" placeholder-class="control-placeholder" value="{{nickname}}" data-key="nickname" bindinput="onInput"/>
     </view>
 
     <view class="field">
@@ -59,8 +60,10 @@
     </view>
 
     <view class="field">
-      <view class="field-label">所在城市</view>
-      <input class="control" maxlength="40" placeholder="例如：徐州市" placeholder-class="control-placeholder" value="{{city}}" data-key="city" bindinput="onInput"/>
+      <view class="field-label">常住地区（用于地区榜）</view>
+      <picker mode="region" value="{{region}}" bindchange="pickRegion">
+        <view class="control">{{regionText || city + ' · 点击选择省市区'}}</view>
+      </picker>
     </view>
 
     <view class="field">
@@ -78,6 +81,7 @@
       <picker range="{{clubs}}" range-key="displayName" bindchange="pickClub">
         <view class="control">{{clubDisplay || '暂不申请，点击选择'}}</view>
       </picker>
+      <view class="sub-text">不入会也可报公开单打。{{club_id ? '首次实际代表俱乐部参加团体赛后，换主战须满 90 天。' : ''}}</view>
     </view>
 
     <button class="full-btn" disabled="{{busy}}" bindtap="submitProfile">{{me && me.review_status === 'rejected' ? '重新提交复核' : '保存参赛资料'}}</button>

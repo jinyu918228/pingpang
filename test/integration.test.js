@@ -76,7 +76,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   // 1. Verify HTML & Meta & seeded flagship club & season
   assert.match(await (await fetch(base)).text(), /球台/);
   const meta = (await api('meta')).result;
-  assert.equal(meta.season.code, '2026-S1');
+  assert.equal(meta.season.code, new Date(Date.now()+8*3600000).getUTCFullYear()+'-S1');
   assert.equal(meta.startingLevels.length, 6);
   assert.equal(meta.wechatPhoneConfigured, false);
   const initialClubs = (await api('clubs')).result;
@@ -138,8 +138,15 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     assert.ok(req);
     assert.equal((await api('me',undefined,actor.cookie)).result.club_id,null);
     await decide(req,reviewer);
+    const me=(await api('me',undefined,actor.cookie)).result;
+    assert.equal(me.club_id,null);
+    assert.ok(me.memberClubIds.includes(req.club_id));
+    await api('community/primary',{club_id:req.club_id},actor.cookie);
   }
-  for (const actor of [admin,a,b,sandbag]) await membership(actor,admin);
+  const own=(await requests(admin)).find(r=>r.mine);
+  await decide(own,admin,'approve',403);
+  await decide(own,admin,'cancel');
+  for (const actor of [a,b,sandbag]) await membership(actor,admin);
   // 3. Create second club & test 90-day transfer cooldown
   const creation = (
     await api(
@@ -158,8 +165,9 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   const club2 = (await api('clubs')).result.find(x => x.id === created.club_id);
   assert.equal(club2.table_count, 0);
   assert.deepEqual((await api('me',undefined,c.cookie)).result.managedClubIds,[club2.id]);
-  // c was auto-bound to club2 on creation; attempting immediate transfer back to flagship fails 409
-  await api('me/club', { club_id: flagshipId }, c.cookie, 409);
+  assert.equal((await api('me',undefined,c.cookie)).result.club_id,null);
+  await api('community/primary',{club_id:club2.id},c.cookie);
+  await api('community/primary',{club_id:flagshipId},c.cookie,409);
 
   // 4. Compliance redline checks when publishing events
   const futureStart = new Date(Date.now() + 120000).toISOString();
@@ -238,7 +246,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   await api(`events/${evSingles.id}/roster`, undefined, admin.cookie);
 
   // Close deadline & run auto-pair
-  await pool.execute('UPDATE events SET deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?', [evSingles.id]);
+  await pool.execute('UPDATE events SET starts_at=UTC_TIMESTAMP(),deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?', [evSingles.id]);
   await api(`events/${evSingles.id}/auto-pair`, {}, a.cookie, 403);
   const paired = (await api(`events/${evSingles.id}/auto-pair`, {}, admin.cookie)).result;
   assert.equal(paired.createdCount, 1);
@@ -254,8 +262,9 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   assert.deepEqual(ledger.map(r => r.player_id), [a.id, joinedOpp.id].sort((x, y) => x - y));
 
   const rankings1 = (await api('rankings')).result;
-  assert.equal(rankings1.qr.length, 2);
-  const aRank1 = rankings1.qr.find(p => p.id === a.id);
+  assert.deepEqual(rankings1.qr, []);
+  const aRank1 = (await api('me/card',undefined,a.cookie)).result;
+  assert.equal(aRank1.played,1);
   assert.ok(aRank1.rating > 1520);
   assert.ok(aRank1.rd < 220);
 
@@ -279,7 +288,10 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   assert.notEqual(ratingAfterCorrect, ratingBeforeCorrect);
 
   // 7. Test Graduation lock: award 2 U1600 T2 champion QP awards -> blocked from next U1600 event
+  await api(`events/${evSingles.id}/award-qp`, { player_id: a.id, placement: 'champion' }, admin.cookie,409);
+  await api(`event/${evSingles.id}/finish`,{},admin.cookie);
   await api(`events/${evSingles.id}/award-qp`, { player_id: a.id, placement: 'champion' }, admin.cookie);
+  await api(`events/${evSingles.id}/pair`, { a:a.id,b:joinedOpp.id,allow_rematch:true }, admin.cookie,409);
   const evSingles2 = (
     await api(
       'events',
@@ -297,6 +309,14 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     )
   ).result;
   await api(`events/${evSingles2.id}/join`, { waiver_agreed: true }, a.cookie);
+  await api(`events/${evSingles2.id}/join`, {waiver_agreed:true},joinedOpp.cookie);
+  await pool.execute('UPDATE events SET starts_at=UTC_TIMESTAMP(),deadline=UTC_TIMESTAMP()-INTERVAL 1 MINUTE WHERE id=?',[evSingles2.id]);
+  await api(`events/${evSingles2.id}/pair`,{a:a.id,b:joinedOpp.id},admin.cookie);
+  const final=(await api('matches?eventId='+evSingles2.id)).result[0];
+  await api('matches/'+final.id+'/report',{games:[[11,7],[11,8]]},admin.cookie);
+  await api('matches/'+final.id+'/confirm',{},admin.cookie);
+  assert.equal((await api('rankings')).result.qr.length,2);
+  await api(`event/${evSingles2.id}/finish`,{},admin.cookie);
   await api(`events/${evSingles2.id}/award-qp`, { player_id: a.id, placement: 'champion' }, admin.cookie);
   const evSingles3 = (
     await api(
@@ -344,7 +364,8 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   await appoint(c,d);
   assert.ok((await requests(d)).some(r => r.canReview && r.applicant_id === ePlayer.id));
   await membership(ePlayer,d);
-  await appoint(d,ePlayer);
+  await appoint(d,ePlayer,'grant',403);
+  await appoint(c,ePlayer);
   await appoint(d,ePlayer,'revoke',403);
   await appoint(admin,c,'revoke',409);
   await api(`clubs/${club2.id}/members`,undefined,b.cookie,403);
@@ -372,7 +393,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   for (const p of [a, b, c, d, ePlayer]) {
     await api(`events/${evTeam.id}/join`, { waiver_agreed: true }, p.cookie);
   }
-  await pool.execute('UPDATE events SET deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?', [evTeam.id]);
+  await pool.execute('UPDATE events SET starts_at=UTC_TIMESTAMP(),deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?', [evTeam.id]);
 
   const tmRes = (
     await api(
@@ -410,7 +431,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
       capacity: 4, starts_at: futureStart, deadline: futureDeadline,
     },d.cookie)).result;
     for (const p of [d,ePlayer]) await api(`events/${event.id}/join`,{waiver_agreed:true},p.cookie);
-    await pool.execute('UPDATE events SET deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?',[event.id]);
+    await pool.execute('UPDATE events SET starts_at=UTC_TIMESTAMP(),deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?',[event.id]);
     await api(`events/${event.id}/auto-pair`,{},ePlayer.cookie);
     const match = (await api('matches')).result.find(m => m.event_id === event.id);
     assert.equal(match.event_club_id,club2.id);
@@ -418,10 +439,11 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     const games = [[11,7],[11,6]];
     await api(path+'/report',{games},b.cookie,403);
     await api(path+'/report',{games},d.cookie);
-    await api(path+'/confirm',{},ePlayer.cookie);
+    await api(path+'/confirm',{},ePlayer.cookie,403);
+    await api(path+'/confirm',{},c.cookie);
     await appoint(c,d,'revoke');
     await api(path+'/correct',{games,reason:'检查权限'},d.cookie,403);
-    await api(path+'/correct',{games:[[11,8],[11,6]],reason:'核对'},ePlayer.cookie);
+    await api(path+'/correct',{games:[[11,8],[11,6]],reason:'核对'},c.cookie);
     await appoint(admin,ePlayer,'revoke');
     assert.deepEqual((await api('me',undefined,ePlayer.cookie)).result.managedClubIds,[]);
     await appoint(c,d);
@@ -432,7 +454,11 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     await decide(transfer,admin,'approve',403);
     const results = await Promise.all([1,2].map(() => api(`club-requests/${transfer.id}/approve`,{},b.cookie,null)));
     assert.deepEqual(results.map(x=>x.response.status).sort(),[200,409]);
-    assert.deepEqual((await api('me',undefined,d.cookie)).result.managedClubIds,[]);
+    const joined=(await api('me',undefined,d.cookie)).result;
+    assert.deepEqual(joined.managedClubIds,[club2.id]);
+    assert.equal(joined.club_id,club2.id);
+    assert.equal(joined.memberClubIds.length,2);
+    await api('community/primary',{club_id:flagshipId},d.cookie,409);
     await api(`clubs/${flagshipId}/admins/${b.id}/revoke`,{},admin.cookie);
   });
 
@@ -530,6 +556,87 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     assert.equal(storage.size, 0);
     const stale = await fetch(base + '/api/me', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(await stale.json(), null);
+  });
+
+  await t.test('随到随打：14 人分批加入、1→3→1 台、暂停、换人、结赛', async () => {
+    const people = await Promise.all(Array.from({length:14},(_,i)=>register('live'+i)));
+    const {id} = (await api('events', {
+      title:'单台现场赛', venue:'广盛', tier:'T0', division:'精英公开组 Open',
+      capacity:14, club_id:flagshipId, starts_at:futureStart, deadline:futureDeadline,
+    },admin.cookie)).result;
+    const send = (op,who=admin,data={},status=200)=>api('events/'+id+'/'+op,data,who.cookie,status);
+    const list = async ()=>(await api('matches?eventId='+id,undefined,admin.cookie)).result;
+    const card = async who=>(await api('events',undefined,who.cookie)).result.find(e=>e.id===id);
+    await send('join',people[0]);
+    await send('open-live',people[0],{},403);
+    await send('open-live');
+    await send('check-in',people[0]);
+    assert.equal((await list()).length,0);
+    await send('join',people[1],{checkIn:true});
+    const [first] = await list();
+    assert.equal(first.status,'scheduled');
+    await pool.execute('UPDATE events SET deadline=UTC_TIMESTAMP()-INTERVAL 1 MINUTE WHERE id=?',[id]);
+    await Promise.all(people.slice(2).map(p=>send('join',p,{checkIn:true})));
+    assert.equal((await card(people[0])).ready_count,14);
+    assert.equal((await list()).length,1);
+    await send('pause',people[0],{},409);
+    await send('pause',people[3]);
+    assert.equal((await card(people[3])).checked_in,0);
+    await send('check-in',people[3]);
+    await send('auto-pair',admin,{},409);
+    await send('pair',admin,{a:first.a,b:first.b},409);
+    await send('end-live',people[0],{activeIds:[first.id]},403);
+    const score = {games:[[11,6],[11,8]]};
+    await api('matches/'+first.id+'/report',score,admin.cookie);
+    await send('end-live',admin,{activeIds:[first.id]},409);
+    const results = await Promise.all([1,2].map(()=>api('matches/'+first.id+'/confirm',{},admin.cookie,null)));
+    assert.deepEqual(results.map(r=>r.response.status).sort(),[200,409]);
+    await send('end-live',admin,{activeIds:[first.id]},409);
+    const seen = new Set([first.a,first.b]);
+    for (let i=1;i<7;i++) {
+      const active=(await list()).filter(m=>m.status==='scheduled');
+      assert.equal(active.length,1);
+      const m=active[0];
+      seen.add(m.a); seen.add(m.b);
+      await api('matches/'+m.id+'/report',score,admin.cookie);
+      await api('matches/'+m.id+'/confirm',{},admin.cookie);
+    }
+    assert.equal(seen.size,14);
+    const [next]=await list();
+    await send('sit-out',admin,{currentId:next.id,playerId:next.a});
+    const [replacement]=await list();
+    assert.notEqual(replacement.id,next.id);
+    assert.ok(![replacement.a,replacement.b].includes(next.a));
+    await send('tables',people[2],{table_count:3},403);
+    await send('tables',admin,{table_count:0},400);
+    await send('tables',admin,{table_count:3});
+    const playing = async ()=>(await list()).filter(m=>m.status==='scheduled').sort((a,b)=>a.id-b.id);
+    const three = await playing();
+    assert.equal(three.length,3);
+    assert.equal(new Set(three.flatMap(m=>[m.a,m.b])).size,6);
+    assert.deepEqual(three.map(m=>m.table_no),[1,2,3]);
+    await send('tables',admin,{table_count:1});
+    assert.equal((await playing()).length,3);
+    await Promise.all(three.map(async m=>{
+      await api('matches/'+m.id+'/report',score,admin.cookie);
+      await api('matches/'+m.id+'/confirm',{},admin.cookie);
+    }));
+    const remaining = await playing();
+    assert.deepEqual(remaining.map(m=>m.table_no),[1]);
+    await send('end-live',admin,{activeIds:remaining.map(m=>m.id)});
+    assert.ok((await card(admin)).ended_at);
+    assert.equal((await list()).filter(m=>m.status==='confirmed').length,10);
+    assert.deepEqual((await api('matches?eventId='+id)).result,[]);
+    assert.equal((await api('me/card',undefined,people[0].cookie)).result.played,0);
+    const [practice]=await pool.execute('SELECT * FROM rating_ledger l JOIN matches m ON m.id=l.match_id WHERE m.event_id=?',[id]);
+    assert.equal(practice.length,0);
+    const own=(await api('matches?eventId='+id,undefined,people[0].cookie)).result;
+    assert.ok(own.some(m=>m.id===first.id && m.canAppeal));
+    assert.ok(own.every(m=>[m.a,m.b].includes(people[0].id)));
+    assert.equal((await list()).filter(m=>m.status==='scheduled').length,0);
+    await send('check-in',people[1],{},409);
+    await send('join',a,{},409);
+    await send('open-live',admin,{},409);
   });
 
   await t.test('切换为微信云托管连接变量后，重启仍保留账号、赛事和已结算的积分', async () => {

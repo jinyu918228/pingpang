@@ -8,7 +8,8 @@ const labels = {
   join: '报名',
   leave: '已报名',
   report: '录入比分',
-  confirm: '确认计分',
+  confirm: '确认比分', void:'作废对阵',
+  'return-score': '退回重录',
   correct: '更正比分',
   createClub: '申请入驻俱乐部',
   awardQp: '颁发赛季分',
@@ -31,9 +32,7 @@ const reviewLabels = {
 };
 
 const orgTypes = {
-  venue: '认证球馆',
-  club: '民间球队',
-  partner: '城市协会',
+  venue:'实体球馆', club:'民间俱乐部', company:'企事业单位', association:'乒乓球协会', training:'培训机构', partner:'乒乓球协会',
 };
 
 const rewardLabels = {
@@ -71,13 +70,13 @@ const pad = n => String(n).padStart(2, '0');
 const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
 function stamp(value) {
-  const d = new Date(value);
-  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  const d = new Date(new Date(value).getTime()+8*3600000);
+  return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()) + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
 }
 
 function shortWhen(value) {
-  const d = new Date(value);
-  return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + weekdays[d.getDay()] + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  const d = new Date(new Date(value).getTime()+8*3600000);
+  return (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日 ' + weekdays[d.getUTCDay()] + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
 }
 
 function friendlyConf(conf) {
@@ -89,15 +88,11 @@ function friendlyConf(conf) {
 
 function decorateMatch(m, me) {
   const mine = Boolean(me && (m.a === me.id || m.b === me.id));
-  const canManage = Boolean(me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(m.event_club_id)));
-  const actions = [];
-  if (canManage && m.event_id) {
-    if (m.status === 'scheduled') actions.push('report');
-    if (m.status === 'reported') actions.push('confirm');
-    if (m.status === 'confirmed') actions.push('correct');
-  }
+  const actions = m.actions || [];
   const delta = mine && m.status === 'confirmed' ? (me.id === m.a ? m.a_delta : m.b_delta) : null;
-  const won = mine && m.status === 'confirmed' && delta !== null ? delta >= 0 : null;
+  const won = mine && m.status === 'confirmed' && m.games && m.games.length
+    ? (m.games.filter(([a,b]) => a > b).length > m.games.length / 2) === (me.id === m.a)
+    : null;
   const opponentName = mine ? (me.id === m.a ? m.b_name : m.a_name) : '';
   const scoreDisplay = (m.games || [])
     .map(g => {
@@ -112,7 +107,7 @@ function decorateMatch(m, me) {
     won,
     opponentName,
     actions,
-    state: states[m.status] || m.status,
+    state: m.event_tier==='T0' && m.status==='confirmed' ? '已确认 · 练习' : states[m.status] || m.status,
     when: shortWhen(m.starts_at),
     tierDisplay: friendlyTierMap[m.event_tier] || '认证赛',
     score: (m.games || []).map(g => g.join(':')).join('  '),
@@ -133,19 +128,28 @@ function schedule(prefix, label, at) {
 function instant(data, key) {
   const [y, m, d] = data[key + 'Day'].split('-').map(Number);
   const [h, min] = data[key + 'Time'].split(':').map(Number);
-  return new Date(y, m - 1, d, h, min).toISOString();
+  return new Date(Date.UTC(y, m - 1, d, h-8, min)).toISOString();
 }
 
 function scoreEditor(match, action) {
-  const summary = [match.event_title + ' · #' + match.id, match.a_name + ' 对阵 ' + match.b_name];
+  const summary = [(match.table_no ? match.table_no + ' 号台 · ' : '') + match.event_title + ' · #' + match.id, match.a_name + ' 对阵 ' + match.b_name];
+  if (match.reporter_name) summary.push('录分人 · '+match.reporter_name+' '+(match.reporter_number||''));
+  if (match.a && match.b && match.event_id && !match.aBib) {
+    const bib=id=>match.event_id+'-'+String(id).padStart(3,'0');
+    summary.push('参赛号 '+bib(match.a)+' 对 '+bib(match.b));
+    if(action==='confirm' && match.games) {
+      const aWins=match.games.filter(g=>g[0]>g[1]).length;
+      summary.push('胜者 · '+(aWins>match.games.length/2?match.a_name+' '+bib(match.a):match.b_name+' '+bib(match.b)));
+    }
+  }
   if (match.score) summary.push((action === 'correct' ? '原比分：' : '比分：') + match.score);
   return {
-    action, summary,
+    action, summary, expected:match.revision,
     title: labels[action],
     path: 'matches/' + match.id + '/' + action,
-    fields: action === 'correct' ? [field('reason', '更正原因（必填）')] : [],
+    fields:action==='void'?[field('reason','作废原因')]: action === 'correct' ? [field('reason', '更正原因（必填）')] : [],
     matchNames: [match.a_name, match.b_name],
-    games: action === 'confirm' ? null : Array.from({ length: match.best_of === 5 ? 5 : 3 }, (_, i) => ({
+    games: ['confirm','return-score','void'].includes(action) ? null : Array.from({ length: match.best_of === 5 ? 5 : 3 }, (_, i) => ({
       number: i + 1,
       scores: ((match.games && match.games[i]) || ['', '']).map(String),
     })),

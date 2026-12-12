@@ -1,0 +1,31 @@
+<view class="shell {{largeFont?'large-font':''}}">
+  <view class="card top">
+    <view class="heading">用微信找回电脑端账号</view>
+    <view class="intro">继续使用原球员编号、积分、战绩和管理权限。</view>
+  </view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{loading}}" class="empty">正在核实当前微信账号…</view>
+  <view wx:elif="{{linked}}" class="card">
+    <view class="heading">已关联 {{number}}</view>
+    <view class="sub-text note">使用刚才的微信重新登录即可查看原账号。</view>
+    <button bindtap="enter" disabled="{{busy}}">重新微信登录</button>
+  </view>
+  <button wx:elif="{{!ready}}" bindtap="load">重新登录微信</button>
+  <view wx:elif="{{eligible}}" class="card">
+    <view class="heading">核验原账号</view>
+    <view class="sub-text note">当前微信临时编号 {{number}}。只有未登记、没有业务记录的微信账号可以关联。</view>
+    <form bindsubmit="submit">
+      <view class="label">原注册邮箱</view>
+      <input class="control" name="email" maxlength="254" placeholder="输入电脑端注册邮箱" disabled="{{busy}}"/>
+      <view class="label">原密码</view>
+      <input class="control" name="password" password="{{true}}" maxlength="128" placeholder="输入电脑端登录密码" disabled="{{busy}}"/>
+      <button class="full" form-type="submit" loading="{{busy}}" disabled="{{busy}}">核验并关联</button>
+    </form>
+  </view>
+  <view wx:else class="card">
+    <view class="heading">当前编号 {{number}} 已有资料</view>
+    <view class="sub-text note">为保留原有资料，已登记的微信账号不能自动合并。</view>
+    <button class="plain" bindtap="back">返回我的</button>
+  </view>
+  <view class="sub-text footer">手机号相同不会合并账号。若忘记密码、原账号没有邮箱、已关联其他微信或两个账号均有资料，请联系平台核实。不要将密码发给任何人。</view>
+</view>

@@ -1,0 +1,17 @@
+<view class="shell {{largeFont?'large-font':''}}">
+  <view wx:if="{{loading}}" class="empty">正在核对完赛球员…</view>
+  <view wx:if="{{title}}" class="card">
+    <view class="heading">{{title}}</view>
+    <view class="sub-text">仅列出有确认赛果的参赛者。换冠亚军请同时选好两个人，再一起提交。</view>
+    <view wx:for="{{people}}" wx:key="id" class="entry">
+      <view>{{item.nickname}}<view class="sub-text">{{item.number}}</view></view>
+      <picker range="{{labels}}" disabled="{{busy}}" value="{{item.index}}" data-index="{{index}}" bindchange="pick">
+        <view class="selection {{item.index!==item.original?'changed':''}}">{{labels[item.index]}} ›</view>
+      </picker>
+    </view>
+    <view class="sub-text">补发、更改已公布名次或为自己登记时需填说明，由另一位平台管理员复核。</view>
+    <input class="control" maxlength="250" value="{{reason}}" bindinput="note" placeholder="名次复核说明"/>
+    <button disabled="{{busy||!people.length}}" bindtap="submit">预览并提交名次</button>
+  </view>
+  <view wx:if="{{error}}" class="card"><view class="error">{{error}}</view><button class="plain" bindtap="load">重新加载成绩单</button></view>
+</view>

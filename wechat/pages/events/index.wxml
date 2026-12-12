@@ -79,15 +79,7 @@
       </view>
     </view>
 
-    <view wx:if="{{editor.games}}">
-      <view class="score-row score-header"><text>局次</text><text>{{editor.matchNames[0]}}</text><text>{{editor.matchNames[1]}}</text></view>
-      <view wx:for="{{editor.games}}" wx:for-item="game" wx:for-index="gameIndex" wx:key="number" class="score-row">
-        <text>第 {{gameIndex + 1}} 局</text>
-        <input class="control score-input" type="number" value="{{game.scores[0]}}" data-game="{{gameIndex}}" data-side="0" bindinput="changeScore"/>
-        <input class="control score-input" type="number" value="{{game.scores[1]}}" data-game="{{gameIndex}}" data-side="1" bindinput="changeScore"/>
-      </view>
-    </view>
-
+    <include src="../../score.wxml"/>
     <view wx:if="{{error}}" id="editor-error" class="error">{{error}}</view>
     <view class="row editor-actions">
       <button disabled="{{busy}}" bindtap="submit">{{editor.action === 'join' ? '确认并报名' : editor.title}}</button>
@@ -112,7 +104,7 @@
       <block wx:else>
         <view class="status-main">
           <view class="sub-text">{{seasonName}}</view>
-          <view class="status-name">微信登录后可报名、看积分</view>
+          <view class="status-name">登录并登记后可报名、看积分</view>
         </view>
         <button class="wx-btn sm" bindtap="goAuth">微信登录</button>
       </block>

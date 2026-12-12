@@ -6,6 +6,7 @@
       <view class="field-label">{{item.label}}</view>
       <input class="control" type="{{item.kind === 'number' ? 'number' : 'text'}}" placeholder="{{item.placeholder}}" placeholder-class="control-placeholder" value="{{item.value}}" data-index="{{index}}" bindinput="change"/>
     </view>
+    <include src="../../score.wxml"/>
     <view wx:if="{{error}}" class="error">{{error}}</view>
     <view class="row editor-actions">
       <button disabled="{{busy}}" bindtap="submitEditor">{{editor.title}}</button>
@@ -23,7 +24,7 @@
     <block wx:elif="{{loaded}}">
       <view wx:if="{{!me}}" class="card guest-card">
         <view class="heading">登录球台</view>
-        <view class="sub-text">微信登录后即可报名比赛、查看个人水平分与战绩。</view>
+        <view class="sub-text">微信登录并完成参赛登记后即可报名。</view>
         <button class="wx-btn" disabled="{{busy}}" bindtap="wechatLogin">微信一键登录</button>
         <button class="plain" bindtap="goAuth">填写参赛资料</button>
       </view>
@@ -64,7 +65,7 @@
 
         <view class="panel-list">
           <view class="setting-row" bindtap="handleReviewTap">
-            <text class="setting-label">实名状态</text>
+            <text class="setting-label">参赛登记</text>
             <text class="setting-val {{me.needProfileAction ? 'blue' : ''}}">{{me.reviewActionText}}</text>
           </view>
           <view class="setting-row" bindtap="openProfileEditor">
@@ -85,9 +86,64 @@
           </view>
         </view>
 
+        <view class="section-label">申请与赛务</view>
+        <view class="panel-list">
+          <view wx:if="{{me.isPlatformAdmin || managedClubs.length}}" class="setting-row" bindtap="toggleSection" data-key="review">
+            <text class="setting-label">{{me.isPlatformAdmin ? '建部与入会审核' : '入会审核'}}</text>
+            <text class="setting-val blue">{{inbox.length}} 待处理 {{section === 'review' ? '收起' : '›'}}</text>
+          </view>
+          <view wx:if="{{managedClubs.length}}" class="setting-row" bindtap="toggleSection" data-key="members">
+            <text class="setting-label">俱乐部管理员</text><text class="setting-val blue">{{section === 'members' ? '收起' : '管理 ›'}}</text>
+          </view>
+          <view wx:if="{{me.canScore}}" class="setting-row" bindtap="toggleSection" data-key="score">
+            <text class="setting-label">比赛记分</text><text class="setting-val blue">{{todoCount}} 待处理 {{section === 'score' ? '收起' : '›'}}</text>
+          </view>
+          <view class="setting-row" bindtap="toggleSection" data-key="mine">
+            <text class="setting-label">我的申请</text><text class="setting-val">{{section === 'mine' ? '收起' : '查看进度 ›'}}</text>
+          </view>
+        </view>
+        <view wx:if="{{taskError}}" class="error">{{taskError}}</view>
+        <block wx:if="{{section === 'mine' || section === 'review'}}">
+          <view wx:if="{{section === 'mine' ? !outbox.length : !inbox.length}}" class="card sub-text">暂无申请</view>
+          <view wx:for="{{section === 'mine' ? outbox : inbox}}" wx:key="id" class="card">
+            <view class="heading">{{item.title}}</view>
+            <view class="sub-text">{{item.applicant}} · {{item.state}}</view>
+            <view wx:if="{{item.detail}}" class="sub-text">{{item.detail}}</view>
+            <view wx:if="{{item.reason}}" class="warn-strip">退回原因：{{item.reason}}</view>
+            <view wx:if="{{section === 'review' && item.canReview}}" class="row admin-actions">
+              <button class="sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="approve">通过</button>
+              <button class="plain sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="reject">退回</button>
+            </view>
+            <button wx:if="{{section === 'mine' && item.status === 'pending'}}" class="plain sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="cancel">撤回申请</button>
+          </view>
+        </block>
+        <view wx:if="{{section === 'members'}}" class="card">
+          <picker range="{{managedClubs}}" range-key="name" disabled="{{busy}}" bindchange="chooseClub">
+            <view class="control">{{selectedClub.name || '选择俱乐部 ›'}}</view>
+          </picker>
+          <view wx:if="{{selectedClub && !members.length}}" class="sub-text">暂无已入会成员</view>
+          <view wx:for="{{members}}" wx:key="id" class="rec-row">
+            <view class="rec-left">{{item.nickname}} · 编号 {{item.id}}</view>
+            <text wx:if="{{item.founder}}" class="tag blue">创建人</text>
+            <button wx:elif="{{item.delegated && canRevoke}}" class="plain sm" bindtap="editAdmin" data-id="{{item.id}}" data-action="revoke">撤销管理员</button>
+            <text wx:elif="{{item.delegated}}" class="tag green">管理员</text>
+            <button wx:else class="plain sm" bindtap="editAdmin" data-id="{{item.id}}" data-action="grant">设为管理员</button>
+          </view>
+        </view>
+        <block wx:if="{{section === 'score'}}">
+          <view wx:if="{{!scoreTasks.length}}" class="card sub-text">暂无对阵，请先在赛事页排赛</view>
+          <view wx:for="{{scoreTasks}}" wx:key="id" class="card">
+            <view class="sub-text">{{item.event_title}} · {{item.when}} · #{{item.id}}</view>
+            <view class="heading">{{item.a_name}} 对阵 {{item.b_name}}</view>
+            <view class="sub-text">{{item.state}}　{{item.score}}</view>
+            <button class="plain sm" data-id="{{item.id}}" bindtap="editScore">{{item.taskName}}</button>
+          </view>
+        </block>
+
         <block wx:if="{{me.isPlatformAdmin}}">
-          <view class="section-label">实名与历史分审核</view>
-          <view wx:if="{{!reviews.length}}" class="card sub-text">目前没有待审核申请</view>
+          <view class="section-label">异常资料复核</view>
+          <button class="plain sm" bindtap="openFlagEditor">发起复核</button>
+          <view wx:if="{{!reviews.length}}" class="card sub-text">暂无待复核资料</view>
           <view wx:for="{{reviews}}" wx:key="id" class="card">
             <view class="heading">{{item.real_name}} · {{item.nickname}}</view>
             <view class="sub-text">{{item.phone}} · 自评起步 {{item.initial_rating}} 分</view>

@@ -18,9 +18,9 @@ const matchStatuses = {
 };
 const reviewLabels = {
   incomplete: '待完善资料',
-  pending: '实名资料审核中',
+  pending: '参赛资料复核中',
   rejected: '资料被退回，请修改',
-  approved: '已实名，可报名',
+  approved: '已登记，可报名',
 };
 const orgTypeLabels = {
   venue: '认证球馆',
@@ -147,13 +147,14 @@ async function refresh() {
       api(rankQuery),
     ]);
     const reviews = me?.isPlatformAdmin && (page === 'reviews' || page === 'profile') ? await api('reviews') : [];
+    const clubRequests = me && page === 'profile' ? await api('club-requests') : [];
     const calibration = page === 'clubs' ? await api('calibration') : state.calibration;
     let playerCard = null;
     if (page === 'player' && id) playerCard = await api(`players/${Number(id)}`).catch(() => null);
     else if (page === 'profile' && me) playerCard = await api('me/card').catch(() => null);
 
     if (version !== loadVersion) return;
-    state = { ...state, meta, me, events, matches, teamMatches, clubs, rankings, reviews, calibration, playerCard };
+    state = { ...state, meta, me, events, matches, teamMatches, clubs, rankings, reviews, calibration, playerCard, clubRequests };
     render();
   } catch (error) {
     if (version === loadVersion) {
@@ -168,7 +169,7 @@ function eventCard(event) {
   const { me } = state;
   const open = Date.parse(event.deadline) > Date.now();
   const full = event.enrolled >= event.capacity;
-  const canManage = me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.role === 'club_admin' && me.club_id === event.club_id));
+  const canManage = me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(event.club_id));
 
   let playerAction = '';
   if (open && event.joined) playerAction = button('已报名 · 退赛', 'leave', event.id, '', 'secondary btn-block');
@@ -210,7 +211,7 @@ function eventCard(event) {
 
 function matchCard(match, profileId) {
   const { me } = state;
-  const canManage = me && (me.isPlatformAdmin || me.role !== 'player');
+  const canManage = me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(match.event_club_id));
   const actions = [];
   if (canManage && match.event_id) {
     if (match.status === 'scheduled') actions.push(button('录入比分', 'report', match.id, '', 'sm'));
@@ -243,7 +244,7 @@ function teamMatchCard(tm) {
 
 function renderEventsPage() {
   const { me, events, matches, teamMatches, meta } = state;
-  const canPublish = me && (me.isPlatformAdmin || me.role === 'club_admin' || me.role === 'city_partner');
+  const canPublish = me && (me.isPlatformAdmin || (me.managedClubIds || []).length > 0 || me.role === 'city_partner');
   const filteredEvents = events.filter(e => {
     if (state.eventTier !== 'all' && e.tier !== state.eventTier) return false;
     if (state.eventFormat !== 'all' && e.format !== state.eventFormat) return false;
@@ -257,7 +258,7 @@ function renderEventsPage() {
           <div class="status-sub">${escape(meta?.season?.name || '2026 春夏赛季')} · 赛季总分 ${me.seasonQp} 分</div>
         </div>
         <div class="actions" style="margin-top:0">
-          ${me.isPlatformAdmin ? button(`实名审核 (${state.reviews.length})`, 'go-reviews', '', '', 'secondary sm') : ''}
+          ${me.isPlatformAdmin ? button(`异常资料复核 (${state.reviews.length})`, 'go-reviews', '', '', 'secondary sm') : ''}
           ${button('个人战绩', 'go-profile', '', '', 'secondary sm')}
         </div>
       </section>`
@@ -356,7 +357,7 @@ function renderClubsPage() {
     ? `<div class="grid">${clubs
         .map(c => {
           const actions = [];
-          if (me && me.club_id !== c.id) actions.push(button('设为主战', 'bind-club', c.id, '', 'secondary btn-block'));
+          if (me && me.club_id !== c.id) actions.push(button('申请加入', 'bind-club', c.id, '', 'secondary btn-block'));
           if (me?.isPlatformAdmin) actions.push(button('信用处理', 'penalize-club', c.id, '', 'secondary sm'));
           return `<article class="card">
             <div class="card-head">
@@ -383,7 +384,7 @@ function renderClubsPage() {
               <h3>${escape(row.city)}</h3>
               <span class="badge ${row.status === '校准均衡' ? 'green' : row.status === '存在通胀倾向' ? 'red' : 'amber'}">${escape(row.status)}</span>
             </div>
-            <p>实名球友 ${row.players} 人 · 平均水平分 ${row.avg_qr || '—'} · 跨城交流 ${row.bridgeCount} 场</p>
+            <p>已登记球友 ${row.players} 人 · 平均水平分 ${row.avg_qr || '—'} · 跨城交流 ${row.bridgeCount} 场</p>
           </article>`
         )
         .join('')}</div>`
@@ -416,7 +417,7 @@ function renderProfilePage(page, id) {
   const isSelf = Boolean(me && targetId === me.id);
 
   if (page === 'profile' && !me) {
-    return `<div class="empty">登录后可管理赛事、审核实名申请与查看战绩。<div class="actions" style="justify-content:center">${button('手机号登录', 'login', '', '', '')}</div></div>`;
+    return `<div class="empty">登录后可管理赛事、复核异常资料与查看战绩。<div class="actions" style="justify-content:center">${button('手机号登录', 'login', '', '', '')}</div></div>`;
   }
   if (!playerCard) return empty('未找到选手信息');
 
@@ -445,16 +446,27 @@ function renderProfilePage(page, id) {
     <p class="muted" style="margin:0">${playerCard.nextLevel ? `距离「${escape(playerCard.nextLevel)}」还差 ${playerCard.pointsToNext} 分` : '已达最高段位'}</p>
   </section>`;
 
+  const requestsPanel = isSelf && page === 'profile' ? state.clubRequests.map(r => {
+    const status = { pending:'待审', approved:'已通过', rejected:'已退回', cancelled:'已撤回' }[r.status];
+    const info = r.details;
+    return `<article class="card"><h3>${r.kind === 'create' ? '建部' : '入会'} · ${escape(r.name)} · ${status}</h3>
+      <p>${escape(r.nickname)} · 编号 ${r.applicant_id} · ${escape(r.city)}</p>
+      ${info ? `<p>${escape(info.city)} ${escape(info.district)} · ${info.tableCount} 张球台</p>` : ''}
+      ${r.reason ? `<p>${escape(r.reason)}</p>` : ''}
+      <div class="actions">
+      ${r.canReview ? button('通过','request-approve',r.id) + button('退回','request-reject',r.id) : ''}
+      ${r.mine && r.status === 'pending' ? button('撤回申请','request-cancel',r.id) : ''}</div></article>`;
+  }).join('') : '';
   const selfPanel = isSelf
-    ? `<div class="card" style="margin-bottom:16px">
+    ? `${requestsPanel}<div class="card" style="margin-bottom:16px">
         <div class="card-head">
-          <h3>实名审核状态</h3>
+          <h3>参赛登记</h3>
           <span class="badge ${me.review_status === 'approved' ? 'green' : me.review_status === 'rejected' ? 'red' : 'amber'}">${escape(reviewLabels[me.review_status])}</span>
         </div>
         ${me.review_reason ? `<p class="warn-note">退回原因：${escape(me.review_reason)}</p>` : ''}
         <div class="actions">
           ${['incomplete', 'rejected'].includes(me.review_status) ? button('完善并重提实名资料', 'reapply', '', '', '') : ''}
-          ${me.isPlatformAdmin ? `<a href="#reviews"><button type="button" class="secondary">实名审核台 (${reviews.length})</button></a>` : ''}
+          ${me.isPlatformAdmin ? `<a href="#reviews"><button type="button" class="secondary">异常资料复核台 (${reviews.length})</button></a>` : ''}
         </div>
       </div>`
     : '';
@@ -464,19 +476,20 @@ function renderProfilePage(page, id) {
 
 function renderReviewsPage() {
   const { me, reviews } = state;
-  if (!me?.isPlatformAdmin) return empty('仅平台管理员可查看实名审核台');
-  return `${heading('实名与历史分审核台', '<a href="#profile" class="badge">返回个人主页</a>', 'h1')}
-  <p class="sub-caption">如球友有开球网等历史成绩，可在审核通过时填入校准分。</p>
+  if (!me?.isPlatformAdmin) return empty('仅平台管理员可查看异常资料复核台');
+  return `${heading('异常资料复核台', '<a href="#profile" class="badge">返回个人主页</a>', 'h1')}
+  <p class="sub-caption">普通球友登记后即可报名。仅异常资料需要复核，已有计分记录请留空校准分。</p>
+  <div class="actions">${button('发起复核', 'flag', '', '', 'secondary sm')}</div>
   ${reviews.length ? `<div class="grid">${reviews
     .map(
       app => `<article class="card">
-        <div class="card-head"><h3>${escape(app.real_name)} · ${escape(app.nickname)}</h3><span class="badge amber">待审核</span></div>
+        <div class="card-head"><h3>${escape(app.real_name)} · ${escape(app.nickname)}</h3><span class="badge amber">待复核</span></div>
         <p>${escape(app.phone)} · ${app.gender === 'F' ? '女' : '男'} · ${escape(app.city)}</p>
         <p>自评起步：<strong>${app.initial_rating} 分</strong>${app.club_name ? ` · ${escape(app.club_name)}` : ''}</p>
         <div class="actions">${button('审核通过', 'approve', app.id, '', '')}${button('退回修改', 'reject', app.id)}</div>
       </article>`
     )
-    .join('')}</div>` : empty('暂无待审核申请')}`;
+    .join('')}</div>` : empty('暂无待复核资料')}`;
 }
 
 function render() {
@@ -527,7 +540,7 @@ function applicationFields(player = {}, includePhone = true) {
       player.initial_rating || ''
     ) +
     selectField(
-      '常去俱乐部（可选）',
+      '申请入会（可选，需审核）',
       'club_id',
       clubs.map(c => ({ value: c.id, label: `${c.name} (${c.city})` })),
       player.club_id || '',
@@ -624,13 +637,29 @@ async function handle(action, id, extra) {
         data => api('profile', data)
       );
 
+    case 'request-approve':
+    case 'request-reject':
+    case 'request-cancel': {
+      const operation = action.split('-')[1];
+      const req = state.clubRequests.find(x => x.id === id);
+      if (!req) return refresh();
+      return openForm({approve:'通过申请',reject:'退回申请',cancel:'撤回申请'}[operation],
+        `<p>${escape(req.nickname)} · ${escape(req.name)}</p>` +
+        (operation === 'reject' ? inputField('退回原因','reason','text','','required maxlength="300"') : ''),
+        data => api(`club-requests/${id}/${operation}`,data));
+    }
+    case 'flag':
+      return openForm('发起复核', '<p>复核期间暂停该球友新报名和建部，保留已有报名。</p>' +
+        inputField('球场昵称', 'nickname', 'text', '', 'required maxlength="30"') +
+        inputField('登记手机号', 'phone', 'tel', '', 'required maxlength="11" pattern="1[3-9][0-9]{9}"'),
+        data => api('reviews/flag', data));
     case 'reapply':
       return openForm('完善并重新提交实名资料', applicationFields(me, true), data => api('reapply', data));
 
     case 'choose-club':
       return openForm(
-        '绑定 / 更换主战俱乐部',
-        '<p class="muted">绑定主战俱乐部后需满 90 天方可换队。</p>' +
+        '申请加入 / 更换主战俱乐部',
+        '<p class="muted">入会申请通过后设为主战，满 90 天方可换队。</p>' +
           selectField('选择俱乐部', 'club_id', clubs.map(c => ({ value: c.id, label: `${c.name} · ${c.city}` })), me.club_id || ''),
         data => api('me/club', { club_id: Number(data.club_id) })
       );
@@ -638,8 +667,8 @@ async function handle(action, id, extra) {
     case 'bind-club': {
       const club = clubs.find(c => c.id === id);
       return openForm(
-        '设为主战俱乐部',
-        `<p>确定将「<strong>${escape(club?.name)}</strong>」设为主战俱乐部？绑定后 90 天内不可换队。</p>`,
+        '申请加入俱乐部',
+        `<p>确定申请加入「<strong>${escape(club?.name)}</strong>」？通过后 90 天内不可换队。</p>`,
         () => api('me/club', { club_id: id })
       );
     }
@@ -647,6 +676,7 @@ async function handle(action, id, extra) {
     case 'create-club':
       return openForm(
         '申请入驻俱乐部 / 球馆',
+        '<p>平台管理员审核通过后建部，申请进度见个人主页。</p>' +
         inputField('俱乐部或球馆名称', 'name', 'text', '', 'required maxlength="60"') +
           selectField('类型', 'org_type', [{ value: 'venue', label: '认证球馆' }, { value: 'club', label: '民间球队 / 协会' }, { value: 'partner', label: '城市合作方' }], 'club') +
           inputField('所在省份', 'province', 'text', '江苏省', 'required maxlength="30"') +
@@ -686,6 +716,8 @@ async function handle(action, id, extra) {
     }
 
     case 'create-event': {
+      const hosts = clubs.filter(c => me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(c.id));
+      if (!hosts.length) return notify('请先创建主办俱乐部或刷新重试');
       const tiers = meta?.eventTiers || [];
       const divs = meta?.divisions || [];
       const defaultStart = new Date(Date.now() + 86400000).toISOString().slice(0, 16);
@@ -693,7 +725,7 @@ async function handle(action, id, extra) {
       return openForm(
         '发布新比赛',
         inputField('比赛名称', 'title', 'text', '', 'required maxlength="100"') +
-          selectField('主办俱乐部', 'club_id', clubs.map(c => ({ value: c.id, label: c.name })), me.club_id || clubs[0]?.id || '') +
+          selectField('主办俱乐部', 'club_id', hosts.map(c => ({ value: c.id, label: c.name })), hosts.find(c => c.id === me.club_id)?.id || hosts[0].id) +
           selectField('比赛规格', 'tier', tiers.map(t => ({ value: t.code, label: `${friendlyTierMap[t.code] || t.label} (需${t.minStar}星)` })), 'T1') +
           selectField('赛制', 'format', [{ value: 'singles', label: '单打' }, { value: 'team', label: '团体' }], 'singles') +
           selectField('局制', 'best_of', [{ value: 3, label: '三局两胜' }, { value: 5, label: '五局三胜' }], 3) +

@@ -124,13 +124,137 @@ async function issueSession(req, res, playerId) {
 
 const isPlatformAdmin = me => Boolean(me && (me.admin || me.role === 'platform_admin'));
 
+// Founders are kept in clubs.owner_id and cannot be revoked through delegation.
+async function clubAuthority(db, clubId, me, lock = false) {
+  const suffix = lock ? ' FOR SHARE' : '';
+  const club = await row(db, 'SELECT owner_id FROM clubs WHERE id=?' + suffix, [clubId]);
+  if (!club) fail(404, '俱乐部不存在');
+  const delegates = await rows(db, 'SELECT player_id FROM club_admins WHERE club_id=?' + suffix, [clubId]);
+  return {
+    manager: club.owner_id === me.id || delegates.some(d => d.player_id === me.id),
+    canRevoke: club.owner_id === me.id || isPlatformAdmin(me),
+    vacant: club.owner_id == null && !delegates.length,
+    ownerId: club.owner_id,
+  };
+}
+
 async function canOrganizeEvent(db, me, clubId) {
   if (!me) return false;
   if (isPlatformAdmin(me) || me.role === 'city_partner') return true;
-  if (!clubId) return false;
-  const club = await row(db, 'SELECT id, owner_id FROM clubs WHERE id=?', [clubId]);
-  if (!club) return false;
-  return club.owner_id === me.id || (me.role === 'club_admin' && me.club_id === club.id);
+  return Boolean(clubId && (await clubAuthority(db,clubId,me,true)).manager);
+}
+
+async function managedIds(me) {
+  const clubs = await rows(pool,
+    'SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id AS id FROM club_admins WHERE player_id=?',
+    [me.id, me.id]);
+  return clubs.map(c => c.id);
+}
+
+async function removeDelegate(db, clubId, playerId) {
+  const [removed] = await db.execute('DELETE FROM club_admins WHERE club_id=? AND player_id=?', [clubId, playerId]);
+  if (!removed.affectedRows) return false;
+  await db.execute(`UPDATE players SET role='player' WHERE id=? AND role='club_admin'
+      AND NOT EXISTS (SELECT 1 FROM clubs WHERE owner_id=?)
+      AND NOT EXISTS (SELECT 1 FROM club_admins WHERE player_id=?)`, [playerId, playerId, playerId]);
+  return true;
+}
+
+async function changeDelegate(db, me, clubId, playerId, grant) {
+  const target = await row(db, 'SELECT id,club_id,review_status FROM players WHERE id=? FOR UPDATE', [playerId]);
+  if (!target) fail(404, '球友不存在');
+  await row(db, 'SELECT id FROM clubs WHERE id=? FOR UPDATE', [clubId]);
+  const auth = await clubAuthority(db,clubId,me,true);
+  if (!(grant ? auth.manager || isPlatformAdmin(me) : auth.canRevoke)) fail(403, '没有此俱乐部的管理权限');
+  if (playerId === auth.ownerId) fail(409, '创建人始终保留管理员权限');
+  if (grant) {
+    if (target.club_id !== clubId || target.review_status !== 'approved') fail(409, '只能指定本俱乐部已登记的成员');
+    if (await row(db, 'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=? FOR UPDATE',[clubId,playerId])) fail(409, '该成员已是管理员');
+    await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)', [clubId,playerId,me.id]);
+    await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player' AND admin=0", [playerId]);
+  } else if (!await removeDelegate(db,clubId,playerId)) fail(409, '该成员未被指定为管理员');
+  return { ok: true };
+}
+
+function checkTransfer(player, clubId) {
+  if (player.club_id === clubId) fail(409, '已经是当前主战俱乐部');
+  if (!player.club_id || !player.club_bound_at) return;
+  const days = (Date.now() - new Date(player.club_bound_at).getTime()) / 86400000;
+  if (days < TRANSFER_COOLDOWN_DAYS) {
+    fail(409, '主战俱乐部绑定满 90 天后方可变更（还剩 ' + Math.ceil(TRANSFER_COOLDOWN_DAYS - days) + ' 天）');
+  }
+}
+
+async function requestMembership(db, applicantId, clubId) {
+  const player = await row(db, 'SELECT * FROM players WHERE id=? FOR UPDATE', [applicantId]);
+  if (player.review_status !== 'approved') fail(403, '请先完成参赛登记或处理复核');
+  const club = await row(db, 'SELECT id,name FROM clubs WHERE id=?', [clubId]);
+  if (!club) fail(404, '俱乐部不存在');
+  checkTransfer(player, clubId);
+  if (await row(db, "SELECT id FROM club_requests WHERE applicant_id=? AND kind='join' AND status='pending' FOR UPDATE", [applicantId])) {
+    fail(409, '已有入会申请，请在「我的」查看或撤回');
+  }
+  const [saved] = await db.execute("INSERT INTO club_requests(applicant_id,kind,club_id,name) VALUES (?,'join',?,?)",
+    [applicantId, clubId, club.name]);
+  return { id: saved.insertId, status: 'pending' };
+}
+
+async function listClubRequests(me) {
+  const requests = await rows(pool,
+    `SELECT r.id,r.kind,r.name,r.status,r.applicant_id,r.club_id,r.reason,r.details,r.created_at,
+            p.nickname,p.city,
+            (r.status='pending' AND (CASE
+              WHEN r.kind='create' THEN ?
+              WHEN c.owner_id IS NULL AND NOT EXISTS (SELECT 1 FROM club_admins WHERE club_id=r.club_id) THEN ?
+              ELSE c.owner_id <=> ? OR EXISTS (SELECT 1 FROM club_admins WHERE club_id=r.club_id AND player_id=?)
+            END)) AS canReview
+     FROM club_requests r JOIN players p ON r.applicant_id=p.id LEFT JOIN clubs c ON c.id=r.club_id
+     WHERE r.applicant_id=? OR r.status='pending'
+     HAVING r.applicant_id=? OR canReview=1 ORDER BY r.id DESC`,
+    [isPlatformAdmin(me),isPlatformAdmin(me),me.id,me.id,me.id,me.id]);
+  return requests.map(r => ({ ...r, mine: r.applicant_id === me.id, canReview: Boolean(r.canReview) }));
+}
+
+async function decideClubRequest(db, me, id, action, data) {
+  const info = await row(db, 'SELECT applicant_id FROM club_requests WHERE id=?', [id]);
+  if (!info) fail(404, '申请不存在');
+  const player = await row(db, 'SELECT * FROM players WHERE id=? FOR UPDATE', [info.applicant_id]);
+  const r = await row(db, 'SELECT * FROM club_requests WHERE id=? FOR UPDATE', [id]);
+  if (r.status !== 'pending') fail(409, '申请已处理，请刷新');
+  let allowed = isPlatformAdmin(me);
+  if (r.kind === 'join') {
+    const auth = await clubAuthority(db, r.club_id, me, true);
+    allowed = auth.manager || (auth.vacant && isPlatformAdmin(me));
+  }
+  if (action === 'cancel' ? player.id !== me.id : !allowed) fail(403, '没有权限处理此申请');
+  const status = { approve: 'approved', reject: 'rejected', cancel: 'cancelled' }[action];
+  const reason = action === 'reject' ? clean(data.reason, '退回原因', 300) : null;
+  let clubId = r.club_id;
+  if (action === 'approve') {
+    if (player.review_status !== 'approved') fail(409, '请先完成申请人的参赛资料复核');
+    if (r.kind === 'create') {
+      const d = r.details;
+      if (await row(db, 'SELECT id FROM clubs WHERE name=? FOR UPDATE', [r.name])) fail(409, '已有同名俱乐部，请退回改名');
+      const [created] = await db.execute(
+        `INSERT INTO clubs (name,org_type,province,city,district,address,table_count,owner_id) VALUES (?,?,?,?,?,?,?,?)`,
+        [r.name,d.orgType,d.province,d.city,d.district,d.address,d.tableCount,player.id]);
+      clubId = created.insertId;
+      if (player.role === 'player' && !player.admin) {
+        await db.execute("UPDATE players SET role='club_admin' WHERE id=?", [player.id]);
+      }
+      // Preserve the founder's existing team or a pending choice of another team.
+      if (!player.club_id && !await row(db, "SELECT id FROM club_requests WHERE applicant_id=? AND kind='join' AND status='pending' FOR UPDATE", [player.id])) {
+        await db.execute('UPDATE players SET club_id=?,club_bound_at=NOW(3) WHERE id=?', [clubId,player.id]);
+      }
+    } else {
+      checkTransfer(player,clubId);
+      if (player.club_id) await removeDelegate(db,player.club_id,player.id);
+      await db.execute('UPDATE players SET club_id=?,club_bound_at=NOW(3) WHERE id=?', [clubId,player.id]);
+    }
+  }
+  await db.execute('UPDATE club_requests SET status=?,reason=?,club_id=?,reviewer_id=?,decided_at=NOW(3) WHERE id=?',
+    [status,reason,clubId,me.id,id]);
+  return { status, club_id: clubId };
 }
 
 async function getActiveSeason(db) {
@@ -570,6 +694,7 @@ async function api(req, res, path, urlObj) {
       return {
         season,
         startingLevels,
+        wechatPhoneConfigured: Boolean(process.env.WECHAT_APPID && process.env.WECHAT_SECRET),
         divisions,
         eventTiers: Object.values(eventTiers),
         eventFormats,
@@ -577,6 +702,25 @@ async function api(req, res, path, urlObj) {
         ratingLevels,
         ratingGuide,
       };
+    }
+
+    const members = path.match(/^\/api\/clubs\/(\d+)\/members$/);
+    if (members) {
+      if (!me) fail(401, '请先登录');
+      const clubId = integer(members[1]);
+      const auth = await clubAuthority(pool,clubId,me);
+      if (!auth.manager && !isPlatformAdmin(me)) fail(403, '仅本俱乐部管理员可查看');
+      const list = await rows(pool,
+        `SELECT p.id,p.nickname,p.city,p.id <=> ? AS founder, a.player_id IS NOT NULL AS delegated
+         FROM players p LEFT JOIN club_admins a ON a.club_id=? AND a.player_id=p.id
+         WHERE (p.club_id=? AND p.review_status='approved') OR p.id=? OR a.player_id IS NOT NULL
+         ORDER BY founder DESC,delegated DESC,p.id`,[auth.ownerId,clubId,clubId,auth.ownerId]);
+      return { members: list, canRevoke: auth.canRevoke };
+    }
+
+    if (path === '/api/club-requests') {
+      if (!me) fail(401, '请先登录');
+      return listClubRequests(me);
     }
 
     if (path === '/api/reviews') {
@@ -594,6 +738,7 @@ async function api(req, res, path, urlObj) {
       const card = await computePlayerCard(pool, me.id);
       return {
         ...me,
+        managedClubIds: await managedIds(me),
         ...ratingProgress(me.rating),
         confidence: ratingConfidence(me.rd, me.last_match_at),
         entryRating: effectiveEntryRating(me),
@@ -836,7 +981,7 @@ async function api(req, res, path, urlObj) {
                 CASE WHEN ? OR ? IN (m.a, m.b) THEN m.dispute END AS dispute,
                 a.nickname AS a_name, b.nickname AS b_name,
                 ca.name AS a_club, cb.name AS b_club,
-                e.title AS event_title, e.tier AS event_tier, e.best_of AS best_of,
+                e.title AS event_title, e.tier AS event_tier, e.best_of AS best_of, e.club_id AS event_club_id,
                 la.after_rating - la.before_rating AS a_delta,
                 lb.after_rating - lb.before_rating AS b_delta,
                 la.repeat_factor
@@ -997,25 +1142,27 @@ async function api(req, res, path, urlObj) {
     }
     const salt = randomBytes(16).toString('hex');
     const hash = (await derive(password, salt, 64)).toString('hex');
-    const [created] = await pool.execute(
-      `INSERT INTO players(email,nickname,password_hash,real_name,phone,initial_rating,rating,peak_rating_12m,rd,gender,city,club_id,club_bound_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [
-        email,
-        nickname,
-        `${salt}:${hash}`,
-        details.name,
-        details.phone,
-        details.points,
-        details.points,
-        details.points,
-        RD_INIT,
-        details.gender,
-        details.city,
-        clubId,
-        clubId ? new Date() : null,
-      ]
-    );
+    const created = await transaction(async db => {
+      const [created] = await db.execute(
+        `INSERT INTO players(email,nickname,password_hash,real_name,phone,initial_rating,rating,peak_rating_12m,rd,gender,city,review_status)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,'approved')`,
+        [
+          email,
+          nickname,
+          `${salt}:${hash}`,
+          details.name,
+          details.phone,
+          details.points,
+          details.points,
+          details.points,
+          RD_INIT,
+          details.gender,
+          details.city,
+        ]
+      );
+      if (clubId) await requestMembership(db, created.insertId, clubId);
+      return created;
+    });
     return issueSession(req, res, created.insertId);
   }
 
@@ -1062,20 +1209,14 @@ async function api(req, res, path, urlObj) {
     return { ok: true };
   }
 
+  const delegate = path.match(/^\/api\/clubs\/(\d+)\/admins\/(\d+)\/(grant|revoke)$/);
+  if (delegate) return transaction(db => changeDelegate(db,me,integer(delegate[1]),integer(delegate[2]),delegate[3] === 'grant'));
+
+  const decision = path.match(/^\/api\/club-requests\/(\d+)\/(approve|reject|cancel)$/);
+  if (decision) return transaction(db => decideClubRequest(db, me, integer(decision[1]), decision[2], data));
+
   if (path === '/api/me/club') {
-    const clubId = integer(data.club_id, '俱乐部编号');
-    const club = await row(pool, 'SELECT id, name FROM clubs WHERE id=?', [clubId]);
-    if (!club) fail(404, '俱乐部不存在');
-    if (me.club_id === clubId) return { ok: true, club_id: clubId };
-    if (me.club_id && me.club_bound_at) {
-      const daysBound = (Date.now() - Date.parse(me.club_bound_at)) / 86400000;
-      if (daysBound < TRANSFER_COOLDOWN_DAYS) {
-        const remain = Math.ceil(TRANSFER_COOLDOWN_DAYS - daysBound);
-        fail(409, `季度转会窗未开启：主战俱乐部绑定满 ${TRANSFER_COOLDOWN_DAYS} 天后方可变更（还剩 ${remain} 天）`);
-      }
-    }
-    await pool.execute('UPDATE players SET club_id=?, club_bound_at=NOW(3) WHERE id=?', [clubId, me.id]);
-    return { ok: true, club_id: clubId };
+    return transaction(db => requestMembership(db, me.id, integer(data.club_id, '俱乐部编号')));
   }
 
   if (path === '/api/reapply') {
@@ -1087,42 +1228,55 @@ async function api(req, res, path, urlObj) {
       const clubExists = await row(pool, 'SELECT id FROM clubs WHERE id=?', [clubId]);
       if (!clubExists) fail(400, '所选俱乐部不存在');
     }
-    const [updated] = await pool.execute(
-      `UPDATE players
-       SET nickname = COALESCE(?, nickname),
-           real_name=?,
-           phone=?,
-           gender=?,
-           city=?,
-           club_bound_at = CASE WHEN club_id IS NULL AND ? IS NOT NULL THEN NOW(3) ELSE club_bound_at END,
-           club_id = COALESCE(club_id, ?),
-           initial_rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN initial_rating ELSE ? END,
-           rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN rating ELSE ? END,
-           peak_rating_12m=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN peak_rating_12m ELSE ? END,
-           review_status='pending',
-           review_reason=NULL,
-           reviewed_at=NULL,
-           reviewed_by=NULL
-       WHERE id=? AND review_status IN ('incomplete','rejected')`,
-      [
-        nickname,
-        details.name,
-        details.phone,
-        details.gender,
-        details.city,
-        clubId,
-        clubId,
-        me.id,
-        details.points,
-        me.id,
-        details.points,
-        me.id,
-        details.points,
-        me.id,
-      ]
-    );
-    if (!updated.affectedRows) fail(409, '当前状态无法修改申请，如需改昵称或城市请在个人资料修改');
-    return { ok: true };
+    return transaction(async db => {
+      const [updated] = await db.execute(
+        `UPDATE players
+         SET nickname = COALESCE(?, nickname),
+             real_name=?,
+             phone=?,
+             gender=?,
+             city=?,
+             initial_rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN initial_rating ELSE ? END,
+             rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN rating ELSE ? END,
+             peak_rating_12m=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?) THEN peak_rating_12m ELSE ? END,
+             review_status=IF(review_status='rejected','pending','approved'),
+             review_reason=NULL
+         WHERE id=? AND review_status IN ('incomplete','rejected')`,
+        [
+          nickname,
+          details.name,
+          details.phone,
+          details.gender,
+          details.city,
+          me.id,
+          details.points,
+          me.id,
+          details.points,
+          me.id,
+          details.points,
+          me.id,
+        ]
+      );
+      if (!updated.affectedRows) fail(409, '当前状态无法修改申请，如需改昵称或城市请在个人资料修改');
+      if (clubId && me.review_status === 'incomplete') await requestMembership(db, me.id, clubId);
+      return { ok: true, review_status: me.review_status === 'rejected' ? 'pending' : 'approved' };
+    });
+  }
+
+  if (path === '/api/reviews/flag') {
+    if (!isPlatformAdmin(me)) fail(403, '需要平台管理员权限');
+    const nickname = clean(data.nickname, '球场昵称', 30);
+    const phone = clean(data.phone, '手机号', 11);
+    if (!/^1[3-9][0-9]{9}$/.test(phone)) fail(400, '请输入 11 位手机号');
+    return transaction(async db => {
+      const people = await rows(db, 'SELECT id,admin,role,review_status FROM players WHERE nickname=? AND phone=? LIMIT 2 FOR UPDATE', [nickname, phone]);
+      if (people.length !== 1) fail(409, '无法唯一匹配球友，请核对昵称和手机号');
+      const target = people[0];
+      if (target.admin || target.role !== 'player' || target.id === me.id) fail(403, '仅可复核普通球友');
+      if (target.review_status !== 'approved') fail(409, '请先查看球友当前的登记状态');
+      await db.execute("UPDATE players SET review_status='pending',reviewed_by=?,reviewed_at=NOW(3) WHERE id=?", [me.id, target.id]);
+      return { ok: true };
+    });
   }
 
   const review = path.match(/^\/api\/reviews\/(\d+)\/(approve|reject)$/);
@@ -1147,15 +1301,15 @@ async function api(req, res, path, urlObj) {
            rating = COALESCE(?, rating),
            initial_rating = COALESCE(?, initial_rating),
            peak_rating_12m = COALESCE(?, peak_rating_12m)
-       WHERE id=? AND review_status='pending'`,
-      [approved ? 'approved' : 'rejected', reason, me.id, overrideRating, overrideRating, overrideRating, targetId]
+       WHERE id=? AND review_status='pending'
+         AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=?))`,
+      [approved ? 'approved' : 'rejected', reason, me.id, overrideRating, overrideRating, overrideRating, targetId, overrideRating, targetId]
     );
-    if (!updated.affectedRows) fail(409, '申请已处理或不存在');
+    if (!updated.affectedRows) fail(409, '申请已处理或不存在，已有计分记录时请留空校准分');
     return { ok: true };
   }
 
   if (path === '/api/clubs') {
-    if (me.review_status !== 'approved' && !isPlatformAdmin(me)) fail(403, '审核通过后才能申请入驻俱乐部');
     const name = clean(data.name, '俱乐部/战队名称', 60);
     const orgType = ['venue', 'club', 'partner'].includes(data.org_type) ? data.org_type : 'club';
     const province = optionalClean(data.province, 30) ?? '江苏省';
@@ -1165,19 +1319,15 @@ async function api(req, res, path, urlObj) {
     const tableCount = nonNegInt(data.table_count, orgType === 'venue' ? 4 : 0);
 
     return transaction(async db => {
-      const [inserted] = await db.execute(
-        `INSERT INTO clubs (name, org_type, province, city, district, address, table_count, owner_id)
-         VALUES (?,?,?,?,?,?,?,?)`,
-        [name, orgType, province, city, district, address, tableCount, me.id]
-      );
-      const created = await row(db, 'SELECT * FROM clubs WHERE id=?', [inserted.insertId]);
-      if (me.role === 'player' && !me.admin) {
-        await db.execute("UPDATE players SET role='club_admin' WHERE id=?", [me.id]);
+      const creator = await row(db, 'SELECT role,admin,review_status FROM players WHERE id=? FOR UPDATE', [me.id]);
+      if (creator.review_status !== 'approved' && !isPlatformAdmin(creator)) fail(403, '请先在「我的」完成参赛登记或处理复核');
+      if (await row(db, 'SELECT id FROM clubs WHERE name=?', [name])) fail(409, '已有同名俱乐部');
+      if (await row(db, "SELECT id FROM club_requests WHERE applicant_id=? AND kind='create' AND name=? AND status='pending' FOR UPDATE", [me.id,name])) {
+        fail(409, '已提交同名申请，请在「我的」查看');
       }
-      if (!me.club_id) {
-        await db.execute('UPDATE players SET club_id=?, club_bound_at=NOW(3) WHERE id=?', [created.id, me.id]);
-      }
-      return created;
+      const [saved] = await db.execute("INSERT INTO club_requests(applicant_id,kind,name,details) VALUES (?,'create',?,?)",
+        [me.id,name,JSON.stringify({orgType,province,city,district,address,tableCount})]);
+      return { id: saved.insertId, status: 'pending' };
     });
   }
 
@@ -1461,7 +1611,8 @@ async function api(req, res, path, urlObj) {
         return { ok: true };
       }
 
-      if (me.review_status !== 'approved') fail(403, '注册审核通过后才能报名');
+      const player = await row(db, 'SELECT * FROM players WHERE id=? FOR SHARE', [me.id]);
+      if (player.review_status !== 'approved') fail(403, '请先在「我的」完成参赛登记或处理复核');
       const state = await row(
         db,
         'SELECT count(*) AS total, MAX(player_id=?) AS joined FROM registrations WHERE event_id=?',
@@ -1473,7 +1624,6 @@ async function api(req, res, path, urlObj) {
         fail(400, '请先确认健康安全声明');
       }
 
-      const player = await row(db, 'SELECT * FROM players WHERE id=? FOR SHARE', [me.id]);
       const gradMap = await getPlayerGraduations(db, me.id);
       const elig = checkDivisionEligibility(event.division, player, gradMap.get(me.id) ?? []);
       if (!elig.eligible) fail(409, elig.reason);
@@ -1563,6 +1713,17 @@ try {
     for (const sql of schema.split(';').map(part => part.trim()).filter(Boolean)) {
       await migration.query(sql);
     }
+    // Legacy first submissions have no reviewer. Never reopen flagged or returned profiles.
+    const levels = startingLevels.map(level => level.points);
+    await migration.execute(
+      `UPDATE players SET review_status=CASE
+         WHEN CHAR_LENGTH(TRIM(real_name)) BETWEEN 1 AND 40
+          AND CHAR_LENGTH(phone)=11 AND phone REGEXP '^1[3-9][0-9]{9}$'
+          AND initial_rating IN (${levels.map(() => '?').join(',')})
+         THEN 'approved' ELSE 'incomplete' END
+       WHERE review_status='pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND review_reason IS NULL`,
+      levels
+    );
   } finally {
     await migration.execute('SELECT RELEASE_LOCK(?)', [lock]);
   }

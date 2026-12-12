@@ -80,7 +80,7 @@ Page({
         {
           clubs,
           canCreate,
-          canBind: Boolean(me),
+          canBind: Boolean(me && me.review_status === 'approved'),
           meCity: (me && me.city) || '徐州市',
           loaded: true,
           loadError: '',
@@ -98,15 +98,15 @@ Page({
     if (this.data.busy) return;
     const { id, name } = e.currentTarget.dataset;
     const modal = await wx.showModal({
-      title: '设为主战俱乐部',
-      content: '绑定「' + name + '」后，需满 90 天方可换队。',
+      title: '申请加入俱乐部',
+      content: '申请加入「' + name + '」。审核通过后设为主战，满 90 天方可换队。在「我的」查看进度。',
     });
     if (!modal.confirm) return;
     this.setData({ busy: true });
     try {
       await api('me/club', { club_id: Number(id) });
       await this.refresh();
-      wx.showToast({ title: '已设为主战俱乐部', icon: 'none' });
+      wx.showToast({ title: '已提交入会申请', icon: 'none' });
     } catch (err) {
       wx.showToast({ title: err.message, icon: 'none' });
     } finally {

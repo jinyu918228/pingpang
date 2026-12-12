@@ -50,7 +50,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     child = spawn(process.execPath, ['server.js'], {
       env: {
         ...process.env, ...databaseEnv, HOST: '127.0.0.1', PORT: String(port), TZ: 'Asia/Shanghai',
-        WECHAT_TRUST_CLOUD_IDENTITY: 'true', DEV_WECHAT_LOGIN: 'false',
+        WECHAT_TRUST_CLOUD_IDENTITY: 'true', DEV_WECHAT_LOGIN: 'false', WECHAT_APPID: '', WECHAT_SECRET: '',
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
@@ -78,6 +78,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   const meta = (await api('meta')).result;
   assert.equal(meta.season.code, '2026-S1');
   assert.equal(meta.startingLevels.length, 6);
+  assert.equal(meta.wechatPhoneConfigured, false);
   const initialClubs = (await api('clubs')).result;
   assert.equal(initialClubs.length, 1);
   assert.equal(initialClubs[0].starLevel, 3);
@@ -96,6 +97,8 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     });
     const cookie = response.headers.get('set-cookie').split(';')[0];
     const { result } = await api('me', undefined, cookie);
+    assert.equal(result.review_status, 'approved');
+    assert.equal(result.role, 'player');
     return { cookie, id: result.id };
   }
 
@@ -109,25 +112,52 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   const c = await register('gamma', 1350, { city: '南京市' });
   const sandbag = await register('sandbag', 1350, { club_id: flagshipId, city: '徐州市' });
 
-  // Reject & Reapply & Approve with ChinaTT override rating = 1520
+  assert.deepEqual((await api('reviews', undefined, admin.cookie)).result, []);
+  const flag = { nickname: 'alpha', phone: details.phone };
+  await api('reviews/flag', flag, b.cookie, 403);
+  await api('reviews/flag', { ...flag, nickname: 'admin' }, admin.cookie, 403);
+  await api('reviews/flag', { ...flag, phone: '13800000000' }, admin.cookie, 409);
+  await api('reviews/flag', flag, admin.cookie);
+  await api('clubs', { name: '异常' }, a.cookie, 403);
+  assert.deepEqual((await api('reviews', undefined, admin.cookie)).result.map(p => p.id), [a.id]);
   await api(`reviews/${a.id}/reject`, { reason: '请核对手机号' }, admin.cookie);
   await api('reapply', { ...details, phone: '13800000000' }, a.cookie);
+  assert.equal((await api('me', undefined, a.cookie)).result.review_status, 'pending');
   await api(`reviews/${a.id}/approve`, { override_rating: 1520 }, admin.cookie);
   assert.equal((await api('me', undefined, a.cookie)).result.rating, 1520);
 
-  for (const p of [b, c, sandbag]) {
-    await api(`reviews/${p.id}/approve`, {}, admin.cookie);
-  }
+  await api('reapply', details, b.cookie, 409);
+  await api(`reviews/${b.id}/approve`, {}, admin.cookie, 409);
 
+  async function decide(request,actor,action='approve',expected=200) {
+    return (await api(`club-requests/${request.id}/${action}`, action === 'reject' ? { reason: '补充信息' } : {}, actor.cookie,expected)).result;
+  }
+  async function requests(actor) { return (await api('club-requests',undefined,actor.cookie)).result; }
+  async function membership(actor, reviewer) {
+    const req = (await requests(actor)).find(x => x.mine && x.kind === 'join' && x.status === 'pending');
+    assert.ok(req);
+    assert.equal((await api('me',undefined,actor.cookie)).result.club_id,null);
+    await decide(req,reviewer);
+  }
+  for (const actor of [admin,a,b,sandbag]) await membership(actor,admin);
   // 3. Create second club & test 90-day transfer cooldown
-  const club2 = (
+  const creation = (
     await api(
       'clubs',
       { name: '彭城民间战队', org_type: 'club', province: '江苏省', city: '南京市', table_count: 0 },
       c.cookie
     )
   ).result;
+  assert.equal(creation.status,'pending');
+  assert.equal((await api('clubs')).result.length,1);
+  assert.equal((await api('me',undefined,c.cookie)).result.role,'player');
+  await decide(creation,c,'approve',403);
+  assert.ok((await requests(admin)).some(r => r.id === creation.id && r.canReview));
+  const created = await decide(creation,admin);
+  await decide(creation,admin,'approve',409);
+  const club2 = (await api('clubs')).result.find(x => x.id === created.club_id);
   assert.equal(club2.table_count, 0);
+  assert.deepEqual((await api('me',undefined,c.cookie)).result.managedClubIds,[club2.id]);
   // c was auto-bound to club2 on creation; attempting immediate transfer back to flagship fails 409
   await api('me/club', { club_id: flagshipId }, c.cookie, 409);
 
@@ -294,8 +324,32 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   // 8. Test Team Match "一赛双算" (individual QR + club team Elo simultaneously)
   const d = await register('delta', 1350, { club_id: club2.id, city: '南京市' });
   const ePlayer = await register('echo', 1350, { club_id: club2.id, city: '南京市' });
-  for (const p of [d, ePlayer]) await api(`reviews/${p.id}/approve`, {}, admin.cookie);
 
+
+  const dJoin = (await requests(d))[0];
+  await api('me/club',{club_id:club2.id},d.cookie,409);
+  await decide(dJoin,admin,'approve',403);
+  await decide(dJoin,ePlayer,'approve',403);
+  await decide(dJoin,c,'reject');
+  assert.equal((await requests(d))[0].reason,'补充信息');
+  const retry = (await api('me/club',{club_id:club2.id},d.cookie)).result;
+  await decide(retry,d,'cancel');
+  await decide(retry,c,'approve',409);
+  await api('me/club',{club_id:club2.id},d.cookie);
+  await membership(d,c);
+  const appoint = (actor,target,op='grant',expected=200) => api(
+    `clubs/${club2.id}/admins/${target.id}/${op}`,{},actor.cookie,expected);
+  await appoint(b,d,'grant',403);
+  await appoint(c,b,'grant',409);
+  await appoint(c,d);
+  assert.ok((await requests(d)).some(r => r.canReview && r.applicant_id === ePlayer.id));
+  await membership(ePlayer,d);
+  await appoint(d,ePlayer);
+  await appoint(d,ePlayer,'revoke',403);
+  await appoint(admin,c,'revoke',409);
+  await api(`clubs/${club2.id}/members`,undefined,b.cookie,403);
+  assert.equal((await api(`clubs/${club2.id}/members`,undefined,c.cookie)).result.members.length,3);
+  await api(`events/${evSingles.id}/roster`,undefined,d.cookie,403);
   const evTeam = (
     await api(
       'events',
@@ -350,6 +404,38 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   assert.equal(settledTm.winner_club_id, flagshipId);
   assert.ok(settledTm.club_a_elo_after > settledTm.club_a_elo_before);
 
+  await t.test('同俱乐部多人交接记分、撤权、换队与无管理员代审', async () => {
+    const event = (await api('events', {
+      title: '分工记分', venue: '球馆', tier: 'T1', division: '精英公开组 Open', club_id: club2.id,
+      capacity: 4, starts_at: futureStart, deadline: futureDeadline,
+    },d.cookie)).result;
+    for (const p of [d,ePlayer]) await api(`events/${event.id}/join`,{waiver_agreed:true},p.cookie);
+    await pool.execute('UPDATE events SET deadline=UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE id=?',[event.id]);
+    await api(`events/${event.id}/auto-pair`,{},ePlayer.cookie);
+    const match = (await api('matches')).result.find(m => m.event_id === event.id);
+    assert.equal(match.event_club_id,club2.id);
+    const path = `matches/${match.id}`;
+    const games = [[11,7],[11,6]];
+    await api(path+'/report',{games},b.cookie,403);
+    await api(path+'/report',{games},d.cookie);
+    await api(path+'/confirm',{},ePlayer.cookie);
+    await appoint(c,d,'revoke');
+    await api(path+'/correct',{games,reason:'检查权限'},d.cookie,403);
+    await api(path+'/correct',{games:[[11,8],[11,6]],reason:'核对'},ePlayer.cookie);
+    await appoint(admin,ePlayer,'revoke');
+    assert.deepEqual((await api('me',undefined,ePlayer.cookie)).result.managedClubIds,[]);
+    await appoint(c,d);
+    await pool.execute('UPDATE players SET club_bound_at=UTC_TIMESTAMP() - INTERVAL 91 DAY WHERE id=?',[d.id]);
+    const transfer = (await api('me/club',{club_id:flagshipId},d.cookie)).result;
+    assert.equal((await api('me',undefined,d.cookie)).result.club_id,club2.id);
+    await api(`clubs/${flagshipId}/admins/${b.id}/grant`,{},admin.cookie);
+    await decide(transfer,admin,'approve',403);
+    const results = await Promise.all([1,2].map(() => api(`club-requests/${transfer.id}/approve`,{},b.cookie,null)));
+    assert.deepEqual(results.map(x=>x.response.status).sort(),[200,409]);
+    assert.deepEqual((await api('me',undefined,d.cookie)).result.managedClubIds,[]);
+    await api(`clubs/${flagshipId}/admins/${b.id}/revoke`,{},admin.cookie);
+  });
+
   // 9. Calibration & Battle Card & Club Penalty连坐
   const cal = (await api('calibration')).result;
   assert.ok(cal.some(x => x.city === '徐州市' && x.bridgeCount >= 1));
@@ -369,6 +455,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   });
   const phoneCookie = phoneReg.response.headers.get('set-cookie').split(';')[0];
   const phoneMe = (await api('me', undefined, phoneCookie)).result;
+  assert.equal(phoneMe.review_status, 'approved');
   assert.equal(phoneMe.nickname, '手机馆长');
   await api('logout', {}, phoneCookie);
   const phoneLoginRes = await api('login', { phone: '13711112222', password: 'phone-password' });
@@ -408,6 +495,12 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     assert.equal(wxMe.nickname, '老陈');
     assert.equal(wxMe.review_status, 'incomplete');
 
+    const join = () => request(`events/${evSingles3.id}/join`, { waiver_agreed: true });
+    await assert.rejects(join(), /参赛登记/);
+    await assert.rejects(request('auth/wechat-phone', { code: 'demo' }), /手工|直接输入/);
+    await assert.rejects(request('reapply', { ...details, phone: '123' }), /手机号/);
+    await assert.rejects(request('reapply', { ...details, real_name: '' }), /姓名/);
+    await assert.rejects(request('reapply', { ...details, initial_rating: 1501 }), /初始积分档/);
     await request('reapply', {
       nickname: '睢宁老陈',
       real_name: '陈建军',
@@ -418,12 +511,15 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
       club_id: flagshipId,
     });
     const afterReapply = await request('me');
-    assert.equal(afterReapply.review_status, 'pending');
+    assert.equal(afterReapply.review_status, 'approved');
     assert.equal(afterReapply.nickname, '睢宁老陈');
-    assert.equal(afterReapply.club_id, flagshipId);
+    assert.equal(afterReapply.club_id, null);
+    assert.equal((await request('club-requests'))[0].status, 'pending');
 
-    // Admin approves & repeat login sees needsProfile = false
-    await api(`reviews/${wxMe.id}/approve`, {}, admin.cookie);
+    await join();
+    await request(`events/${evSingles3.id}/leave`, {});
+    await api('reviews/flag', { nickname: afterReapply.nickname, phone: afterReapply.phone }, admin.cookie);
+    await assert.rejects(join(), /复核/);
     const wxAuth2 = await request.wechatLogin();
     assert.equal(wxAuth2.isNew, false);
     assert.equal(wxAuth2.needsProfile, false);
@@ -437,6 +533,17 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   });
 
   await t.test('切换为微信云托管连接变量后，重启仍保留账号、赛事和已结算的积分', async () => {
+    await api('reviews/flag', { nickname: 'alpha', phone: '13800000000' }, admin.cookie);
+    await api(`reviews/${a.id}/approve`, { override_rating: 1200 }, admin.cookie, 409);
+    await api(`reviews/${a.id}/approve`, {}, admin.cookie);
+    await pool.execute("UPDATE players SET review_status='pending' WHERE id IN (?,?)", [phoneMe.id, sandbag.id]);
+    await pool.execute("UPDATE players SET real_name=NULL WHERE id=?", [sandbag.id]);
+    const founder = await register('founder', 1100, { club_id: flagshipId });
+    await membership(founder,admin);
+    const own = (await api('clubs', { name: '新建俱乐部' }, founder.cookie)).result;
+    await decide(own,admin);
+    assert.equal((await api('me',undefined,founder.cookie)).result.club_id,flagshipId);
+    await api(`events/${evSingles.id}/roster`, undefined, founder.cookie, 403);
     await stopServer();
     await startServer({
       DATABASE_URL: '',
@@ -445,9 +552,12 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
       MYSQL_PASSWORD: decodeURIComponent(scoped.password),
       MYSQL_DATABASE: schema,
     });
+    assert.equal((await api('me', undefined, phoneLoginCookie)).result.review_status, 'approved');
+    assert.equal((await api('me', undefined, sandbag.cookie)).result.review_status, 'incomplete');
+    assert.equal((await api('reviews', undefined, admin.cookie)).result[0].nickname, '睢宁老陈');
     assert.equal((await api('me', undefined, admin.cookie)).result.id, admin.id);
     assert.ok((await api('events')).result.some(event => event.id === evTeam.id));
     assert.equal((await api('me/card', undefined, a.cookie)).result.seasonQp, 200);
-    assert.equal((await api('clubs')).result.length, 2);
+    assert.equal((await api('clubs')).result.length, 3);
   });
 });

@@ -1,0 +1,45 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
+
+const source = await readFile(new URL('../wechat/pages/auth/index.js', import.meta.url), 'utf8');
+
+for (const configured of [false, true]) {
+  test('微信登记：' + (configured ? '同意授权后填入手机号，拒绝可手填' : '无取号配置时手填并保存'), async () => {
+    let page, submitted, requests = 0, toast, destination;
+    async function api(path, data) {
+      if (path === 'me') return { nickname: '小张', review_status: 'incomplete' };
+      if (path === 'clubs') return [];
+      if (path === 'meta') return { startingLevels: [{ points: 1100, label: '初级' }], wechatPhoneConfigured: configured };
+      if (path === 'auth/wechat-phone') {
+        requests++;
+        assert.equal(data.code, 'once');
+        return { phone: '13900000001' };
+      }
+      if (path === 'reapply') {
+        submitted = data;
+        return { review_status: 'approved' };
+      }
+      throw Error(path);
+    }
+    runInNewContext(source, {
+      Page(def) { page = def; },
+      require: path => path.endsWith('/api') ? api : { reviewLabels: {} },
+      wx: { showToast: x => { toast = x.title; }, switchTab: x => { destination = x.url; } },
+    });
+    page.setData = patch => Object.assign(page.data, patch);
+    await page.loadInit();
+    assert.equal(page.data.wechatPhoneConfigured, configured);
+    page.data.real_name = '测试球友';
+    await page.onGetPhoneNumber({ detail: {} });
+    assert.equal(requests, 0);
+    if (configured) await page.onGetPhoneNumber({ detail: { code: 'once' } });
+    else page.data.phone = '13900000002';
+    await page.submitProfile();
+    assert.equal(submitted.phone, configured ? '13900000001' : '13900000002');
+    assert.equal(submitted.initial_rating, 1100);
+    assert.equal(toast, '已登记，可报名');
+    assert.equal(destination, '/pages/events/index');
+  });
+}

@@ -228,3 +228,33 @@ FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM seasons WHERE code = '2026-S1');
 INSERT INTO clubs (name, org_type, province, city, district, address, table_count, team_elo, base_star, star_level, verified)
 SELECT '广盛家具城 · 卡派球台旗舰馆', 'venue', '江苏省', '徐州市', '睢宁县', '广盛家具城乒乓球中心', 12, 1500, 3, 3, TRUE
 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM clubs);
+
+CREATE TABLE IF NOT EXISTS club_requests (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  applicant_id INT NOT NULL,
+  kind VARCHAR(12) NOT NULL CHECK (kind IN ('create','join')),
+  club_id INT,
+  name VARCHAR(255) NOT NULL,
+  details JSON,
+  status VARCHAR(12) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','cancelled')),
+  reason VARCHAR(300),
+  reviewer_id INT,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  decided_at DATETIME(3),
+  FOREIGN KEY (applicant_id) REFERENCES players(id),
+  FOREIGN KEY (club_id) REFERENCES clubs(id),
+  FOREIGN KEY (reviewer_id) REFERENCES players(id),
+  INDEX requests_applicant (applicant_id, status, kind),
+  INDEX requests_queue (status, club_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS club_admins (
+  club_id INT NOT NULL,
+  player_id INT NOT NULL,
+  granted_by INT NOT NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (club_id,player_id),
+  FOREIGN KEY (club_id) REFERENCES clubs(id),
+  FOREIGN KEY (player_id) REFERENCES players(id),
+  FOREIGN KEY (granted_by) REFERENCES players(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

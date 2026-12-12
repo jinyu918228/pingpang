@@ -1,6 +1,7 @@
 <view class="shell {{largeFont ? 'large-font' : ''}}">
   <view wx:if="{{creating}}" class="card">
     <view class="heading">申请入驻俱乐部 / 球队</view>
+    <view class="sub-text">由平台管理员审核。通过后你将成为创建人，可增设管理员。</view>
     <view wx:for="{{fields}}" wx:key="key" class="field">
       <view class="field-label">{{item.label}}</view>
       <picker wx:if="{{item.options}}" range="{{item.options}}" range-key="nickname" data-index="{{index}}" bindchange="pick">
@@ -51,7 +52,7 @@
 
         <view class="club-foot">
           <view class="sub-text">{{item.noteLine}}</view>
-          <button wx:if="{{canBind && !item.isMine}}" class="plain sm club-action-btn" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="bindClub">设为主战</button>
+          <button wx:if="{{canBind && !item.isMine}}" class="plain sm club-action-btn" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="bindClub">申请加入</button>
           <button wx:elif="{{item.isMine}}" class="plain sm club-action-btn" disabled="{{true}}">当前主战</button>
         </view>
       </view>

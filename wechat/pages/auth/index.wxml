@@ -5,7 +5,7 @@
       <view class="brand-ball"></view>
     </view>
     <view class="brand-title">球台</view>
-    <view class="sub-text">微信登录后即可报名比赛、记录积分</view>
+    <view class="sub-text">首次登录后填写参赛资料，保存即可报名</view>
     <button class="wx-btn full-btn" disabled="{{busy}}" bindtap="handleWechatLogin">{{me ? '已授权微信登录' : '微信一键登录'}}</button>
     <view wx:if="{{me}}" class="authed-strip">已登录账号：{{me.nickname}}（{{reviewStatusText}}）</view>
   </view>
@@ -13,13 +13,13 @@
   <view wx:if="{{error}}" class="error">{{error}}</view>
 
   <view wx:if="{{me && me.review_status === 'approved'}}" class="card approved-card">
-    <view class="heading">资料已完成实名审核</view>
+    <view class="heading">已完成参赛登记</view>
     <view class="sub-text">当前水平分 {{me.rating}} 分 · 报名核定分 {{me.entryRating}} 分，可直接去选比赛报名。</view>
     <button bindtap="backToEvents">回赛事页报名</button>
   </view>
 
   <view wx:elif="{{me && me.review_status === 'pending'}}" class="card approved-card">
-    <view class="heading">实名资料审核中</view>
+    <view class="heading">参赛资料复核中</view>
     <view class="sub-text">管理员核实后即可报名正式比赛，现在可以先看排行榜与俱乐部。</view>
     <button class="plain" bindtap="backToEvents">返回赛事页</button>
   </view>
@@ -42,7 +42,7 @@
       <view class="field-label">手机号</view>
       <view class="phone-row">
         <input class="control phone-input" type="number" maxlength="11" placeholder="11 位手机号" placeholder-class="control-placeholder" value="{{phone}}" data-key="phone" bindinput="onInput"/>
-        <button class="outline-blue sm wx-phone-btn" open-type="getPhoneNumber" bindgetphonenumber="onGetPhoneNumber">微信获取</button>
+        <button wx:if="{{wechatPhoneConfigured}}" disabled="{{busy}}" class="outline-blue sm wx-phone-btn" open-type="getPhoneNumber" bindgetphonenumber="onGetPhoneNumber">微信获取</button>
       </view>
     </view>
 
@@ -73,13 +73,13 @@
       </view>
     </view>
 
-    <view wx:if="{{clubs.length}}" class="field">
-      <view class="field-label">常去俱乐部（可选）</view>
+    <view wx:if="{{clubs.length && (!me || me.review_status === 'incomplete')}}" class="field">
+      <view class="field-label">申请加入俱乐部（可选，需审核）</view>
       <picker range="{{clubs}}" range-key="displayName" bindchange="pickClub">
-        <view class="control">{{clubDisplay || '暂不绑定，点击选择'}}</view>
+        <view class="control">{{clubDisplay || '暂不申请，点击选择'}}</view>
       </picker>
     </view>
 
-    <button class="full-btn" disabled="{{busy}}" bindtap="submitProfile">保存并提交审核</button>
+    <button class="full-btn" disabled="{{busy}}" bindtap="submitProfile">{{me && me.review_status === 'rejected' ? '重新提交复核' : '保存参赛资料'}}</button>
   </view>
 </view>

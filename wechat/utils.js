@@ -25,9 +25,9 @@ const states = {
 
 const reviewLabels = {
   incomplete: '待补填参赛资料',
-  pending: '实名资料审核中',
+  pending: '参赛资料复核中',
   rejected: '资料被退回，请修改',
-  approved: '已实名，可报名比赛',
+  approved: '已登记，可报名比赛',
 };
 
 const orgTypes = {
@@ -89,7 +89,7 @@ function friendlyConf(conf) {
 
 function decorateMatch(m, me) {
   const mine = Boolean(me && (m.a === me.id || m.b === me.id));
-  const canManage = Boolean(me && (me.isPlatformAdmin || me.role !== 'player'));
+  const canManage = Boolean(me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(m.event_club_id)));
   const actions = [];
   if (canManage && m.event_id) {
     if (m.status === 'scheduled') actions.push('report');
@@ -136,7 +136,35 @@ function instant(data, key) {
   return new Date(y, m - 1, d, h, min).toISOString();
 }
 
+function scoreEditor(match, action) {
+  const summary = [match.event_title + ' · #' + match.id, match.a_name + ' 对阵 ' + match.b_name];
+  if (match.score) summary.push((action === 'correct' ? '原比分：' : '比分：') + match.score);
+  return {
+    action, summary,
+    title: labels[action],
+    path: 'matches/' + match.id + '/' + action,
+    fields: action === 'correct' ? [field('reason', '更正原因（必填）')] : [],
+    matchNames: [match.a_name, match.b_name],
+    games: action === 'confirm' ? null : Array.from({ length: match.best_of === 5 ? 5 : 3 }, (_, i) => ({
+      number: i + 1,
+      scores: ((match.games && match.games[i]) || ['', '']).map(String),
+    })),
+  };
+}
+
+function readScores(games) {
+  const minReq = games.length === 5 ? 3 : 2;
+  return games
+    .map(g => g.scores)
+    .filter(([a, b], i) => i < minReq || a !== '' || b !== '')
+    .map(([a, b], i) => {
+      if (!/^\d+$/.test(a) || !/^\d+$/.test(b)) throw new Error('请把第 ' + (i + 1) + ' 局双方比分填完整');
+      return [Number(a), Number(b)];
+    });
+}
+
 module.exports = {
+  scoreEditor, readScores,
   labels,
   states,
   reviewLabels,

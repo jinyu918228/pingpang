@@ -12,6 +12,7 @@ Page({
     nickname: '',
     real_name: '',
     phone: '',
+    wechatPhoneConfigured: false,
     gender: 'M',
     city: '徐州市',
     initial_rating: 1100,
@@ -31,17 +32,17 @@ Page({
 
   async loadInit() {
     try {
-      const [me, levelsRaw, clubsRaw] = await Promise.all([
+      const [me, meta, clubsRaw] = await Promise.all([
         api('me').catch(() => null),
-        api('starting-levels').catch(() => []),
+        api('meta'),
         api('clubs').catch(() => []),
       ]);
-      const levels = (levelsRaw || []).map(l => ({
+      const levels = (meta.startingLevels || []).map(l => ({
         points: l.points,
         shortTitle: String(l.label || '').split(' · ')[0] || l.label,
       }));
       const clubs = (clubsRaw || []).map(c => ({ id: c.id, displayName: c.name + ' (' + c.city + ')' }));
-      const next = { levels, clubs };
+      const next = { levels, clubs, wechatPhoneConfigured: Boolean(meta.wechatPhoneConfigured) };
       if (me) {
         next.me = me;
         next.reviewStatusText = reviewLabels[me.review_status] || '';
@@ -146,7 +147,7 @@ Page({
       if (!this.data.me) {
         await this.ensureWechatSession();
       }
-      await api('reapply', {
+      const result = await api('reapply', {
         nickname: nickname || realName,
         real_name: realName,
         phone,
@@ -155,7 +156,7 @@ Page({
         initial_rating: Number(this.data.initial_rating) || 1100,
         club_id: this.data.club_id || undefined,
       });
-      wx.showToast({ title: '资料已提交审核', icon: 'none' });
+      wx.showToast({ title: result.review_status === 'approved' ? '已登记，可报名' : '资料已提交复核', icon: 'none' });
       wx.switchTab({ url: '/pages/events/index' });
     } catch (err) {
       this.setData({ error: err.message });

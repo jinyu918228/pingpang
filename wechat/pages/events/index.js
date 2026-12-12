@@ -2,7 +2,7 @@ const api = require('../../api');
 const theme = require('../../theme');
 const { eventPromotion } = require('../../config');
 const {
-  labels,
+  scoreEditor, readScores, labels,
   friendlyTierMap,
   friendlyDivShort,
   decorateMatch,
@@ -132,7 +132,7 @@ Page({
       if (eventsRes.status === 'rejected') throw eventsRes.reason;
 
       const meRaw = meRes.status === 'fulfilled' ? meRes.value : null;
-      const canPublish = Boolean(meRaw && (meRaw.isPlatformAdmin || meRaw.role === 'club_admin' || meRaw.role === 'city_partner'));
+      const canPublish = Boolean(meRaw && (meRaw.isPlatformAdmin || (meRaw.managedClubIds || []).length > 0 || meRaw.role === 'city_partner'));
       const me = meRaw ? { ...meRaw, canPublish, levelShort: meRaw.level || '选手' } : null;
 
       const eventsRaw = eventsRes.value || [];
@@ -157,7 +157,7 @@ Page({
         const full = ev.enrolled >= ev.capacity;
         const pairings = byEvent.get(String(ev.id)) || [];
         const canManage = Boolean(
-          me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.role === 'club_admin' && me.club_id === ev.club_id))
+          me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(ev.club_id))
         );
         const needWaiver = !ev.tierMeta || ev.tierMeta.requireWaiver !== false;
         const unit = ev.format === 'team' ? '人/队' : '人';
@@ -188,7 +188,7 @@ Page({
           tagClass = 'amber';
         }
 
-        const reviewBtnText = me && me.review_status === 'pending' ? '审核中' : '去完善资料';
+        const reviewBtnText = me && me.review_status === 'pending' ? '复核中' : '去完善资料';
         const divShort = friendlyDivShort[ev.division] || ev.division;
         const tierShort = friendlyTierMap[ev.tier] || ev.tier;
         const groupText = ev.team_rating_cap ? '团队上限 ' + ev.team_rating_cap + ' 分' : divShort;
@@ -288,7 +288,7 @@ Page({
     let fields = [];
     let path = action;
     let summary = [];
-    let games = null;
+
 
     this.setData({ busy: true, error: '', fieldError: null, waiverAgreed: false });
     try {
@@ -296,12 +296,15 @@ Page({
         const meta = await api('meta');
         const tierOpts = meta.eventTiers.map(t => ({ id: t.code, nickname: friendlyTierMap[t.code] || t.label }));
         const divOpts = meta.divisions.map(d => ({ id: d.name, nickname: d.friendlyName || d.name }));
-        const clubOpts = clubs.map(c => ({ id: c.id, nickname: c.name }));
+        const clubOpts = clubs.filter(c => me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(c.id))
+          .map(c => ({ id: c.id, nickname: c.name }));
+        const host = clubOpts.find(c => c.id === me.club_id) || clubOpts[0];
+        if (!host) throw new Error('请先创建主办俱乐部或刷新重试');
         const start = Date.now() + 86400000;
         path = 'events';
         fields = [
           field('title', '比赛名称'),
-          { ...select('club_id', '主办俱乐部', clubOpts), value: me.club_id || (clubOpts[0] && clubOpts[0].id) || '', display: me.club_name || (clubOpts[0] && clubOpts[0].nickname) || '' },
+          { ...select('club_id', '主办俱乐部', clubOpts), value: host.id, display: host.nickname },
           { ...select('tier', '比赛规格', tierOpts), value: 'T1', display: friendlyTierMap.T1 },
           { ...select('division', '参赛分组', divOpts), value: divOpts[0].id, display: divOpts[0].nickname },
           field('venue', '比赛地点', 'text', '广盛家具城球馆'),
@@ -339,17 +342,9 @@ Page({
           summary = ['确定退出本场报名吗？'];
         }
       } else if (match) {
-        path = 'matches/' + id + '/' + action;
-        summary = [match.a_name + ' 对阵 ' + match.b_name];
-        if (match.score) summary.push((action === 'correct' ? '原比分：' : '比分：') + match.score);
-        if (action === 'report' || action === 'correct') {
-          const totalGames = match.best_of === 5 ? 5 : 3;
-          games = Array.from({ length: totalGames }, (_, i) => ({
-            number: i + 1,
-            scores: ((match.games && match.games[i]) || ['', '']).map(String),
-          }));
-        }
-        if (action === 'correct') fields.push(field('reason', '更正原因（必填）'));
+        this.setData({ editor: scoreEditor(match, action) });
+        wx.pageScrollTo({ scrollTop: 0, duration: 0 });
+        return;
       }
 
       this.setData({
@@ -360,8 +355,6 @@ Page({
           needWaiver: event ? event.needWaiver : true,
           fields,
           summary,
-          games,
-          matchNames: games ? [match.a_name, match.b_name] : null,
           event,
         },
       });
@@ -400,16 +393,7 @@ Page({
         data.waiver_agreed = true;
       }
 
-      if (games) {
-        const minReq = games.length === 5 ? 3 : 2;
-        data.games = games
-          .map(g => g.scores)
-          .filter(([a, b], i) => i < minReq || a !== '' || b !== '')
-          .map(([a, b], i) => {
-            if (!/^\d+$/.test(a) || !/^\d+$/.test(b)) throw new Error('请把第 ' + (i + 1) + ' 局双方比分填完整');
-            return [Number(a), Number(b)];
-          });
-      }
+      if (games) data.games = readScores(games);
 
       if (this.keyboardHeight > 0) wx.hideKeyboard();
       await api(path, data);

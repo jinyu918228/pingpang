@@ -230,3 +230,48 @@ test('仅平台审核人可按需查看获授权的待审入驻资料，弹窗�
   await lookup;
   assert.equal(modals.length,1);
 });
+
+import {inspectText} from '../features/moderation.js';
+test('微信文本安全 · 仅明确通过才放行，风险拒绝，故障和缺配置转人工',async()=>{
+  const config={WECHAT_APPID:'fixture',WECHAT_SECRET:'fixture'};
+  for(const [result,expect] of [[{errcode:0,result:{suggest:'pass'}},'allow'],[{errcode:0,result:{suggest:'risky'}},'deny'],
+    [{errcode:0,result:{suggest:'review'}},'review'],[{errcode:5},'review'],[null,'review']]){
+    const sent=[];
+    const send=async(url,options)=>{
+      sent.push(JSON.parse(options.body));
+      if(!result)throw Error('offline');
+      return {ok:true,json:async()=>url.includes('stable_token')?{access_token:'fixture'}:result};
+    };
+    assert.equal(await inspectText('球友','模拟身份',1,config,send),expect);
+    if(result)assert.deepEqual(sent[1],{openid:'模拟身份',content:'球友',version:2,scene:1});
+  }
+  assert.equal(await inspectText('球友','模拟身份',1,{}),'review');
+});
+
+test('隐私中心 · 公开必须二次确认，换号不会带出原账号的授权操作和待审图片',async()=>{
+  let owner=1,release;
+  const writes=[];
+  const api=async(path,data)=>{
+    if(data)writes.push([path,data]);
+    return {number:'模拟编号',checks:[],queue:[{id:3,scope:'/api/profile',sample:JSON.stringify({text:'待核对'})}]};
+  };
+  api.currentPlayerId=()=>owner;
+  const wx={showModal:async()=>({confirm:false})};
+  const page=loadPage('privacy',api,wx);
+  const event={currentTarget:{dataset:{action:'publish'}}};
+  await page.onShow();
+  assert.equal(page.data.state.queue[0].text,'待核对');
+  await page.act(event);
+  assert.equal(writes.length,0);
+  wx.showModal=async()=>({confirm:true});
+  await page.act(event);
+  assert.equal(writes[0][0],'privacy/publish');
+  wx.showModal=()=>new Promise(resolve=>{release=resolve;});
+  const old=page.act(event);
+  page.onHide();
+  owner=2;
+  release({confirm:true});
+  await old;
+  assert.equal(page.data.state,null);
+  assert.equal(writes.length,1);
+});

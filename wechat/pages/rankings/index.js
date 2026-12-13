@@ -14,6 +14,7 @@ function display(p,mode,me) {
 function selfLine(own,mode,title,scope,hasClub) {
   if(!own) return null;
   const qr=mode==='qr';
+  if(own.published===false)return {name:'个人排名未公开',action:'我的战绩'};
   const hit=own[mode];
   if(hit) return {name:'我在'+title+'排第 '+hit.rank+' 名',action:'我的战绩',points:qr?hit.rating:hit.seasonQp};
   if(scope==='club'&&!hasClub) return {name:'暂未选择主战俱乐部',action:'查看俱乐部',tab:'clubs'};

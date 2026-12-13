@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile, spawn } from 'node:child_process';
@@ -56,14 +57,16 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     });
     const [output] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit')]);
     assert.match(String(output), /已启动/);
+
   }
   await startServer({ DATABASE_URL: scoped.href });
+  await publicFixtures(pool);
 
   const base = 'http://127.0.0.1:' + port;
   async function api(path, data, cookie, expected = 200) {
     const headers = cookie ? { Cookie: cookie } : {};
     if (data !== undefined) headers['Content-Type'] = 'application/json';
-    const response = await fetch(base + '/api/' + path, {
+    const response = await reviewedFetch(pool,base + '/api/' + path, {
       method: data === undefined ? 'GET' : 'POST',
       headers,
       body: data === undefined ? undefined : JSON.stringify(data),
@@ -74,7 +77,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   }
 
   // 1. Verify HTML & Meta & seeded flagship club & season
-  assert.match(await (await fetch(base)).text(), /球台/);
+  assert.match(await (await reviewedFetch(pool,base)).text(), /球台/);
   const meta = (await api('meta')).result;
   assert.equal(meta.season.code, new Date(Date.now()+8*3600000).getUTCFullYear()+'-S1');
   assert.equal(meta.startingLevels.length, 6);
@@ -495,6 +498,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   await t.test('小程序云调用微信无邮箱登录、补填实名资料与退出', async () => {
     const storage = new Map();
     const wx = {
+      showModal:async()=>({confirm:true}),showActionSheet:async()=>({tapIndex:0}),
       getStorageSync: key => storage.get(key),
       setStorageSync: (key, value) => storage.set(key, value),
       removeStorageSync: key => storage.delete(key),
@@ -502,7 +506,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
         async callContainer({ config, path, method, header, data }) {
           assert.equal(config.env, 'test-env');
           assert.equal(header['X-WX-SERVICE'], 'pingpang-api');
-          const res = await fetch(base + path, {
+          const res = await reviewedFetch(pool,base + path, {
             method,
             headers: { ...header, 'X-WX-OPENID': 'wx_openid_demo_001' },
             body: data === undefined ? undefined : JSON.stringify(data),
@@ -521,7 +525,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     assert.equal(wxAuth1.isNew, true);
     assert.equal(wxAuth1.needsProfile, true);
     const wxMe = await request('me');
-    assert.equal(wxMe.nickname, '老陈');
+    assert.match(wxMe.nickname, /^微信球友/);
     assert.equal(wxMe.review_status, 'incomplete');
 
     const join = () => request(`events/${evSingles3.id}/join`, { waiver_agreed: true });
@@ -557,7 +561,7 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
     const token = storage.get('clubSession:test-env:pingpang-api');
     await request('logout', {});
     assert.equal(storage.size, 0);
-    const stale = await fetch(base + '/api/me', { headers: { Authorization: 'Bearer ' + token } });
+    const stale = await reviewedFetch(pool,base + '/api/me', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(await stale.json(), null);
   });
 

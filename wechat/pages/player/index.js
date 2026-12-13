@@ -35,7 +35,7 @@ Page({
       const category=card.own?this.data.category:'official';
       const info={name:card.nickname,initial:Array.from(card.nickname)[0],avatar:card.avatar_url,number:card.number,club:card.club_name||'自由球员',
         rating:card.rating,level:card.level,seasonQp:card.seasonQp,season:card.seasonName,rank:card.nationalRank,
-        rankText:card.nationalRank?'全国第 '+card.nationalRank+' 名':card.inactive?'超过 90 天未赛，暂未上榜':'已完成 '+card.played+'/5 场',
+        rankText:card.published===false?'个人排名未公开':card.nationalRank?'全国第 '+card.nationalRank+' 名':card.inactive?'超过 90 天未赛，暂未上榜':'已完成 '+card.played+'/5 场',
         winRate:card.played?card.winRate+'%':'—',played:card.played,wins:card.wins,streak:card.streak,best:card.bestStreak,
         recent:card.recentBest,own:card.own,events:events.size,awards:card.qpAwards,
         practiceCount:this.records.practice.length,practiceWins:card.practiceWins};

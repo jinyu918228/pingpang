@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readFile} from 'node:fs/promises';
@@ -25,10 +26,11 @@ test('MySQL 8 改期、确认与超时、名额保护、退款、取消、权限
   const rows=async(db,sql,params)=>(await db.execute(sql,params))[0];
   const row=async(...args)=>(await rows(...args))[0];
   const query=(...args)=>rows(pool,...args);
-  for(const f of ['schema','features/core','features/draw','features/team','features/event','features/event']) {
+  for(const f of ['schema','features/privacy','features/core','features/draw','features/team','features/event','features/event']) {
     const sql=await readFile(new URL('../'+f+'.sql',import.meta.url),'utf8');
     for(const part of sql.split(';').map(x=>x.trim()).filter(Boolean)) await pool.query(part);
   }
+  await publicFixtures(pool);
   const transaction=async fn=>{
     const db=await pool.getConnection();
     try {await db.beginTransaction();const v=await fn(db);await db.commit();return v;}

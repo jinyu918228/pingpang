@@ -3,6 +3,7 @@ const api=require('../../api');
 const recent=new Map();
 function readPhoto(src){
   if(!src.startsWith('photo/'))return Promise.resolve(src);
+  if(src.startsWith('photo/avatar/'))return api(src).then(r=>r.image).catch(()=>'');
   if(!recent.has(src)){
     if(recent.size>=48)recent.delete(recent.keys().next().value);
     recent.set(src,api(src).then(r=>r.image).catch(()=>{recent.delete(src);return '';}));

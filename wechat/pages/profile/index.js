@@ -79,6 +79,7 @@ Page({
   copyBattleCard() {
     const { me } = this.data;
     if (!me || this.data.loading || this.data.loadError) return;
+    if(!me.published)return;
     const text = `【球台战绩】${me.publicName}｜水平分 ${me.rating}分（${me.level}·${friendlyConf(me.confidence)}）｜赛季分 ${me.seasonQp}｜${me.wins}胜${me.losses}负（胜率${me.winRateText}）｜${me.clubDisplay}`;
     wx.setClipboardData({
       data: text,
@@ -134,7 +135,7 @@ Page({
   },
 
   openProfileEditor(){
-    this.openTask({title:'修改公开昵称',path:'profile',summary:['公开名单与排行使用昵称，请勿填写手机号或真实姓名。'],
+    this.openTask({title:'修改球场昵称',path:'profile',summary:['公开展示需单独授权，请勿填写手机号或真实姓名。'],
       fields:[field('nickname','球场昵称','text',this.data.me.nickname)]});
   },
   copyNumber(){wx.setClipboardData({data:this.data.me.number});},
@@ -402,7 +403,7 @@ Page({
         publicName:card.nickname||meRaw.nickname,avatarChar,joinedDate:meRaw.created_at?new Date(new Date(meRaw.created_at).getTime()+28800000).toISOString().slice(0,10):'',
         days:Math.max(1,Math.floor((Date.now()-new Date(meRaw.created_at).getTime())/86400000)+1),
         progress:meRaw.nextLevel?Math.max(0,Math.round(100*(1-meRaw.pointsToNext/(meRaw.rating<1000?600:300)))):100,
-        rankHint:card.inactive?'再打一场正式赛恢复上榜':played<5?'再打 '+(5-played)+' 场正式赛上榜':'已满足上榜条件',
+        rankHint:!meRaw.published?'个人排名未公开':card.inactive?'再打一场正式赛恢复上榜':played<5?'再打 '+(5-played)+' 场正式赛上榜':'已满足上榜条件',
         region:meRaw.district?[meRaw.province,meRaw.city,meRaw.district]:[],
         masked:meRaw.phone?meRaw.phone.slice(0,3)+'****'+meRaw.phone.slice(-4):'',
         clubDisplay: meRaw.club_name || '暂未绑定主战俱乐部',

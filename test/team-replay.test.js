@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -58,13 +59,14 @@ test('MySQL 8：团体禁用普通排赛，交错更正只在决定胜负的盘�
   child = spawn(process.execPath, ['server.js'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   const [start] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit')]);
   assert.match(String(start), /已启动/);
+  await publicFixtures(pool);
 
   const token = randomBytes(32).toString('hex');
   const query = async (sql, args = []) => (await pool.execute(sql, args))[0];
   await query("INSERT INTO players (id,nickname,admin,review_status) VALUES (99,'计分员',TRUE,'approved')");
   await query("INSERT INTO sessions VALUES (SHA2(?,256),99,DATE_ADD(NOW(),INTERVAL 1 HOUR))", [token]);
   const post = async (path, data = {}, expected = 200, auth = token) => {
-    const response = await fetch('http://127.0.0.1:' + port + '/api/' + path, {
+    const response = await reviewedFetch(pool,'http://127.0.0.1:' + port + '/api/' + path, {
       method: 'POST', headers: { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
@@ -73,7 +75,7 @@ test('MySQL 8：团体禁用普通排赛，交错更正只在决定胜负的盘�
     return body;
   };
   const get = async (path,auth=token) => {
-    const response = await fetch('http://127.0.0.1:' + port + '/api/' + path,{headers:{Authorization:'Bearer ' + auth}});
+    const response = await reviewedFetch(pool,'http://127.0.0.1:' + port + '/api/' + path,{headers:{Authorization:'Bearer ' + auth}});
     const body = await response.json();
     assert.equal(response.status,200,path+' '+JSON.stringify(body));
     return body;

@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {spawn} from 'node:child_process';
@@ -39,6 +40,7 @@ async function startIsolatedClub(t) {
   });
   const [message]=await Promise.race([once(child.stdout,'data'),once(child,'exit')]);
   assert.match(String(message),/已启动/);
+  await publicFixtures(pool);
 
   // Bind isolated sessions to synthetic accounts so each assertion uses the real HTTP routing and policy.
   const sessions=new Map();
@@ -52,7 +54,7 @@ async function startIsolatedClub(t) {
     sessions.set(id,token);
   }
   const api=async(id,path,data,expected=200)=>{
-    const response=await fetch('http://127.0.0.1:'+port+'/api/'+path,{
+    const response=await reviewedFetch(pool,'http://127.0.0.1:'+port+'/api/'+path,{
       method:data===undefined?'GET':'POST',
       headers:{'Content-Type':'application/json',...(id?{Authorization:'Bearer '+sessions.get(id)}:{})},
       body:data===undefined?undefined:JSON.stringify(data),
@@ -153,7 +155,7 @@ test('MySQL 8 社区接口 · 跨馆会员、权限交接、常住地区和材�
   await submit(candidate,'remove',{club_id:first,number:num(delegate),reason:'离开本馆'});
   assert.equal((await me(delegate)).memberClubIds.includes(first),false);
 
-  const avatar='cloud://example-test/portrait/u.png';
+  const avatar='data:image/jpeg;base64,/9j/AAAAAAAAAAAA';
   await submit(visitor,'avatar',{url:'https://example.org/photo.png'},400);
   await submit(visitor,'avatar',{url:avatar});
   const card=await api(null,'players/'+visitor);

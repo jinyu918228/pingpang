@@ -307,6 +307,10 @@ for (const verifyUpgrade of [false,true]) test(verifyUpgrade
     assert.deepEqual(own.official.map(m=>m.id),[1,3]);
     assert.deepEqual(own.practice.map(m=>m.id),[2]);
     assert.equal(own.wins,2);
+    if(attempt===1) {
+      await request('/api/players/1',2,404);
+      await query("INSERT INTO player_privacy(player_id,policy,age_band,published) VALUES(1,'2.0.2','adult',1)");
+    }
     const visible = await request('/api/players/1',2);
     assert.deepEqual(visible.official.map(m=>m.id),[1,3]);
     assert.equal('practice' in visible,false);

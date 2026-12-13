@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {randomBytes} from 'node:crypto';
@@ -50,6 +51,7 @@ test('MySQL 8 小程序记分、临时授权、双人复核及结赛后申诉', 
   child=spawn(process.execPath,['server.js'],{env,stdio:['ignore','pipe','inherit']});
   const [started]=await Promise.race([once(child.stdout,'data'),once(child,'exit')]);
   assert.match(String(started),/已启动/);
+  await publicFixtures(pool);
   const sql=async(...args)=>(await pool.execute(...args))[0];
   const one=async(...args)=>(await sql(...args))[0];
   const tokens={};
@@ -62,7 +64,7 @@ test('MySQL 8 小程序记分、临时授权、双人复核及结赛后申诉', 
   const second=(await sql("INSERT INTO clubs(name,owner_id) VALUES ('双人复核球馆',3)")).insertId;
   await sql('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,8,3)',[second]);
   const api=async(id,path,data,expected=200)=>{
-    const response=await fetch('http://127.0.0.1:'+port+'/api/'+path,{
+    const response=await reviewedFetch(pool,'http://127.0.0.1:'+port+'/api/'+path,{
       headers:{Authorization:'Bearer '+tokens[id],'Content-Type':'application/json'},
       method:data===undefined?'GET':'POST',body:JSON.stringify(data)
     });

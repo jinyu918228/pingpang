@@ -68,6 +68,7 @@ async function transferOwner(db,club,target) {
 export async function communityApi(ctx) {
   const {path,me,data,method,pool,integer,clean,fail,transaction,row,rows,isPlatformAdmin,clubAuthority,removeDelegate,hasTeamLock}=ctx;
   if(!me) fail(401,'请先登录');
+  if(path.split('/').length!==4)fail(404,'页面不存在');
   const action=path.split('/')[3], admin=isPlatformAdmin(me);
   if(method==='GET') {
     if(action==='notices') return rows(pool,'SELECT * FROM notices WHERE player_id=? ORDER BY id DESC LIMIT 100',[me.id]);

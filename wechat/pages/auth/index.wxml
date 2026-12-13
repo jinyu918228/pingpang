@@ -5,8 +5,8 @@
       <view class="brand-ball"></view>
     </view>
     <view class="brand-title">球台</view>
-    <view class="sub-text">首次登录后填写参赛资料，保存即可报名</view>
-    <navigator class="recover-account" url="/pages/privacy/index">资料使用说明 ›</navigator>
+    <view class="sub-text">登录前请阅读政策与协议。14至17周岁需监护人确认。</view>
+    <navigator class="recover-account" url="/pages/privacy/index">隐私中心与服务协议 ›</navigator>
     <button class="wx-btn full-btn" disabled="{{busy}}" bindtap="handleWechatLogin">{{me ? '已授权微信登录' : '微信一键登录'}}</button>
     <navigator wx:if="{{!me || me.review_status==='incomplete'}}" url="/pages/identity/index" class="recover-account">以前在电脑端注册过？找回原账号{{!me ? "（需微信登录）" : ""}} ›</navigator>
     <view wx:if="{{me}}" class="authed-strip">已登录账号：{{me.nickname}}（{{reviewStatusText}}）</view>
@@ -14,7 +14,8 @@
 
   <view wx:if="{{error}}" class="error">{{error}}</view>
 
-  <view wx:if="{{me && me.review_status === 'approved'}}" class="card approved-card">
+  <navigator wx:if="{{me && !me.privacyReady}}" class="card" url="/pages/privacy/index">前往隐私中心完成协议或监护确认 ›</navigator>
+  <view wx:elif="{{me && me.review_status === 'approved'}}" class="card approved-card">
     <view class="heading">已完成参赛登记</view>
     <view class="sub-text">当前水平分 {{me.rating}} 分 · 报名核定分 {{me.entryRating}} 分，可直接去选比赛报名。</view>
     <button bindtap="backToEvents">回赛事页报名</button>
@@ -26,12 +27,12 @@
     <button class="plain" bindtap="backToEvents">返回赛事页</button>
   </view>
 
-  <view wx:else class="card">
+  <view wx:elif="{{me}}" class="card">
     <view class="heading">{{me && me.review_status === 'rejected' ? '修改并重新提交资料' : '首次报名补填资料'}}</view>
     <view wx:if="{{me && me.review_reason}}" class="error">退回原因：{{me.review_reason}}</view>
 
     <view class="field">
-      <view class="field-label">球场昵称（对外展示）</view>
+      <view class="field-label">球场昵称（公开需单独授权，可留空）</view>
       <input class="control" maxlength="30" placeholder="新用户留空使用系统昵称" placeholder-class="control-placeholder" value="{{nickname}}" data-key="nickname" bindinput="onInput"/>
     </view>
 

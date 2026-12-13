@@ -205,7 +205,7 @@
     <view wx:if="{{(editor.action === 'join' || editor.action === 'accept-seat') && editor.needWaiver}}">
       <view class="check-box" bindtap="toggleWaiver">
         <view class="check-indicator {{waiverAgreed ? 'checked' : ''}}">{{waiverAgreed ? '✓' : ''}}</view>
-        <text>我确认近期身体健康、无心脏病等不适宜剧烈运动情况，并同意安全声明。</text>
+        <text>我已了解运动风险，将量力参赛，身体不适时立即停止并求助。</text>
       </view>
     </view>
 

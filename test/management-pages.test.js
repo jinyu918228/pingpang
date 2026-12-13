@@ -184,7 +184,7 @@ const clubData={clubs:[{id:1,name:'甲馆',owner_id:7},{id:2,name:'乙馆',owner
   'clubs/1/members':{members:[{id:3,nickname:'小球',number:'QT-00000003'}],canRevoke:true},'clubs/1/penalties':[]};
 
 test('个人卡片使用北京时间，分享仅复制公开信息，大字偏好和我的两个入口跨页生效',async()=>{
-  const client=app({...profile,...clubData,me:{...player,memberClubIds:[2]}});
+  const client=app({...profile,...clubData,me:{...player,published:1,privacyReady:true,memberClubIds:[2]}});
   const p=client.page('profile');
   await p.refresh();
   assert.equal(p.data.loadError,'');

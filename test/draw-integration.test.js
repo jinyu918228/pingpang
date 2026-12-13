@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes } from 'node:crypto';
@@ -23,10 +24,11 @@ test('MySQL 8 单打全流程：签到锁定、伤退、晋级、并发结算、
   url.pathname='/'+schema;
   pool=createDatabasePool({DATABASE_URL:url.href});
   const sql=async (...args)=>(await pool.execute(...args))[0];
-  for(const f of ['schema','features/core','features/event','features/draw','features/draw']) {
+  for(const f of ['schema','features/privacy','features/core','features/event','features/draw','features/draw']) {
     const file=await readFile(new URL('../'+f+'.sql',import.meta.url),'utf8');
     for(const stmt of file.split(';').map(s=>s.trim()).filter(Boolean)) await pool.query(stmt);
   }
+  await publicFixtures(pool);
   await sql("INSERT INTO players(id,nickname,review_status) VALUES (99,'主办','approved')");
   await sql(`INSERT INTO events(id,title,venue,starts_at,deadline,capacity,season_id,tier)
     VALUES (1,'测试单打','A馆',NOW(3),NOW(3),8,(SELECT id FROM seasons LIMIT 1),'T2')`);

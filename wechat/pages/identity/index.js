@@ -28,6 +28,7 @@ Page({
       if(!me && !login){this.setData({ready:false,eligible:false});return;}
       if(!me){await api.wechatLogin();me=await api('me');}
       if(!me)throw new Error('请先完成微信登录');
+      if(me.privacyReady===false)throw Error('请先在隐私中心完成协议或监护确认');
       this.setData({eligible:me.review_status==='incomplete',number:me.number,ready:true});
     }catch(e){
       this.setData({error:e.message});

@@ -1,6 +1,6 @@
 import { checkDivisionEligibility, eventTiers, winner, clubTeamEloDelta } from '../rules.js';
 import { rollingPeak } from './club-scores.js';
-import { publicName } from './rankings.js';
+import { publicName,visible } from './public.js';
 
 const result = async (db, sql, params = []) => (await db.execute(sql, params))[0];
 const one = async (db, sql, params) => (await result(db, sql, params))[0];
@@ -269,7 +269,7 @@ async function managedClubs(db,ctx) {
 async function rosterView(db,event,squads,ctx,clubs,manager,now) {
   const id = ctx.me?.id;
   const open = !event.cancelled_at && !event.ended_at && now < event.deadline;
-  const roster = await result(db,`SELECT i.squad_id,i.player_id,i.status,i.entry_rating,${publicName('p')} AS nickname
+  const roster = await result(db,`SELECT i.squad_id,i.player_id,i.status,${visible('p.id')} published,i.entry_rating,${publicName('p')} AS nickname
     FROM team_invitations i JOIN team_squads s ON s.id=i.squad_id JOIN players p ON p.id=i.player_id
     WHERE s.event_id=? AND i.status IN ('pending','accepted') ORDER BY i.player_id`,[event.id]);
   const teams = [];
@@ -281,6 +281,9 @@ async function rosterView(db,event,squads,ctx,clubs,manager,now) {
     const leader = s.leader_id===id;
     const admin = clubs.some(c=>c.id===s.club_id);
     const fullClub = squads.filter(t=>t.club_id===s.club_id && occupied(t)).length>=event.per_club;
+    if(!leader&&!manager&&!admin&&mine!=='accepted'){
+      for(const p of active)if(!p.published)p.entry_rating=null;
+    }
     teams.push({...s, mine, leaderAccess:leader, admin, count:active.length, fullClub,
       members:leader || manager || admin || mine==='accepted' || s.state==='confirmed' ? active : [],
       pending:leader ? invitations.filter(i=>i.status==='pending') : []});
@@ -330,7 +333,7 @@ async function legacyTeam(db,id,ctx,action) {
     demand(closed && !event.ended_at && !event.cancelled_at,'报名尚未截止或赛事已结束');
     return isRuling(action) ? judgeRubber(db,event,ctx,action) : finish(db,event,[],true);
   }
-  const participants = await result(db,`SELECT r.player_id,${publicName('p')} AS nickname,p.rating AS entry_rating,
+  const participants = await result(db,`SELECT r.player_id,${publicName('p')} AS nickname,${manager?'p.rating':`IF(${visible('p.id')},p.rating,NULL)`} AS entry_rating,
     COALESCE(r.club_id,p.club_id) AS club_id,c.name AS club_name FROM registrations r
     JOIN players p ON p.id=r.player_id LEFT JOIN clubs c ON c.id=COALESCE(r.club_id,p.club_id)
     WHERE r.event_id=? ORDER BY r.player_id`,[id]);

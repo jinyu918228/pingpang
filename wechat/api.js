@@ -14,6 +14,8 @@ function changeAccount(){
 
 function clearSession(){
   changeAccount();
+  const owner=wx.getStorageSync(ownerKey);
+  if(owner)wx.removeStorageSync('ranking-range-v1-'+owner);
   wx.removeStorageSync(sessionKey);
   wx.removeStorageSync(ownerKey);
 }
@@ -27,14 +29,23 @@ function expireSession(session,revision){
   if (wx.reLaunch) wx.reLaunch({url:'/pages/profile/index'});
 }
 
+const policy='2.0.2';
+let compatible;
 async function request(path, data, renewed=false) {
+  const initialRevision=accountRevision;
+  if(path!=='privacy/version'&&!compatible){
+    const version=await request('privacy/version').catch(()=>null);
+    if(version?.policy!==policy)throw Error('隐私服务暂不可用，请稍后重试或联系平台');
+    if(initialRevision!==accountRevision)throw Error('账号已切换，请重新加载');
+    compatible=true;
+  }
   const revision=accountRevision;
-  if (refreshing && !AUTH_PATHS.includes(path) && path!=='logout') {
+  if (refreshing && path!=='privacy/version' && !AUTH_PATHS.includes(path) && path!=='logout') {
     await refreshing;
     if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
     if (data!==undefined) throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
   }
-  const session = wx.getStorageSync(sessionKey);
+  const session = path==='privacy/version'?null:wx.getStorageSync(sessionKey);
   const method = data === undefined ? 'GET' : 'POST';
   const header = { 'content-type': 'application/json' };
   let response;
@@ -80,6 +91,11 @@ async function request(path, data, renewed=false) {
     if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
     if (method==='GET' && !renewed && wx.getStorageSync(sessionKey)) return request(path,undefined,true);
     throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
+  }
+  if(['privacy/withdraw','privacy/close','privacy/delete'].includes(path)&&response.statusCode===200){
+    if(revision!==accountRevision)throw Error('账号已切换');
+    expireSession(session,revision);
+    return {ok:true};
   }
   if (path==='logout' && (expired || response.statusCode===200)) {
     if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
@@ -128,6 +144,9 @@ async function request(path, data, renewed=false) {
 request.currentPlayerId = () => (wx.getStorageSync(sessionKey) && wx.getStorageSync(ownerKey)) || null;
 
 request.wechatLogin = async function wechatLogin(extra = {}) {
+  if(extra.resumePlayer==null&&!extra.rightsOnly){
+    extra=await request.agreement();
+  }
   if (cloudEnv) return request('auth/wechat', extra);
   const revision=accountRevision;
   const code = await new Promise((resolve, reject) => {
@@ -146,4 +165,16 @@ request.wechatLogin = async function wechatLogin(extra = {}) {
   return request('auth/wechat', { code, ...extra });
 };
 
+request.agreement=async function(){
+  const choice=await wx.showActionSheet({itemList:['已满 18 周岁','14 至 17 周岁','未满 14 周岁','查看隐私政策与服务协议']}).catch(()=>null);
+  if(!choice)throw Error('已取消，可继续浏览');
+  if(choice.tapIndex===3){wx.navigateTo({url:'/pages/privacy/index'});throw Error('请阅读后再操作');}
+  if(![0,1].includes(choice.tapIndex))throw Error('未满14周岁暂不开放注册和参赛');
+  const teen=choice.tapIndex===1;
+  const result=await wx.showModal({title:'隐私政策与服务协议',content:
+    '徐州卡派商贸有限公司通过微信身份识别账号并保存登录状态。参赛登记用于核验身份和计分，个人榜单默认关闭。'+
+    (teen?'14至17周岁需监护人另行确认。':'')+'请先阅读隐私中心的政策与协议，确认年龄属实并同意后继续。',confirmText:'同意继续',cancelText:'暂不同意'});
+  if(!result.confirm)throw Error('未同意，可继续浏览');
+  return {policy,agree:true,age:teen?'teen':'adult'};
+};
 module.exports = request;

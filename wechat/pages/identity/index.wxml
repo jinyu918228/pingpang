@@ -12,7 +12,7 @@
   </view>
   <view wx:elif="{{!ready}}" class="card">
     <view>请先用本人的微信登录，再核验原账号。</view>
-    <navigator class="sub-text note" url="/pages/privacy/index">资料使用说明 ›</navigator>
+    <navigator class="sub-text note" url="/pages/privacy/index">隐私中心与服务协议 ›</navigator>
     <button bindtap="login">微信登录后继续</button>
   </view>
   <view wx:elif="{{eligible}}" class="card">

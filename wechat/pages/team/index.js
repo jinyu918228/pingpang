@@ -50,7 +50,7 @@ Page({
       const teams = view.teams.map(s => ({
         ...s, label:view.legacy ? s.name : s.club_name + ' · ' + s.name,
         caption:stateText[s.state], until:s.until_at ? stamp(s.until_at) : '',
-        members:s.members.map(p=>({...p,label:person(p) + ' · ' + p.entry_rating + '分'})),
+        members:s.members.map(p=>({...p,label:person(p) + (p.entry_rating==null?'':' · ' + p.entry_rating + '分')})),
         pending:s.pending.map(option), missing:Math.max(0,(event.minimum_players || 0)-s.count),
       }));
       const available = teams.filter(s=>s.state==='confirmed');
@@ -104,7 +104,7 @@ Page({
     let content = item ? item.label : this.data.event.title;
     if (action==='accept') {
       content += '\n同场仅可代表一队。截止前可退队，截止后至结赛锁定主战。首次实际出场起锁定主战 90 天。';
-      if (this.data.requireWaiver) content += '\n我确认近期身体健康、无不适宜剧烈运动情况，同意健康安全声明。';
+      if (this.data.requireWaiver) content += '\n我已了解运动风险，将量力参赛，身体不适时立即停止并求助。';
     }
     if (action==='remove') content += '\n将移出 ' + person(item.members.concat(item.pending).find(p=>p.player_id===player));
     if (action==='withdraw' || action==='pass') content += '\n将撤销全队报名及邀请，释放队伍名额。';

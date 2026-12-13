@@ -1,5 +1,5 @@
 import { eventTiers } from '../rules.js';
-import { publicName,photoRef } from './public.js';
+import { publicName,photoRef,visible } from './public.js';
 import { playerNo,numberOf } from './official.js';
 import {settleTeamDeadline} from './team.js';
 import {createHash} from 'node:crypto';
@@ -160,7 +160,7 @@ async function roster(ctx, db, e) {
     a.number=numberOf(a.player_id);
   }
   const people = await rows(db,`SELECT p.id, ${publicName('p')} nickname,
-    p.rating, c.name AS club_name,
+    ${internal?'p.rating, c.name':`IF(${visible('p.id')},p.rating,NULL) rating, IF(${visible('p.id')},c.name,NULL)`} AS club_name,
     ${internal ? `q.confirm_until,r.created_at,
         EXISTS(SELECT 1 FROM event_roll er WHERE er.event_id=r.event_id AND er.player_id=p.id) AS verified,
         (EXISTS(SELECT 1 FROM draw_checkins dc WHERE dc.event_id=r.event_id AND dc.player_id=p.id)

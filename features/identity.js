@@ -46,7 +46,7 @@ async function untouched(db,row,p) {
     OR EXISTS(SELECT 1 FROM casework WHERE author=p.id OR handler=p.id)
     OR EXISTS(SELECT 1 FROM notices WHERE player_id=p.id)
     OR EXISTS(SELECT 1 FROM player_details WHERE player_id=p.id)
-    OR EXISTS(SELECT 1 FROM operations WHERE actor=p.id AND action NOT LIKE 'identity-%')
+    OR EXISTS(SELECT 1 FROM operations WHERE actor=p.id AND action NOT LIKE 'identity-%' AND action<>'privacy-accept')
     OR EXISTS(SELECT 1 FROM identity_links WHERE placeholder_id=p.id OR player_id=p.id)
     AS occupied FROM players p WHERE p.id=?`,[p.id]);
   return use && !Number(use.occupied);

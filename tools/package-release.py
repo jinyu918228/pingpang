@@ -13,7 +13,7 @@ OUTPUT = ROOT / "output/release"
 DOCKER = "deploy/Dockerfile"
 BACKEND = {
     DOCKER, "package.json", "package-lock.json", "server.js", "database.js", "rules.js", "schema.sql",
-    "features/awards.js", "features/club-penalties.js", "features/club-scores.js",
+    "features/privacy.js", "features/privacy.sql", "features/moderation.js", "features/awards.js", "features/club-penalties.js", "features/club-scores.js",
     "features/community.js", "features/core.sql", "features/directory.js", "features/draw-engine.js",
     "features/draw.js", "features/draw.sql", "features/event.js", "features/event.sql",
     "features/identity.js", "features/identity.sql", "features/official.js", "features/public.js",

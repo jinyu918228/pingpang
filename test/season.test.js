@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
@@ -118,6 +119,7 @@ test('MySQL 8：北京时间跨年、旧赛补发、赛前拦截和并发冠军�
   child = spawn(process.execPath, ['server.js'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   const [start] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit')]);
   assert.match(String(start), /已启动/);
+  await publicFixtures(pool);
 
   const query = async (sql, args = []) => (await pool.execute(sql, args))[0];
   const token = randomBytes(32).toString('hex');
@@ -128,7 +130,7 @@ test('MySQL 8：北京时间跨年、旧赛补发、赛前拦截和并发冠军�
   await query("INSERT INTO players(id,nickname,admin,review_status) VALUES (100,'复核人',TRUE,'approved')");
   await query('INSERT INTO sessions VALUES (SHA2(?,256),100,DATE_ADD(NOW(),INTERVAL 1 HOUR))',[reviewer]);
   const api = async (path, data, expected = 200,session=token) => {
-    const response = await fetch('http://127.0.0.1:' + port + '/api/' + path, {
+    const response = await reviewedFetch(pool,'http://127.0.0.1:' + port + '/api/' + path, {
       method: data === undefined ? 'GET' : 'POST',
       headers: { Authorization: 'Bearer ' + session, 'Content-Type': 'application/json' },
       body: JSON.stringify(data),

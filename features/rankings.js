@@ -1,4 +1,4 @@
-import { numberOf, publicName, photoRef } from './public.js';
+import { numberOf, publicName, photoRef, visible } from './public.js';
 export { publicName };
 import { divisions,findDivision,ratingProgress,seasonQpTotal,winner } from '../rules.js';
 
@@ -33,7 +33,7 @@ export function playerStats(matches,now=Date.now()) {
 
 export async function historyFor(db,id,includePractice) {
   const list=await rows(db,`SELECT m.id,m.a,m.b,m.games,m.confirmed_at,e.best_of,e.id event_id,e.title,e.tier,
-    ${publicName('o')} opponent,o.id opponentId,l.before_rating,l.after_rating,opp.before_rating opponentBefore
+    ${publicName('o')} opponent,o.id opponentId,l.before_rating,l.after_rating,IF(${visible('o.id')},opp.before_rating,NULL) opponentBefore
     FROM matches m JOIN events e ON e.id=m.event_id
     JOIN players o ON o.id=IF(m.a=?,m.b,m.a)
     LEFT JOIN rating_ledger l ON l.match_id=m.id AND l.player_id=?
@@ -72,7 +72,7 @@ export async function nationalRank(db,rating,now) {
     SELECT m.a player,m.confirmed_at ${actual}
     UNION ALL SELECT m.b,m.confirmed_at ${actual}
   ) SELECT COUNT(*)+1 rank_no FROM (
-    SELECT p.id FROM players p JOIN played v ON v.player=p.id WHERE p.rating>?
+    SELECT p.id FROM players p JOIN played v ON v.player=p.id WHERE ${visible("p.id")} AND p.rating>?
     GROUP BY p.id HAVING COUNT(*)>=5 AND MAX(v.confirmed_at)>=?
   ) higher`,[rating,new Date(now-90*DAY)]);
   return Number(result.rank_no);
@@ -132,7 +132,7 @@ export async function rankings(db,season,params,me) {
     rows(db,`SELECT q.player_id,q.points,q.placement,q.track FROM qp_awards q
       JOIN events e ON q.event_id=e.id LEFT JOIN event_control ec ON ec.event_id=e.id
       WHERE q.season_id=? AND q.points>0 AND e.tier<>'T0' AND ec.cancelled_at IS NULL`,[season.id]),
-    rows(db,`SELECT p.id,${publicName('p')} nickname,p.rating,p.club_id,c.name club_name,
+    rows(db,`SELECT p.id,${visible("p.id")} published,${publicName('p')} nickname,p.rating,p.club_id,c.name club_name,
       ${photoRef()} avatar_url,d.province,d.city,d.district FROM players p
       LEFT JOIN clubs c ON c.id=p.club_id LEFT JOIN player_details d ON d.player_id=p.id
       WHERE p.id IN (SELECT m.a FROM matches m WHERE m.status='confirmed'
@@ -156,7 +156,8 @@ export async function rankings(db,season,params,me) {
     const included=inScope(p,params);
     const awards=byPrize.get(p.id);
     const base={id:p.id,nickname:p.nickname,number:numberOf(p.id),rating:p.rating,avatar_url:p.avatar_url,club_name:p.club_name};
-    if (p.id===me?.id) own={...base,...eligible,played,included};
+    if (p.id===me?.id) own={...base,...eligible,played,included,published:!!p.published};
+    if (!p.published) continue;
     if (p.province&&p.city&&p.district&&(eligible.eligible||awards)) cities.add(p.city);
     if (!included) continue;
     if (eligible.eligible && (!div?.restricted || ((div.min===null||p.rating>=div.min)&&(div.max===null||p.rating<=div.max)))) {

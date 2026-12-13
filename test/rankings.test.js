@@ -1,3 +1,4 @@
+import {publicFixtures,reviewedFetch} from './fixtures-privacy.js';
 import {test} from 'node:test';
 import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
@@ -66,6 +67,7 @@ test('MySQL 8 榜单和档案：公开脱敏、T0仅本人、零变动计入、�
   child=spawn(process.execPath,['server.js'],{env,stdio:['ignore','pipe','inherit']});
   const [output]=await Promise.race([once(child.stdout,'data'),once(child,'exit')]);
   assert.match(String(output),/已启动/);
+  await publicFixtures(pool);
   const sql=async(...args)=>(await pool.execute(...args))[0];
   const token=randomBytes(32).toString('hex');
   const api=async (path,mine=false)=>{
@@ -135,6 +137,14 @@ test('MySQL 8 榜单和档案：公开脱敏、T0仅本人、零变动计入、�
   assert.equal((await api('me',true)).entryRating,1650);
   assert.ok((await api('rankings?track=U1600')).qr.some(p=>p.id===1));
   assert.ok(!(await api('rankings?track=U1900')).qr.some(p=>p.id===1));
+  await sql('UPDATE player_privacy SET published=0 WHERE player_id=1');
+  const hidden=await api('rankings',true);
+  assert.equal(hidden.own.published,false);
+  assert.equal(hidden.own.qr,null);
+  assert.equal(hidden.own.qp,null);
+  assert.ok(![...hidden.qr,...hidden.qp].some(p=>p.id===1));
+  assert.equal((await api('rankings?q=QT-00000001')).qr.length,0);
+  assert.equal((await api('me/card',true)).nationalRank,null);
 });
 
 test('排行榜显示本人水平分和报名核定分，切换为游客后清除本人信息',async()=>{

@@ -23,7 +23,7 @@
   </view>
 
   <block wx:else>
-    <navigator wx:if="{{!me}}" class="setting-row" url="/pages/privacy/index"><text>资料使用说明</text><text class="setting-val blue">查看 ›</text></navigator>
+    <navigator wx:if="{{!me}}" class="setting-row" url="/pages/privacy/index"><text>隐私中心与服务协议</text><text class="setting-val blue">查看 ›</text></navigator>
     <view wx:if="{{loadError}}" class="card">
       <view class="error">{{loadError}}</view>
       <button class="plain" bindtap="refresh">重新加载</button>
@@ -39,9 +39,10 @@
       </view>
 
       <block wx:else>
+        <navigator wx:if="{{!me.privacyReady}}" class="card" url="/pages/privacy/index">请完成协议或监护确认 ›</navigator>
         <view class="card identity">
           <view class="prof-head">
-            <button class="avatar" open-type="chooseAvatar" bindchooseavatar="avatar">
+            <button class="avatar" disabled="{{!me.privacyReady}}" open-type="chooseAvatar" bindchooseavatar="avatar">
               <image wx:if="{{me.avatar_url}}" mode="aspectFill" src="{{me.avatar_url}}"/>
               <text wx:else>{{me.avatarChar}}</text><text class="avatar-edit">换</text>
             </button>
@@ -49,7 +50,7 @@
               <view class="heading" bindtap="openProfileEditor">{{me.nickname}} ›</view>
               <view class="sub-text">{{me.clubDisplay}}</view>
               <view class="sub-text">{{me.joinedDate}} 加入 · 第 {{me.days}} 天</view>
-              <view class="sub-text">头像和昵称公开展示</view>
+              <view class="sub-text">{{me.published?'已授权公开昵称与头像':'昵称与头像未公开'}}</view>
             </view>
           </view>
           <view class="id-strip"><text bindtap="copyNumber">{{me.number}}　复制</text><text>{{me.masked}}</text></view>
@@ -69,7 +70,7 @@
           <view class="setting-row" bindtap="myClubs"><text class="setting-label">我的俱乐部</text><text class="setting-val">{{me.memberClubIds.length}} 家 ›</text></view>
           <navigator url="/pages/manage/index?tab=notices" class="setting-row"><text class="setting-label">消息通知</text><text class="setting-val blue">{{me.unread?me.unread+' 条未读':'查看'}} ›</text></navigator>
           <navigator class="setting-row" url="/pages/manage/index"><text class="setting-label">{{me.isPlatformAdmin?'平台管理与审核':'反馈与申诉进度'}}</text><text class="setting-val">查看 ›</text></navigator>
-          <view class="setting-row last" bindtap="copyBattleCard"><text class="setting-label">分享战绩</text><text class="setting-val">复制到微信群 ›</text></view>
+          <view wx:if="{{me.published}}" class="setting-row last" bindtap="copyBattleCard"><text class="setting-label">分享战绩</text><text class="setting-val">复制到微信群 ›</text></view>
         </view>
         <view class="panel-list">
           <view class="setting-row" bindtap="handleReviewTap">
@@ -78,7 +79,7 @@
           </view>
           <navigator wx:if="{{me.review_status==='incomplete'}}" class="setting-row" url="/pages/identity/index">关联原电脑账号 ›</navigator>
           <view class="setting-row" bindtap="openProfileEditor">
-            <text class="setting-label">修改公开昵称</text>
+            <text class="setting-label">修改球场昵称</text>
             <text class="setting-val">修改 ›</text>
           </view>
           <picker mode="region" value="{{me.region}}" bindchange="changeRegion">
@@ -92,7 +93,7 @@
             <text class="setting-label">计分与分组说明</text>
             <text class="setting-val">查看 ›</text>
           </navigator>
-          <navigator class="setting-row" url="/pages/privacy/index"><text class="setting-label">资料使用说明</text><text class="setting-val">查看 ›</text></navigator>
+          <navigator class="setting-row" url="/pages/privacy/index"><text class="setting-label">隐私中心与服务协议</text><text class="setting-val">查看 ›</text></navigator>
           <view class="setting-row last" bindtap="logout">
             <text class="setting-label danger">退出登录</text>
             <text class="setting-val">›</text>

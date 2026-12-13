@@ -30,6 +30,7 @@ Page({
 
   onShow() {
     theme.apply(this);
+    if(this.data.me?.privacyReady===false)this.loadInit();
   },
 
   async loadInit(keepDraft = false) {
@@ -115,6 +116,7 @@ Page({
     this.setData({ busy: true, error: '' });
     try {
       const authRes = await this.ensureWechatSession();
+      if(this.data.me?.privacyReady===false){wx.navigateTo({url:'/pages/privacy/index'});return;}
       if (!authRes.needsProfile) {
         wx.showToast({ title: '微信登录成功', icon: 'none' });
         wx.switchTab({ url: '/pages/events/index' });

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { validatePartial } from './team.js';
-import { publicName } from './rankings.js';
+import { publicName,visible as isPublic } from './public.js';
 import { requireDraw as check, digest, settings, estimate, makeSheet, resolveGroups, correctionPlan,
   nextStep, outcome, finalTable, suggestedGroups } from './draw-engine.js';
 
@@ -189,7 +189,7 @@ function view(event,draw,roster,results,manager,me,control,pendingRuling) {
   const rev=contextHash(event,draw,roster,results);
   const out={event:{id:event.id,title:event.title,venue:event.venue,best_of:event.best_of,tier:event.tier,starts_at:event.starts_at,
       deadline:event.deadline,capacity:event.capacity},phase,manager,meId:me?.id,config,rev,
-    roster:roster.map(({club_id,...p})=>p),checked:roster.filter(p=>p.checked).length,
+    roster:roster.map(({club_id,published,...p})=>manager||p.id===me?.id||published?p:{...p,rating:null}),checked:roster.filter(p=>p.checked).length,
     cancelled:Boolean(control?.cancelled_at),ended:!!control?.ended_at,
     doubleCheck:Boolean(control?.double_check),pendingRuling};
   if (!sheet) return out;
@@ -244,7 +244,7 @@ export async function drawApi(ctx) {
       if (action!=='check-in') check(manager,'需要本场赛事管理权限',403);
       check(!pendingRuling,'晋级或赛程更正正在平台复核，暂不能操作赛程或结赛');
     }
-    const roster=await rows(db,`SELECT p.id,p.rating,r.club_id,
+    const roster=await rows(db,`SELECT p.id,p.rating,r.club_id,${isPublic('p.id')} published,
         ${publicName('p')} AS name,
         (s.player_id IS NOT NULL) AS checked
       FROM registrations r JOIN players p ON p.id=r.player_id

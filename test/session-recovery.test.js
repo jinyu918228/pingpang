@@ -10,10 +10,12 @@ function client(respond,cloud=true,onLaunch){
   let stored='expired',owner=2;
   const send=async({path,url,method,header})=>{
     const key=(path||url).slice(5);
+    if(key==='privacy/version')return {statusCode:200,data:{policy:'2.0.2'}};
     calls.push([key,method]);
     return respond(key,header.Authorization);
   };
   const wx={
+    showModal:async()=>({confirm:true}),showActionSheet:async()=>({tapIndex:0}),
     cloud:{callContainer:send},
     request:opts=>send(opts).then(opts.success,opts.fail),
     login:opts=>opts.success({code:'test'}),
@@ -149,4 +151,22 @@ test('退出后新账号可立即加载，不受上一账号尚未返回的续�
   await assert.rejects(old,/登录状态已改变/);
   assert.equal((await current).id,3);
   assert.equal(api.currentPlayerId(),3);
+});
+
+test('隐私 · 未满14或拒绝协议不发登录请求，旧服务不能接收资料',async()=>{
+  const calls=[];
+  const module={exports:{}};
+  const wx={
+    showActionSheet:async()=>({tapIndex:2}),showModal:async()=>({confirm:false}),
+    cloud:{callContainer:async({path})=>{calls.push(path);return {statusCode:404};}}
+  };
+  runInNewContext(source,{wx,module,require:()=>({cloudEnv:'test'})});
+  await assert.rejects(module.exports.wechatLogin(),/未满14/);
+  wx.showActionSheet=async()=>({tapIndex:1});
+  await assert.rejects(module.exports.wechatLogin(),/未同意/);
+  assert.equal(calls.length,0);
+  wx.showModal=async()=>({confirm:true});
+  await assert.rejects(module.exports.wechatLogin(),/隐私服务/);
+  await assert.rejects(module.exports('reapply',{}),/隐私服务/);
+  assert.deepEqual(calls,['/api/privacy/version','/api/privacy/version']);
 });

@@ -1,7 +1,9 @@
 import {clubDirectory} from './features/directory.js';
 import { linkIdentity, needsPhoneConfirmation } from './features/identity.js';
 import { historyFor, nationalRank, playerStats, publicName, rankings } from './features/rankings.js';
-import { photoRef } from './features/public.js';
+import {active,consent,policy,privacy,validateConsent} from './features/privacy.js';
+import {moderate} from './features/moderation.js';
+import { visible as isPublic, photoRef } from './features/public.js';
 import { awardSheet, awardCases, reviewAwards, authorizeAwards } from './features/awards.js';
 import {teamApi,hasTeamLock,resumeTeamAfterReview,settleTeamRubber} from './features/team.js';
 import { rollingPeak, rememberMatchClubs, hostedActivity, playerActivity, clubEventTotals } from './features/club-scores.js';
@@ -665,11 +667,11 @@ async function recomputeFromOrder(db, fromOrder, originalGames) {
 
 async function computePlayerCard(db, playerId, viewerId=playerId, detail=false) {
   const own=viewerId===playerId;
-  const player=await row(db,`SELECT p.id,${publicName('p')} nickname,p.rating,p.rd,
+  const player=await row(db,`SELECT p.id,${isPublic('p.id')} published,${own?'p.nickname':publicName('p')} nickname,p.rating,p.rd,
     ${rollingPeak} AS peak_rating_12m,p.rating_floor,p.club_id,c.name club_name,c.star_level club_star,d.avatar_url
     FROM players p LEFT JOIN clubs c ON c.id=p.club_id LEFT JOIN player_details d ON d.player_id=p.id
     WHERE p.id=?`,[playerId]);
-  if (!player) return null;
+  if (!player || (!own&&!player.published)) return null;
   const season=await seasonForTime(db);
   const [{official,practice,biggestUpset},awards]=await Promise.all([
     historyFor(db,playerId,detail && own),
@@ -681,13 +683,13 @@ async function computePlayerCard(db, playerId, viewerId=playerId, detail=false) 
   const now=Date.now();
   const stats=playerStats(official,now);
   const card={
-    id:player.id,number:numberOf(playerId),own,nickname:player.nickname,avatar_url:player.avatar_url,
+    id:player.id,number:numberOf(playerId),own,published:!!player.published,nickname:player.nickname,avatar_url:player.avatar_url,
     club_id:player.club_id,club_name:player.club_name,club_star:player.club_star,
     rating:player.rating,...ratingProgress(player.rating),...stats,biggestUpset,
     seasonQp:seasonQpTotal(awards,season.best_n),qpAwards:awards,seasonName:season.name,
   };
   if (detail) {
-    card.nationalRank=stats.eligible?await nationalRank(db,player.rating,now):null;
+    card.nationalRank=player.published&&stats.eligible?await nationalRank(db,player.rating,now):null;
     card.official=official;
   }
   if (own) {
@@ -814,7 +816,7 @@ async function visibleMatches(me,context,ids,active=false,provided=null,query={}
               WHERE op.action='manual-exit' AND op.target=m.id ORDER BY op.id DESC LIMIT 1),NULL) AS manual_exit,
             COALESCE(ss.revision,0) revision,ss.a_ok,ss.b_ok,
             ${publicName('a')} AS a_name, ${publicName('b')} AS b_name,
-            ca.name AS a_club, cb.name AS b_club,
+            ${isPublic('a.id')} a_public,${isPublic('b.id')} b_public, ca.name AS a_club, cb.name AS b_club,
             e.title AS event_title, e.tier AS event_tier, e.best_of, e.club_id AS event_club_id,host.name event_club_name,
             la.after_rating - la.before_rating AS a_delta,
             lb.after_rating - lb.before_rating AS b_delta, la.repeat_factor
@@ -851,6 +853,12 @@ async function visibleMatches(me,context,ids,active=false,provided=null,query={}
     m.actions.push(...manualExitActions(m,c));
     m.canAppeal=Boolean(mine&&m.status==='confirmed'&&c.ended_at&&Date.now()-new Date(c.ended_at).getTime()<=72*3600000);
     if (!privileged) {m.reporter=null;m.dispute=null;m.reporter_name=null;}
+    if(!privileged)for(const side of ['a','b'])if(!m[side+'_public']){
+      m[side+'_club']=null;
+      m[side+'_delta']=null;
+    }
+    delete m.a_public;
+    delete m.b_public;
     visible.push(m);
   }
   return visible;
@@ -868,12 +876,12 @@ async function api(req, res, path, urlObj) {
   const me = token
     ? await row(
         pool,
-        `SELECT p.id, p.nickname, p.rating, p.rd, ${rollingPeak} AS peak_rating_12m, p.rating_floor,
+        `SELECT v.policy,v.age_band,v.guardian,v.published,p.id, p.nickname, p.rating, p.rd, ${rollingPeak} AS peak_rating_12m, p.rating_floor,
                 p.gender, p.city, p.club_id, p.club_bound_at, p.last_match_at,
                 p.admin, p.role, p.review_status, p.review_reason, p.real_name, p.phone, p.initial_rating,
                 c.name AS club_name, c.star_level AS club_star
          FROM sessions s
-         JOIN players p ON p.id = s.player_id
+         JOIN players p ON p.id = s.player_id LEFT JOIN player_privacy v ON v.player_id=p.id
          LEFT JOIN clubs c ON c.id = p.club_id
          WHERE s.token_hash=? AND s.expires_at>NOW(3)
            ${verifyOwner?'AND CAST(p.wechat_openid AS BINARY)=CAST(? AS BINARY)':''}
@@ -884,19 +892,29 @@ async function api(req, res, path, urlObj) {
 
   const method = req.method;
   // A public GET with an expired session must not silently lose the user's tasks.
-  if (token && !me && method==='GET' && path!=='/api/me' && req.headers['x-club-client']==='miniprogram')
+  if (token && !me && method==='GET' && path!=='/api/me' && path!=='/api/privacy/version' && req.headers['x-club-client']==='miniprogram')
     fail(401,'登录已过期，请重新登录');
   if (!['GET','POST'].includes(method)) fail(405,'请求方式错误');
   if (process.env.NODE_ENV==='production' && ['/api/login','/api/register'].includes(path)) fail(403,'请使用微信登录');
   const moduleName = path.match(/^\/api\/(team|draw|event|community|official)\//)?.[1];
   const context = {path,method,urlObj,me,pool,row,rows,transaction,fail,integer,clean,canOrganizeEvent,loadClubsWithScores,
     isPlatformAdmin,getPlayerGraduations,seasonForTime,hasTeamLock,clubAuthority,removeDelegate,applyCorrection,refreshDrawResults,checkGames,awardSeasonPoints,digest};
+  const data=method==='POST'?await body(req):{};
+  if(path==='/api/privacy'||path.startsWith('/api/privacy/'))return privacy(context,data);
+  if(method==='POST'&&me&&!['/api/auth/wechat','/api/logout','/api/login','/api/register'].includes(path)){
+    if(!active(me))fail(403,'请先在「我的 → 隐私中心」确认协议及监护授权');
+    await moderate(context,data);
+    // A remote moderation call may outlive a withdrawal or account closure.
+    const current=await row(pool,`SELECT v.policy,v.age_band,v.guardian FROM player_privacy v
+      JOIN sessions s ON s.player_id=v.player_id WHERE v.player_id=? AND s.token_hash=? AND s.expires_at>NOW(3)`,[me.id,digest(token)]);
+    if(!active(current))fail(403,'授权已变更，请刷新隐私中心');
+  }
   const awards=path.match(/^\/api\/awards\/(\d+)(?:\/(approve|reject))?$/);
   if(awards){
     if(!me)fail(401,'请先登录');
     const id=integer(awards[1]);
     if(method==='GET'&&!awards[2])return awardSheet(context,id);
-    if(method==='POST'&&awards[2])return reviewAwards(context,id,awards[2],await body(req));
+    if(method==='POST'&&awards[2])return reviewAwards(context,id,awards[2],data);
     fail(405,'请求方式错误');
   }
   if(method==='GET'&&path==='/api/official/cases'&&me){
@@ -905,7 +923,7 @@ async function api(req, res, path, urlObj) {
   }
   if (moduleName) {
     if (method==='POST' && !me) fail(401,'请先登录');
-    const data = method==='POST'? await body(req) : {};
+
     return ({team:teamApi,draw:drawApi,event:eventApi,community:communityApi,official:officialApi})[moduleName]({...context,data});
   }
 
@@ -917,7 +935,7 @@ async function api(req, res, path, urlObj) {
     if (path === '/api/divisions') return divisions.map(d => d.name);
     const photo=path.match(/^\/api\/photo\/(avatar|cover)\/(\d+)\/([0-9a-f]{16})$/);
     if(photo){
-      const source=photo[1]==='avatar'?'avatar_url AS image FROM player_details WHERE player_id=?':'cover AS image FROM club_details WHERE club_id=?';
+      const source=photo[1]==='avatar'?`avatar_url AS image FROM player_details d WHERE player_id=? AND ${isPublic('d.player_id')}`:'cover AS image FROM club_details WHERE club_id=?';
       const file=await row(pool,'SELECT '+source,[integer(photo[2])]);
       if(!file?.image?.startsWith('data:image/') || digest(file.image).slice(0,16)!==photo[3]) fail(404,'图片已更新，请刷新');
       return file;
@@ -925,7 +943,7 @@ async function api(req, res, path, urlObj) {
     if (path === '/api/meta') {
       const season = await seasonForTime(pool);
       return {
-        version:'2.0.1',
+        version:'2.0.2',
         season,
         startingLevels,
         wechatPhoneConfigured: Boolean(process.env.WECHAT_APPID && process.env.WECHAT_SECRET),
@@ -974,7 +992,7 @@ async function api(req, res, path, urlObj) {
       if (!me) return null;
       const card = await computePlayerCard(pool, me.id);
       return {
-        ...me,number:numberOf(me.id),played:card?.played||0,
+        ...me,guardian:undefined,privacyReady:active(me),number:numberOf(me.id),played:card?.played||0,
         cardSummary:card && {nickname:card.nickname,played:card.played,wins:card.wins,winRate:card.winRate,inactive:card.inactive},
         unread:(await row(pool,'SELECT COUNT(*) n FROM notices WHERE player_id=? AND seen=0',[me.id])).n,
         ...await row(pool,`SELECT created_at, (review_status='approved' AND EXISTS (
@@ -1304,7 +1322,7 @@ async function api(req, res, path, urlObj) {
   }
 
   if (req.method !== 'POST') fail(405, '请求方式错误');
-  const data = await body(req);
+
 
   if (path === '/api/auth/wechat' || path === '/api/identity/link') {
     const linking = path === '/api/identity/link';
@@ -1339,6 +1357,8 @@ async function api(req, res, path, urlObj) {
     }
 
     if (linking) return linkIdentity({me,tokenHash:digest(token),data,openid,unionid,transaction,row,fail,digest,derive});
+    const rights=data.rightsOnly===true;
+    if(data.resumePlayer==null&&!rights)validateConsent(data,fail);
     let isNew = false;
     let player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=?', [openid]);
     // Silent renewal must never create a player or switch the account of an open page.
@@ -1349,9 +1369,11 @@ async function api(req, res, path, urlObj) {
       if(!token || !player || player.id!==expected || (data.resumePlayer && data.resumePlayer!==player.id))
         fail(401,'账号已变化，请重新微信登录');
     }
+    if(rights&&!player)fail(404,'该微信没有已登记账号');
+    if(data.resumePlayer!=null && !(await row(pool,'SELECT 1 FROM player_privacy WHERE player_id=? AND policy=?',[player.id,policy])))fail(401,'请重新确认隐私政策');
     if (!player) {
       isNew = true;
-      const fallbackNick = optionalClean(data.nickname, 30) || `微信球友${randomBytes(2).toString('hex').toUpperCase()}`;
+      const fallbackNick = `微信球友${randomBytes(2).toString('hex').toUpperCase()}`;
       try {
         const [inserted] = await pool.execute(
           `INSERT INTO players(email,nickname,password_hash,wechat_openid,wechat_unionid,review_status,rating,initial_rating,peak_rating_12m,rd,gender,city)
@@ -1364,9 +1386,10 @@ async function api(req, res, path, urlObj) {
         isNew = false;
         player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=?', [openid]);
       }
-    } else if (unionid && !player.wechat_unionid) {
+    } else if (!rights && unionid && !player.wechat_unionid) {
       await pool.execute('UPDATE players SET wechat_unionid=? WHERE id=?', [unionid, player.id]);
     }
+    if(data.resumePlayer==null&&!rights)await transaction(db=>consent(db,player.id,data,context));
     const sessionRes = await issueSession(req, res, player.id);
     return { ...sessionRes, playerId: player.id, isNew, needsProfile: player.review_status === 'incomplete' };
   }
@@ -2027,7 +2050,7 @@ async function applyCorrection(db,event,match,games,reason,actor,decision) {
 
 // MySQL DDL commits independently. Idempotent statements plus a per-database lock allow
 // a restarted deployment to finish initialization without racing another container.
-const schema = (await Promise.all(['schema.sql','features/core.sql','features/team.sql','features/draw.sql','features/event.sql','features/identity.sql']
+const schema = (await Promise.all(['schema.sql','features/core.sql','features/team.sql','features/draw.sql','features/event.sql','features/identity.sql','features/privacy.sql']
   .map(file => readFile(new URL(file,import.meta.url),'utf8')))).join('\n');
 const migration = await pool.getConnection();
 try {
@@ -2073,6 +2096,9 @@ try {
   migration.release();
 }
 
+const purgeReviews=()=>pool.execute('DELETE FROM content_checks WHERE created_at<=NOW()-INTERVAL 7 DAY').catch(()=>console.error('内容审核到期清理失败'));
+await purgeReviews();
+setInterval(purgeReviews,3600000).unref();
 setInterval(() => sweepTeamTimers(pool, transaction).catch(error => console.error('团体报名定时检查失败', error.message)), 30000).unref();
 setInterval(() => eventReminders(pool).catch(error => console.error('报名确认时限检查失败', error.message)), 60000).unref();
 

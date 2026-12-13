@@ -37,7 +37,7 @@ const tap=(action,id=12)=>({currentTarget:{dataset:{action,id}}});
 async function app({events=[sample],me=manager,matches=[],invited,answers={}}={}) {
   const calls=[],dest=[],reads=[];
   async function api(path,data) {
-    if(data) {calls.push([path,JSON.parse(JSON.stringify(data))]);return {id:111};}
+    if(data) {calls.push([path,JSON.parse(JSON.stringify(data))]);return answers.onSubmit ? answers.onSubmit() : {id:111};}
     reads.push(path);
     if (answers[path]) return answers[path]();
     if (path.startsWith('matches?eventId=')) return matches.filter(m=>m.event_id===Number(path.split('=')[1]));
@@ -61,9 +61,12 @@ async function app({events=[sample],me=manager,matches=[],invited,answers={}}={}
     return {me,clubs:[{id:1,name:'甲',city:'徐州',address:'东门'},{id:2,name:'乙',city:'宿迁',address:'西门'},{id:3,name:'无权'}],
       meta:{eventTiers:[{code:'T1',minStar:1,label:'周赛'}],divisions:[{name:'公开组'}]}}[path];
   }
+  api.currentPlayerId=answers.currentPlayerId;
   let page;
-  runInNewContext(source,{Page(def){page=def;},require:k=>k.endsWith('/utils')?utils.exports:k.endsWith('/api')?api:{},
-    wx:{showToast(){},showModal:answers.showModal,pageScrollTo(){},nextTick:f=>f(),navigateTo:o=>dest.push(o.url),setStorageSync:(...args)=>dest.push(args)}});
+  runInNewContext(source,{Page(def){page=def;},require:k=>k.endsWith('/utils')?utils.exports:k.endsWith('/api')?api:{apply(){}},
+    setInterval(){},clearInterval(){},
+    wx:{showToast(){},showModal:answers.showModal,pageScrollTo(){},nextTick:f=>f(),navigateTo:o=>dest.push(o.url),getStorageSync(){},
+      setStorageSync:(...args)=>dest.push(args),...answers.wx}});
   page.setData=(patch,done)=>{
     for(const [path,v] of Object.entries(patch)){
       const keys=path.replace(/\[(\d+)\]/g,'.$1').split('.');
@@ -79,6 +82,119 @@ async function app({events=[sample],me=manager,matches=[],invited,answers={}}={}
   assert.equal(page.data.loadError,'');
   return {page,calls,dest,field,pick,reads};
 }
+test('直接换号和经游客换号都清除报名声明及发布草稿',async()=>{
+  for(const action of ['join','publish'])for(const throughGuest of [false,true]){
+    let me=manager;
+    const answers={me:()=>me};
+    const {page,calls,field}=await app({answers});
+    await page.act(tap(action));
+    if(action==='join'){
+      page.toggleWaiver();
+      assert.equal(page.data.waiverAgreed,true);
+    }else field('title').value='甲的比赛';
+    me=throughGuest?null:{...manager,id:9};
+    if(!throughGuest)answers['events?view=current']=()=>{throw Error('比赛列表未加载');};
+    await page.refresh();
+    assert.equal(page.data.editor,null);
+    assert.equal(page.data.waiverAgreed,false);
+    delete answers['events?view=current'];
+    me={...manager,id:9};
+    await page.refresh();
+    await page.submit();
+    assert.equal(calls.length,0);
+    await page.act(tap(action));
+    if(action==='join'){
+      await page.submit();
+      assert.match(page.data.error,/健康安全/);
+    }else assert.equal(field('title').value,'');
+    assert.equal(calls.length,0);
+  }
+});
+
+test('报名和发布在账号核验期间暂停，同号网络恢复可继续，提交前失效则清空',async()=>{
+  for(const action of ['join','publish']){
+    let id=manager.id,reject;
+    const answers={currentPlayerId:()=>id};
+    const {page,calls,field}=await app({answers});
+    await page.act(tap(action));
+    if(action==='join')page.toggleWaiver();
+    else field('title').value='待发布赛事';
+    answers.me=()=>new Promise((_,fail)=>{reject=fail;});
+    const pending=page.refresh();
+    await page.submit();
+    reject(Error('临时断网'));
+    await pending;
+    await page.submit();
+    assert.equal(calls.length,0);
+    answers.me=()=>({...manager});
+    await page.refresh();
+    if(action==='join'){
+      assert.equal(page.data.waiverAgreed,true);
+      await page.submit();
+      assert.deepEqual(calls.pop(),['events/12/join',{waiver_agreed:true}]);
+      assert.equal(page.data.waiverAgreed,false);
+      await page.act(tap('join'));
+      page.toggleWaiver();
+    }else assert.equal(field('title').value,'待发布赛事');
+    id=null;
+    await page.submit();
+    assert.equal(calls.length,0);
+    assert.equal(page.data.editor,null);
+    assert.equal(page.data.waiverAgreed,false);
+  }
+});
+
+test('旧账号发赛选项、报名返回和签到确认不会覆盖新账号的操作',async()=>{
+  for(const action of ['publish','join','check-in']){
+    let me=manager,release;
+    const delayed=()=>new Promise(resolve=>{release=resolve;});
+    const answers={me:()=>me,clubs:delayed,onSubmit:delayed,showModal:({success})=>{release=()=>success({confirm:true});}};
+    const {page,calls}=await app({answers});
+    let pending=page.act(tap(action));
+    if(action==='join'){
+      await pending;
+      page.toggleWaiver();
+      pending=page.submit();
+    }
+    me={...manager,id:9};
+    await page.refresh();
+    await page.act(tap('join'));
+    assert.equal(page.data.editor.action,'join');
+    release([{id:1,name:'甲馆'}]);
+    await pending;
+    assert.equal(page.data.editor.action,'join');
+    assert.equal(page.data.waiverAgreed,false);
+    assert.equal(page.data.me.id,9);
+    assert.equal(calls.length,action==='join'?1:0);
+  }
+});
+
+test('选图返回时等身份刷新完成再上传赛事封面，换号则放弃提交',async()=>{
+  for(const id of [manager.id,9]){
+    let release,compressed;
+    const selected=new Promise(resolve=>{compressed=resolve;});
+    const answers={wx:{
+      showActionSheet({success}){success({tapIndex:0});},
+      chooseMedia({success}){
+        answers.me=()=>new Promise(resolve=>{release=resolve;});
+        page.onShow();
+        success({tempFiles:[{tempFilePath:'test'}]});
+      },
+      compressImage({success}){success({tempFilePath:'small'});},
+      getFileSystemManager(){return {readFileSync(){compressed();return '/9j/test';}};},
+    }};
+    const {page,calls}=await app({answers});
+    const pending=page.replacePoster(tap(''));
+    await selected;
+    assert.equal(calls.length,0);
+    answers.me=()=>({...manager,id});
+    release(answers.me());
+    await pending;
+    assert.equal(calls.length,id===manager.id?1:0);
+    assert.equal(page.data.busy,false);
+  }
+});
+
 test('普通赛状态不依赖是否已过开赛时刻，已结束移至往期，主办馆和场地可检索',async()=>{
   const past=new Date(Date.now()-86400000*3).toISOString();
   const {page}=await app({events:[{...sample,starts_at:past,deadline:past,draw_phase:'playing'},
@@ -432,4 +548,7 @@ test('固定赛程在开赛前锁定后，保留提前开赛入口，不允许�
   assert.equal(event.canWithdraw,false);
   const wxml=await readFile('wechat/pages/events/index.wxml','utf8');
   assert.match(wxml,/item\.closed && !item\.started.*data-action="start-now"/);
+  const draw=await readFile('wechat/pages/draw/index.wxml','utf8');
+  assert.match(draw,/page\.early\?'已锁定 · 待开赛':'进行中'/);
+  assert.match(draw,/page\.early\?'返回赛事页':'去赛事页记分或核对'/);
 });

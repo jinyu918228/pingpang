@@ -860,6 +860,11 @@ async function api(req, res, path, urlObj) {
   const token =
     req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1] ??
     req.headers.cookie?.match(/(?:^|;\s*)club_session=([a-f0-9]{64})(?:;|$)/)?.[1];
+  // Only the configured private gateway can attest to the active WeChat identity.
+  // Account linking verifies the source and destination inside its own transaction.
+  const cloudIdentity = process.env.WECHAT_TRUST_CLOUD_IDENTITY==='true'
+    ? optionalClean(req.headers['x-wx-openid'],128) : null;
+  const verifyOwner = cloudIdentity && path!=='/api/identity/link';
   const me = token
     ? await row(
         pool,
@@ -871,8 +876,9 @@ async function api(req, res, path, urlObj) {
          JOIN players p ON p.id = s.player_id
          LEFT JOIN clubs c ON c.id = p.club_id
          WHERE s.token_hash=? AND s.expires_at>NOW(3)
+           ${verifyOwner?'AND CAST(p.wechat_openid AS BINARY)=CAST(? AS BINARY)':''}
            AND NOT EXISTS(SELECT 1 FROM identity_links i WHERE i.placeholder_id=p.id)`,
-        [digest(token)]
+        verifyOwner ? [digest(token),cloudIdentity] : [digest(token)]
       )
     : null;
 
@@ -1305,7 +1311,7 @@ async function api(req, res, path, urlObj) {
     if (linking && !me) fail(401,'请先登录本人的微信账号');
     // Only a private CloudBase ingress can vouch for these headers.
     const trustCloudIdentity = process.env.WECHAT_TRUST_CLOUD_IDENTITY === 'true';
-    let openid = trustCloudIdentity ? optionalClean(req.headers['x-wx-openid'], 128) : null;
+    let openid = cloudIdentity;
     let unionid = trustCloudIdentity ? optionalClean(req.headers['x-wx-unionid'], 128) : null;
     if (!openid) {
       const code = typeof data.code === 'string' ? data.code.trim() : '';

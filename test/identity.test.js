@@ -73,6 +73,21 @@ test('MySQL 8 微信核验和原电脑账号关联', {skip:!database,timeout:600
   await sql("INSERT INTO registrations(event_id,player_id) VALUES (?,?)",[event,old]);
   const session=randomBytes(32).toString('hex');
   await sql('INSERT INTO sessions VALUES(SHA2(?,256),?,DATE_ADD(NOW(),INTERVAL 1 DAY))',[session,old]);
+  await t.test('云调用发现已换微信，即使原会话尚未到期，仍不能访问原账号或提交其操作',async()=>{
+    const current=await signIn('owner-A');
+    const other=await signIn('owner-B');
+    const initial=await api('me',current);
+    for(const openid of [other.openid,'owner-a']){
+      const switched={...current,openid};
+      assert.equal(await api('me',switched),null);
+      await api('club-requests',switched,undefined,401);
+      await api('profile',switched,{nickname:'不应保存'},401);
+      await api('auth/wechat',switched,{resumePlayer:current.id},401);
+    }
+    assert.equal((await api('me',current)).nickname,initial.nickname);
+    assert.equal((await api('me',other)).id,other.id);
+    assert.equal('wechat_openid' in initial,false);
+  });
   await t.test('只允许同一微信续期，切换身份不能借续期自动建号',async()=>{
     const old=await signIn('renew-test');
     await sql("UPDATE sessions SET expires_at=NOW()-INTERVAL 1 DAY WHERE player_id=?",[old.id]);

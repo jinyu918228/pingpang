@@ -46,10 +46,17 @@ export async function createTeamSettings(db, id, data, capacity) {
 }
 
 export async function hasTeamLock(db, playerId) {
+  // Legacy team events recorded individual registrations without invitations.
   return Boolean(await one(db, `SELECT 1 FROM team_invitations i JOIN team_squads s ON i.squad_id=s.id
     JOIN events e ON e.id=s.event_id LEFT JOIN event_control c ON c.event_id=e.id
     WHERE i.player_id=? AND i.status='accepted' AND c.ended_at IS NULL AND c.cancelled_at IS NULL
-    AND (s.state='confirmed' OR (e.deadline>NOW(3) AND s.state<>'out' AND (s.until_at IS NULL OR s.until_at>NOW(3)))) LIMIT 1`, [playerId]));
+    AND (s.state='confirmed' OR (e.deadline>NOW(3) AND s.state<>'out' AND (s.until_at IS NULL OR s.until_at>NOW(3))))
+    UNION ALL
+    SELECT 1 FROM registrations r JOIN events e ON e.id=r.event_id
+    LEFT JOIN event_control c ON c.event_id=e.id
+    WHERE r.player_id=? AND e.format='team' AND c.ended_at IS NULL AND c.cancelled_at IS NULL
+    AND NOT EXISTS(SELECT 1 FROM team_settings t WHERE t.event_id=e.id)
+    LIMIT 1`, [playerId,playerId]));
 }
 
 export function validateLineup(pairs, left, right, cap) {

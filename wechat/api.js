@@ -4,19 +4,36 @@ const AUTH_PATHS = ['login', 'register', 'auth/wechat'];
 
 const sessionKey = cloudEnv ? 'clubSession:' + cloudEnv + ':' + cloudService : 'clubSession';
 const ownerKey=sessionKey+':owner';
+let refreshing;
+let accountRevision = 0;
+
+function changeAccount(){
+  accountRevision++;
+  refreshing=null;
+}
+
 function clearSession(){
+  changeAccount();
   wx.removeStorageSync(sessionKey);
   wx.removeStorageSync(ownerKey);
 }
 
-let refreshing;
-let accountRevision = 0;
+function expireSession(session,revision){
+  // A late failure from an old page must not clear a later login.
+  if (revision!==accountRevision || session!==wx.getStorageSync(sessionKey)) return;
+  clearSession();
+  for(const key of ['draw-focus-event','publish-club-id','my-clubs','my-events']) wx.removeStorageSync(key);
+  // Tab pages keep forms and authorizations in memory even when hidden.
+  if (wx.reLaunch) wx.reLaunch({url:'/pages/profile/index'});
+}
+
 async function request(path, data, renewed=false) {
+  const revision=accountRevision;
   if (refreshing && !AUTH_PATHS.includes(path) && path!=='logout') {
     await refreshing;
+    if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
     if (data!==undefined) throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
   }
-  const revision=accountRevision;
   const session = wx.getStorageSync(sessionKey);
   const method = data === undefined ? 'GET' : 'POST';
   const header = { 'content-type': 'application/json' };
@@ -48,15 +65,15 @@ async function request(path, data, renewed=false) {
     if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
     if (wx.getStorageSync(sessionKey)===session) {
       if (renewed || (!cloudEnv && !wx.login)) {
-        clearSession();
+        expireSession(session,revision);
         throw Error('登录已过期，请重新登录');
       }
       if (!refreshing) {
         const resumePlayer=wx.getStorageSync(ownerKey)||0;
         refreshing=request.wechatLogin({resumePlayer}).catch(err=>{
-          if (wx.getStorageSync(sessionKey)===session) clearSession();
+          expireSession(session,revision);
           throw err;
-        }).finally(()=>{refreshing=null;});
+        }).finally(()=>{if (revision===accountRevision) refreshing=null;});
       }
       await refreshing;
     }
@@ -65,7 +82,7 @@ async function request(path, data, renewed=false) {
     throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
   }
   if (path==='logout' && (expired || response.statusCode===200)) {
-    accountRevision++;
+    if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
     clearSession();
     return {ok:true};
   }
@@ -78,7 +95,7 @@ async function request(path, data, renewed=false) {
     const playerId=response.data && response.data.playerId;
     if (data?.resumePlayer!=null) {
       if (!playerId || (data.resumePlayer && playerId!==data.resumePlayer)) throw Error('账号已变化，请重新微信登录');
-    } else accountRevision++;
+    } else changeAccount();
     if (token && /^[a-f0-9]{64}$/.test(token)) {
       if (playerId) wx.setStorageSync(ownerKey,playerId);
       else wx.removeStorageSync(ownerKey);
@@ -97,9 +114,18 @@ async function request(path, data, renewed=false) {
   }
 
   if(revision!==accountRevision && !AUTH_PATHS.includes(path)) throw Error('账号已切换，请重新加载');
-  if(path==='me' && response.data?.id && session===wx.getStorageSync(sessionKey)) wx.setStorageSync(ownerKey,response.data.id);
+  if (path==='me' && response.data?.id && session===wx.getStorageSync(sessionKey)) {
+    const previous=request.currentPlayerId();
+    if (previous && previous!==response.data.id) {
+      expireSession(session,revision);
+      throw Error('账号已变化，请重新微信登录');
+    }
+    wx.setStorageSync(ownerKey,response.data.id);
+  }
   return response.data;
 }
+
+request.currentPlayerId = () => (wx.getStorageSync(sessionKey) && wx.getStorageSync(ownerKey)) || null;
 
 request.wechatLogin = async function wechatLogin(extra = {}) {
   if (cloudEnv) return request('auth/wechat', extra);

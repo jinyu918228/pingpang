@@ -116,11 +116,13 @@ Page({
 
   onShow() {
     theme.apply(this);
+    this.current(this.owner);
     if (wx.getStorageSync('my-events')) {
       wx.removeStorageSync('my-events');
       this.invitedId=null;
       this.openPairings(null);
-      this.setData({filter:'joined',search:'',showHistory:true,expandedEvent:null,editor:null});
+      this.cancel();
+      this.setData({filter:'joined',search:'',showHistory:true,expandedEvent:null});
     }
     const focus = wx.getStorageSync('draw-focus-event');
     if (focus) {
@@ -128,15 +130,18 @@ Page({
       this.focused=null;
       this.invitedId = Number(focus);
       this.openPairings(null);
-      this.setData({filter:'all',search:'',showHistory:false,expandedEvent:this.invitedId,editor:null});
+      this.cancel();
+      this.setData({filter:'all',search:'',showHistory:false,expandedEvent:this.invitedId});
     }
     const publishClubId=Number(wx.getStorageSync('publish-club-id'));
     if (publishClubId) {
       wx.removeStorageSync('publish-club-id');
-      this.setData({editor:null});
+      this.cancel();
     }
-    this.refresh().then(()=>{
-      if (publishClubId && !this.data.loadError) this.act({currentTarget:{dataset:{action:'publish',clubId:publishClubId}}});
+    this.visibleRefresh=this.refresh();
+    const revision=this.revision;
+    this.visibleRefresh.then(()=>{
+      if (publishClubId && revision===this.revision && this.canSubmit(this.owner)) this.act({currentTarget:{dataset:{action:'publish',clubId:publishClubId}}});
     });
     clearInterval(this.poll);
     this.poll = setInterval(() => this.pollCurrent(), 15000);
@@ -155,7 +160,40 @@ Page({
 
   onUnload() {
     clearInterval(this.poll);
+    this.owner=null;
+    this.revision=(this.revision||0)+1;
+    this.matchRevision=(this.matchRevision||0)+1;
     wx.offKeyboardHeightChange && wx.offKeyboardHeightChange(this.onKeyboardHeight);
+  },
+
+  // 同一账号刷新时沿用标记。经历退出再登录，即使账号相同也不能接收之前的回调。
+  resetAccount() {
+    if(this.owner?.id){
+      this.invitedId=null;
+      this.focused=null;
+      this.openPairings(null);
+    }
+    this.owner=null;
+    this.cancel();
+    this.currentRaw=null;
+    this.allHistory=[];
+    this.loadingPosters=null;
+    this.setData({me:null,busy:false,events:[],visibleEvents:[],posters:{},history:[],historyLoaded:false,historyMore:false,
+      featured:null,managerCount:0,managedEventId:0,managedTitle:'',detailId:null,roster:[],accounts:[],
+      receipts:[],waitlist:[],assignments:[],internal:false,rosterManager:false});
+  },
+
+  current(owner) {
+    if(!owner||owner!==this.owner)return false;
+    if(owner.id!==(this.data.me?.id||null)||(api.currentPlayerId&&owner.id!==api.currentPlayerId())){
+      this.resetAccount();
+      return false;
+    }
+    return true;
+  },
+
+  canSubmit(owner) {
+    return this.current(owner)&&owner.id&&!this.data.loading&&!this.data.loadError;
   },
 
   async onPullDownRefresh() {
@@ -206,49 +244,62 @@ Page({
       const history=this.data.showHistory ? (this.allHistory || []).filter(includes) : [];
       patch.history=history;
     }
+    const owner=this.owner;
     this.setData(patch,()=>{
+      if (owner!==this.owner) return;
       this.loadPosters(visibleEvents);
       if (patch.history) this.loadPosters(patch.history);
     });
   },
 
   async loadPosters(events) {
+    const owner=this.owner;
     if (!this.loadingPosters) this.loadingPosters=new Set();
+    const loading=this.loadingPosters;
     const missing = events.filter(e=>e.has_poster && !this.data.posters[e.id]);
     for (const event of missing) {
-      if (this.loadingPosters.has(event.id) || this.data.posters[event.id]) continue;
-      this.loadingPosters.add(event.id);
+      if (owner!==this.owner) return;
+      if (loading.has(event.id) || this.data.posters[event.id]) continue;
+      loading.add(event.id);
       try {
         const {poster} = await api('event/'+event.id+'/poster');
-        if (poster) this.setData({['posters.'+event.id]:poster});
+        if (poster && this.current(owner)) this.setData({['posters.'+event.id]:poster});
       } catch { /* No cover: keep event facts readable. */ }
-      finally { this.loadingPosters.delete(event.id); }
+      finally { loading.delete(event.id); }
     }
   },
 
   async replacePoster(e) {
     const id=e.currentTarget.dataset.id;
-    if (this.data.busy) return;
+    const owner=this.owner;
+    if (this.data.busy || !this.canSubmit(owner)) return;
     this.setData({busy:true,error:''});
     try {
       const {tapIndex}=await wxCall(wx.showActionSheet,{itemList:['选择赛事封面（公开展示）','移除自定义封面']});
+      if (!this.current(owner)) return;
       let poster=null;
       if (tapIndex===0) {
         const {tempFiles}=await wxCall(wx.chooseMedia,{count:1,mediaType:['image'],sizeType:['compressed']});
+        if (!this.current(owner)) return;
         const fs=wx.getFileSystemManager();
         for (const width of [480,320,180]) {
           const {tempFilePath}=await wxCall(wx.compressImage,{src:tempFiles[0].tempFilePath,quality:65,compressedWidth:width});
+          if (!this.current(owner)) return;
           const content=fs.readFileSync(tempFilePath,'base64');
           if (content.length<29970 && content.startsWith('/9j/')) { poster='data:image/jpeg;base64,'+content; break; }
         }
         if (!poster) throw new Error('请选择更小的 JPG 海报');
       }
+      // 微信选图返回会触发 onShow，等本次身份刷新完成后再上传。
+      if (this.data.loading && this.visibleRefresh) await this.visibleRefresh;
+      if (!this.canSubmit(owner)) return;
       await api('event/'+id+'/poster',{poster});
+      if (!this.current(owner)) return;
       this.setData({['posters.'+id]:poster});
       await this.refresh();
     } catch(err) {
-      if (!/cancel/.test(err.errMsg || '')) this.setData({error:err.message || '封面更新失败，请选择 JPG 图片重试'});
-    } finally {this.setData({busy:false});}
+      if (this.current(owner) && !/cancel/.test(err.errMsg || '')) this.setData({error:err.message || '封面更新失败，请选择 JPG 图片重试'});
+    } finally {if (this.current(owner)) this.setData({busy:false});}
   },
 
   previewPoster(e) {
@@ -267,8 +318,12 @@ Page({
   },
 
   async loadRoster(id) {
+    const owner=this.owner;
+    if (!this.current(owner)) return;
+    const revision=this.revision;
     try {
       const result=await api('event/'+id+'/roster');
+      if (revision!==this.revision || !this.current(owner)) return;
       const person=p=>({...playerOption(p),bib:bib(id,p.id),char:Array.from(p.nickname)[0],paymentText:paymentText[p.payment] || '待收款'});
       const receipts=(result.receipts || []).map(r=>({
         ...r,when:stamp(r.created_at),bib:bib(id,r.player_id),label:paymentText[r.status],
@@ -277,11 +332,12 @@ Page({
       const waitlist=(result.waitlist || []).map(p=>({...playerOption(p),until:p.offer_until ? stamp(p.offer_until):''}));
       this.setData({detailId:id,roster:result.people.map(person),accounts:result.accounts.map(person),waitlist,
         internal:result.internal,rosterManager:result.manager,assignments,receipts,error:''});
-    } catch(err) {this.setData({error:err.message});}
+    } catch(err) {if (revision===this.revision && this.current(owner)) this.setData({error:err.message});}
   },
 
   async assignDuty(e) {
-    if (this.data.busy) return;
+    const owner=this.owner;
+    if (this.data.busy || !this.canSubmit(owner)) return;
     const {id,duty,remove}=e.currentTarget.dataset;
     const slot=this.data.assignments.find(a=>a.duty===duty);
     if (!slot || duty==='publisher') return;
@@ -290,46 +346,51 @@ Page({
       const data={duty,previous:slot.player_id || 0,remove:Boolean(remove)};
       if (remove) {
         const answer=await wxCall(wx.showModal,{title:'解除'+slot.label,content:'确认解除 '+slot.nickname+' '+slot.number+' 的本场分工？'});
-        if (!answer.confirm) return;
+        if (!answer.confirm || !this.canSubmit(owner)) return;
       } else {
         const answer=await wxCall(wx.showModal,{title:'指定'+slot.label,editable:true,placeholderText:'完整球员编号 QT-00000001'});
-        if (!answer.confirm) return;
+        if (!answer.confirm || !this.canSubmit(owner)) return;
         const number=String(answer.content || '').trim().toUpperCase();
         if (!/^QT-\d{8,10}$/.test(number)) throw new Error('请填写完整编号，例如 QT-00000001');
         const player=await api('players/'+Number(number.slice(3)));
+        if (!this.current(owner)) return;
         const check=await wxCall(wx.showModal,{title:'确认'+slot.label,content:player.nickname+' '+player.number+'\n'+
           (duty==='desk'?'仅核对本场报名和签到，不含记分或收款。':'须已具备本场管理权限。')});
-        if (!check.confirm) return;
+        if (!check.confirm || !this.canSubmit(owner)) return;
         data.number=number;
       }
       await api('event/'+id+'/duty',data);
-      await this.loadRoster(Number(id));
-    } catch(err){if(err.message) wx.showToast({title:err.message,icon:'none'});}
-    finally {this.setData({busy:false});}
+      if (this.current(owner)) await this.loadRoster(Number(id));
+    } catch(err){if(this.current(owner)&&err.message) wx.showToast({title:err.message,icon:'none'});}
+    finally {if (this.current(owner)) this.setData({busy:false});}
   },
 
   async roll(e) {
-    if (this.data.busy) return;
+    const owner=this.owner;
+    if (this.data.busy || !this.canSubmit(owner)) return;
     const {id,player,checked}=e.currentTarget.dataset;
     this.setData({busy:true});
     try {
       await api('event/'+id+'/roll',{player_id:player,checked:!checked});
-      await this.loadRoster(Number(id));
+      if (this.current(owner)) await this.loadRoster(Number(id));
     } catch(err){
+      if (!this.current(owner)) return;
       wx.showToast({title:err.message,icon:'none'});
       await this.loadRoster(Number(id));
-    } finally {this.setData({busy:false});}
+    } finally {if (this.current(owner)) this.setData({busy:false});}
   },
 
   async payment(e) {
     const {id,player}=e.currentTarget.dataset;
-    if (this.data.busy) return;
+    const owner=this.owner;
+    if (this.data.busy || !this.canSubmit(owner)) return;
     const who=[...this.data.roster,...this.data.accounts].find(p=>p.id===Number(player));
     const event=[...this.data.events,...this.data.history].find(c=>c.id===Number(id));
     if (!who || !event) return;
     this.setData({busy:true});
     try {
       const {tapIndex}=await wxCall(wx.showActionSheet,{itemList:['记为已收款','记为已退费','更正为待收款']});
+      if (!this.current(owner)) return;
       const payment=['paid','refunded','unpaid'][tapIndex];
       const amount=payment!=='unpaid';
       const answer=await wxCall(wx.showModal,{
@@ -337,13 +398,13 @@ Page({
         content:amount?String(event.fee_yuan):'确认将 '+who.nickname+' 更正为待收款？',
         editable:amount,placeholderText:'请输入实际'+(payment==='paid'?'收款':'退费')+'金额（整数元）',
       });
-      if (!answer.confirm) return;
+      if (!answer.confirm || !this.canSubmit(owner)) return;
       if (amount && !/^\d+$/.test(answer.content || '')) throw new Error('请输入实际线下处理的整数金额');
       await api('event/'+id+'/payment',{player_id:player,payment,previous:who.payment || 'unpaid',amount_yuan:amount?Number(answer.content):0});
-      await this.loadRoster(Number(id));
+      if (this.current(owner)) await this.loadRoster(Number(id));
     } catch(err) {
-      if (err.message) wx.showToast({title:err.message,icon:'none'});
-    } finally {this.setData({busy:false});}
+      if (this.current(owner) && err.message) wx.showToast({title:err.message,icon:'none'});
+    } finally {if (this.current(owner)) this.setData({busy:false});}
   },
 
   focusGame(e) {
@@ -390,6 +451,7 @@ Page({
   },
 
   async loadPairings() {
+    const owner=this.owner;
     const id=this.data.expandedEvent;
     const event=[...this.data.events,...(this.allHistory || [])].find(c=>c.id===id);
     if (!event || !event.pairingCount) {
@@ -405,7 +467,7 @@ Page({
     this.setData({matchLoading:true,matchError:''});
     try {
       const rows=await api('matches?eventId='+id);
-      if (revision!==this.matchRevision || id!==this.data.expandedEvent) return;
+      if (revision!==this.matchRevision || id!==this.data.expandedEvent || !this.current(owner)) return;
       const matches=rows.filter(m=>m.event_id===id).map(m=>withBib(m,this.data.me));
       const limit=this.matchLimit || matchPage;
       this.openMatches=matches;
@@ -426,13 +488,14 @@ Page({
       }
       this.setData(patch);
     } catch (err) {
-      if (revision!==this.matchRevision || id!==this.data.expandedEvent) return;
+      if (revision!==this.matchRevision || id!==this.data.expandedEvent || !this.current(owner)) return;
       this.openMatches=[];
       this.setData({matchLoading:false,matchError:err.message || '对阵未加载，请重试',matchRows:[],matchMore:false});
     }
   },
 
   toggleWaiver() {
+    if(!this.current(this.draftOwner)||!this.data.editor||this.data.busy)return;
     this.setData({ waiverAgreed: !this.data.waiverAgreed, error: '' });
   },
 
@@ -451,6 +514,11 @@ Page({
   },
 
   async refresh({poll=false,historyOnly=false,historyPage=1}={}) {
+    if (!this.current(this.owner) || this.data.loading || this.data.loadError) {
+      poll=false;
+      historyOnly=false;
+      historyPage=1;
+    }
     const revision = (this.revision = (this.revision || 0) + 1);
     const {expandedEvent,showHistory,events:previous}=this.data;
     const needHistory=!poll && showHistory;
@@ -468,9 +536,12 @@ Page({
         this.data.loaded ? Promise.resolve(null) : api('meta'),
       ]);
       if (revision !== this.revision) return;
-      if (eventsRes.status === 'rejected') throw eventsRes.reason;
       if (meRes.status === 'rejected') throw meRes.reason;
       const meRaw = meRes.value;
+      const id=meRaw?.id||null;
+      if (this.owner && this.owner.id!==id) this.resetAccount();
+      if (api.currentPlayerId && id!==api.currentPlayerId()) throw Error('账号已变化，请重新加载');
+      if (eventsRes.status === 'rejected') throw eventsRes.reason;
       const canPublish = Boolean(meRaw && (meRaw.isPlatformAdmin || (meRaw.managedClubIds || []).length > 0));
       const me = meRaw ? { ...meRaw, canPublish, levelShort: meRaw.level || '选手' } : null;
 
@@ -626,6 +697,7 @@ Page({
       const featured=events.find(c=>c.joined || c.offerWhen) || null;
       const managing=events.filter(c=>c.pending || c.canManage || c.desk);
       const manage=managing.find(c=>c.pending) || managing[0];
+      if(!this.owner)this.owner={id};
       this.setData({ me, seasonName, events, loaded: true, loadError: '',
         featured:featured && {id:featured.id,title:featured.title,info:featured.offerWhen?'候补确认至 '+featured.offerWhen:featured.confirmWhen?'重新确认至 '+featured.confirmWhen:featured.myInfo},
         managerCount:managing.reduce((n,c)=>n+c.pending,0), managedEventId:manage?manage.id:0,managedTitle:manage?manage.title:'',
@@ -647,21 +719,28 @@ Page({
         await this.loadPairings();
       }
     } catch (err) {
-      if (revision === this.revision) this.setData({ loadError: err.message });
+      if (revision === this.revision) {
+        this.current(this.owner);
+        this.setData({ loadError: err.message || '加载失败' });
+      }
     } finally {
       if (revision === this.revision) this.setData({ loading: false });
     }
   },
 
   cancel() {
-    this.setData({ editor: null, error: '', fieldError: null });
+    this.draftOwner=null;
+    this.errorScroll=null;
+    this.setData({ editor: null, waiverAgreed:false, error: '', fieldError: null });
   },
 
   change(e) {
+    if(!this.current(this.draftOwner))return;
     this.setData({ ['editor.fields[' + e.currentTarget.dataset.index + '].value']: e.detail.value, fieldError: null });
   },
 
   pick(e) {
+    if(!this.current(this.draftOwner))return;
     const i = e.currentTarget.dataset.index;
     const { fields, action } = this.data.editor;
     const opt = fields[i].options[e.detail.value];
@@ -703,12 +782,14 @@ Page({
   },
 
   changeScore(e) {
+    if(!this.current(this.draftOwner))return;
     const { game, side } = e.currentTarget.dataset;
     this.setData({ ['editor.games[' + game + '].scores[' + side + ']']: e.detail.value, fieldError: null });
   },
 
   async act(e) {
-    if (this.data.busy) return;
+    const owner=this.owner;
+    if (this.data.busy || this.data.loading) return;
     const { action, id } = e.currentTarget.dataset;
     const { me } = this.data;
     if (!me) {
@@ -716,6 +797,7 @@ Page({
       this.goAuth();
       return;
     }
+    if (!this.current(owner) || !owner.id) return;
 
     if (action === 'reviewStatus') {
       if (me.review_status === 'pending') wx.switchTab({ url: '/pages/profile/index' });
@@ -732,13 +814,14 @@ Page({
       this.setData({ busy: true, error: '' });
       try {
         await api('events/' + id + '/auto-pair', {});
+        if (!this.current(owner)) return;
         this.setData({expandedEvent:Number(id)});
         await this.refresh();
-        wx.showToast({ title: '已生成对阵', icon: 'none' });
+        if (this.current(owner)) wx.showToast({ title: '已生成对阵', icon: 'none' });
       } catch (err) {
-        this.setData({ error: err.message });
+        if (this.current(owner)) this.setData({ error: err.message });
       } finally {
-        this.setData({ busy: false });
+        if (this.current(owner)) this.setData({ busy: false });
       }
       return;
     }
@@ -765,15 +848,17 @@ Page({
       this.setData({busy:true,error:''});
       try {
         const ok = await new Promise(resolve => wx.showModal({title, content, success:r=>resolve(r.confirm), fail:()=>resolve(false)}));
-        if (!ok) return;
+        if (!ok || !this.canSubmit(owner)) return;
         await api('events/' + id + '/' + action, { activeIds:event.active.map(game=>game.id).sort((a,b)=>a-b), currentId:m ? m.id : null, playerId:playerId || null });
+        if (!this.current(owner)) return;
         this.setData({filter:'all',showHistory:action==='end-live',expandedEvent:event.id});
         await this.refresh();
-        wx.showToast({title:action==='end-live' ? '已结束，成绩见往期比赛' : '已更新',icon:'none'});
+        if (this.current(owner)) wx.showToast({title:action==='end-live' ? '已结束，成绩见往期比赛' : '已更新',icon:'none'});
       } catch (err) {
+        if (!this.current(owner)) return;
         wx.showToast({title:err.message,icon:'none'});
         this.setData({error:err.message});
-      } finally { this.setData({busy:false}); }
+      } finally { if (this.current(owner)) this.setData({busy:false}); }
       return;
     }
     let fields = [];
@@ -825,6 +910,7 @@ Page({
           : ['增加球台后自动补排。减少球台时保留已排对阵，打完后逐步停用高编号球台。'];
       } else if (action === 'publish') {
         const [meta,clubs] = await Promise.all([api('meta'),api('clubs')]);
+        if (!this.canSubmit(owner)) return;
         const tierOpts = meta.eventTiers.map(t => ({
           id: t.code, minStar:t.minStar, nickname: (friendlyTierMap[t.code] || t.label) + (t.minStar ? ' · 至少 ' + t.minStar + ' 星' : '') + (t.minStar>=3?' · 须认证':''),
         }));
@@ -861,6 +947,7 @@ Page({
         ];
       } else if (action === 'pair') {
         const people = await api('events/' + id + '/roster');
+        if (!this.canSubmit(owner)) return;
         if (people.length < 2) throw new Error('至少需要两位已报名球友');
         path = 'events/' + id + '/pair';
         const options = people.map(p => ({id:p.id, nickname:playerOption(p).nickname +
@@ -889,12 +976,14 @@ Page({
           editor.summary.push('胜者 · '+(aWins>match.games.length/2 ? match.a_name+' '+match.aBib : match.b_name+' '+match.bBib));
         }
         if (match.revision!=null) editor.summary.push('比分版本 '+match.revision);
+        this.draftOwner=owner;
         this.setData({editor});
         wx.pageScrollTo({ scrollTop: 0, duration: 0 });
         return;
       } else throw new Error('对阵或权限已变化，请刷新后重试');
 
       for (const f of fields) if (f.options) f.optionIndex=Math.max(0,f.options.findIndex(o=>o.id===f.value));
+      this.draftOwner=owner;
       this.setData({
         editor: {
           warning:action==='publish'?publishWarning(fields):'',
@@ -911,16 +1000,18 @@ Page({
       });
       wx.pageScrollTo({ scrollTop: 0, duration: 0 });
     } catch (err) {
-      this.setData({ error: err.message });
+      if (this.current(owner)) this.setData({ error: err.message });
     } finally {
-      this.setData({ busy: false });
+      if (this.current(owner)) this.setData({ busy: false });
     }
   },
 
   async submit() {
-    if (this.data.busy || !this.data.editor) return;
+    const owner=this.draftOwner;
+    const editor=this.data.editor;
+    if (this.data.busy || !editor || !this.canSubmit(owner)) return;
     this.errorScroll = null;
-    const { path, action, needWaiver, fields, games, expected, event } = this.data.editor;
+    const { path, action, needWaiver, fields, games, expected, event } = editor;
     this.setData({ busy: true, error: '', fieldError: null });
     try {
       const data = {};
@@ -954,13 +1045,14 @@ Page({
       }
       if (action==='pair') {
         const pairings=await api('matches?eventId='+event.id);
+        if (!this.canSubmit(owner) || editor!==this.data.editor) return;
         const same=pairings.filter(m=>(m.status!=='void'||m.manual_exit) && ((m.a===data.a && m.b===data.b)||(m.a===data.b && m.b===data.a)));
         data.allow_rematch=false;
         if (same.length) {
           const latest=same.reduce((last,m)=>m.id>last.id?m:last);
           const {confirm}=await wxCall(wx.showModal,{title:'本场已有相同对阵',
             content:'两人已排 '+same.length+' 场，最近一场为 #'+latest.id+'。确认再安排一场吗？',confirmText:'确认加赛'});
-          if (!confirm) return;
+          if (!confirm || !this.canSubmit(owner) || editor!==this.data.editor) return;
           data.allow_rematch=true;
           data.rematch_after=latest.id;
         }
@@ -981,6 +1073,7 @@ Page({
 
       if (this.keyboardHeight > 0) wx.hideKeyboard();
       const result=await api(path, data);
+      if (!this.current(owner) || editor!==this.data.editor) return;
       if (action==='publish' && result.id) {
         this.invitedId=result.id;
         this.openPairings(null);
@@ -993,21 +1086,22 @@ Page({
         this.setData({filter:'all',search:'',showHistory:true,expandedEvent:event.id});
       }
       if (['open-live','join','accept-seat','waitlist'].includes(action)) {
-        this.invitedId = this.data.editor.event.id;
+        this.invitedId = event.id;
         this.focused=null;
         this.setData({filter:'all', search:'', showHistory:false});
       }
-      this.setData({ editor: null });
+      this.cancel();
       await this.refresh();
+      if (!this.current(owner)) return;
       if (action==='publish' && result.id && ['group','league','knockout'].includes(data.drawMode)) {
         wx.navigateTo({url:'/pages/draw/index?eventId='+result.id+'&mode='+data.drawMode});
         return;
       }
       wx.showToast({ title: result.message || (['join','accept-seat'].includes(action) ? '报名成功' : action==='waitlist'?'已加入候补':'已保存'), icon: 'none' });
     } catch (err) {
-      this.setData({ error: err.message }, () => this.revealFormError('#editor-error'));
+      if (this.current(owner) && editor===this.data.editor) this.setData({ error: err.message }, () => this.revealFormError('#editor-error'));
     } finally {
-      this.setData({ busy: false });
+      if (this.current(owner)) this.setData({ busy: false });
     }
   },
 });

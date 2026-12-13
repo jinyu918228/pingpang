@@ -16,8 +16,9 @@
       <view class="sub-text">不勾选也可提交。撤回申请或审核结束后，本次授权失效。</view>
     </checkbox-group>
     <view wx:if="{{error}}" class="error">{{error}}</view>
+    <view wx:if="{{loadError}}" class="error" bindtap="refresh">{{loadError}} · 点此重试</view>
     <view class="row editor-actions">
-      <button disabled="{{busy}}" bindtap="submitCreate">提交入驻申请</button>
+      <button disabled="{{busy || loading || loadError || !canCreate}}" bindtap="submitCreate">提交入驻申请</button>
       <button disabled="{{busy}}" class="plain" bindtap="cancelCreate">取消</button>
     </view>
   </view>

@@ -464,3 +464,37 @@ test('MySQL 8 按编号复核馆方人员、暂停及恢复授权、平台交接
   assert.equal((await me(other)).gender,'F');
   assert.equal((await me(other)).phone,profile.phone);
 });
+
+test('MySQL 8 社区接口 · 旧团体赛报名保护主战馆，其他馆仍可清退',{skip:!database,timeout:45000},async t=>{
+  const {query,api,platform,host,visitor,other}=await startIsolatedClub(t);
+  const primary=(await query("INSERT INTO clubs(name,owner_id) VALUES ('主战馆',?)",[host])).insertId;
+  const secondary=(await query("INSERT INTO clubs(name,owner_id) VALUES ('第二馆',?)",[other])).insertId;
+  await query('INSERT INTO club_members(club_id,player_id) VALUES (?,?),(?,?)',[primary,visitor,secondary,visitor]);
+  await api(visitor,'community/primary',{club_id:primary});
+  const register=async format=>{
+    const {insertId}=await query(`INSERT INTO events(title,format,venue,starts_at,deadline,capacity,club_id)
+      VALUES ('按人报名',?,'测试馆',NOW(3)+INTERVAL 1 DAY,NOW(3)+INTERVAL 1 HOUR,8,?)`,[format,secondary]);
+    await query('INSERT INTO registrations(event_id,player_id,club_id) VALUES (?,?,?)',[insertId,visitor,primary]);
+    return insertId;
+  };
+  const first=await register('team'),second=await register('team');
+  await register('singles');
+  const remove=(actor,club_id,status)=>api(actor,'community/remove',{
+    club_id,number:'QT-'+String(visitor).padStart(8,'0'),reason:'解除会员关系',
+  },status);
+  await api(visitor,'community/leave',{club_id:primary},409);
+  await api(visitor,'community/primary',{club_id:secondary},409);
+  await remove(host,primary,409);
+  await remove(platform,primary,409);
+  await remove(other,secondary,200);
+  const player=await api(visitor,'me');
+  assert.equal(player.club_id,primary);
+  assert.deepEqual(player.memberClubIds,[primary]);
+  await query('INSERT INTO event_control(event_id,cancelled_at) VALUES (?,NOW(3))',[first]);
+  await remove(host,primary,409);
+  await query('INSERT INTO event_control(event_id,ended_at) VALUES (?,NOW(3))',[second]);
+  await remove(host,primary,200);
+  const released=await api(visitor,'me');
+  assert.equal(released.club_id,null);
+  assert.deepEqual(released.memberClubIds,[]);
+});

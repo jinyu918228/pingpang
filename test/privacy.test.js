@@ -82,7 +82,7 @@ test('常住地区留空时不带入临时账号默认城市，已有登记城�
 
 test('入驻表单不带出登记姓名，核实授权默认关闭且仅对本次申请生效', async () => {
   const sent = [];
-  const me = {real_name:'模拟姓名',province:'浙江省',city:'杭州市',district:'测试区',review_status:'approved'};
+  const me = {id:8,real_name:'模拟姓名',province:'浙江省',city:'杭州市',district:'测试区',review_status:'approved'};
   const api = async (path, data) => {
     if (path==='me') return me;
     if (path.startsWith('clubs?')) return {items:[],applications:[]};
@@ -111,6 +111,94 @@ test('入驻表单不带出登记姓名，核实授权默认关闭且仅对本�
   page.changeContactConsent({detail:{value:['contact']}});
   page.cancelCreate();
   assert.equal(page.data.shareContact, false);
+});
+
+async function clubDraft() {
+  const state = {me:{id:1,review_status:'approved',province:'浙江省',city:'杭州市',district:'测试区'},writes:[]};
+  const api = async (path,data) => {
+    if(path==='me')return state.identity ? state.identity() : state.me;
+    if(path.startsWith('clubs?')) {
+      if(state.offline)throw Error('刷新失败');
+      return {items:[],applications:[]};
+    }
+    state.writes.push({path,data});
+    if(state.onSubmit)return state.onSubmit();
+  };
+  state.page=loadPage('clubs',api,{pageScrollTo(){},showToast(){}});
+  state.api=api;
+  await state.page.refresh();
+  state.page.openCreate();
+  state.page.data.fields.find(f=>f.key==='contact').value='甲的称呼';
+  state.page.data.fields.find(f=>f.key==='name').value='甲馆';
+  state.page.changeContactConsent({detail:{value:['contact']}});
+  return state;
+}
+
+test('直接换号或经游客换号会清空入驻草稿和授权，目录加载失败也不例外',async()=>{
+  for(const throughGuest of [true,false]){
+    const state=await clubDraft();
+    const {page,me,writes}=state;
+    state.me=throughGuest?null:{...me,id:2};
+    state.offline=!throughGuest;
+    await page.refresh();
+    assert.equal(page.data.creating,false);
+    assert.equal(page.data.shareContact,false);
+    assert.equal(page.data.region.length,0);
+    assert.equal(page.data.fields.length,0);
+    state.me={...me,id:2};
+    state.offline=false;
+    await page.refresh();
+    await page.submitCreate();
+    assert.equal(writes.length,0);
+    page.openCreate();
+    assert.equal(page.data.fields.find(f=>f.key==='contact').value,'');
+    assert.equal(page.data.shareContact,false);
+  }
+});
+
+test('入驻草稿在核验中和网络故障后不能提交，同号重试成功后可继续',async()=>{
+  const state=await clubDraft();
+  const {page,me,api,writes}=state;
+  api.currentPlayerId=()=>me.id;
+  let reject;
+  state.identity=()=>new Promise((_,fail)=>{reject=fail;});
+  const pending=page.refresh();
+  await page.submitCreate();
+  reject(Error('网络异常'));
+  await pending;
+  await page.submitCreate();
+  assert.equal(writes.length,0);
+  assert.equal(page.data.shareContact,true);
+  state.identity=()=>({...me});
+  await page.refresh();
+  await page.submitCreate();
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].data.contact,'甲的称呼');
+  assert.equal(writes[0].data.share_contact,true);
+  assert.equal(page.data.shareContact,false);
+});
+
+test('入驻提交前凭据失效就清除草稿，旧请求晚返回不关闭新账号的表单',async()=>{
+  const expired=await clubDraft();
+  expired.api.currentPlayerId=()=>null;
+  await expired.page.submitCreate();
+  assert.equal(expired.writes.length,0);
+  assert.equal(expired.page.data.creating,false);
+  assert.equal(expired.page.data.shareContact,false);
+  const state=await clubDraft();
+  const {page}=state;
+  let release;
+  state.onSubmit=()=>new Promise(resolve=>{release=resolve;});
+  const old=page.submitCreate();
+  state.me={...state.me,id:2};
+  await page.refresh();
+  page.openCreate();
+  release();
+  await old;
+  assert.equal(page.data.creating,true);
+  assert.equal(page.data.shareContact,false);
+  assert.equal(page.data.me.id,2);
+  assert.equal(state.writes.length,1);
 });
 
 test('仅平台审核人可按需查看获授权的待审入驻资料，弹窗后不写入页面', async () => {

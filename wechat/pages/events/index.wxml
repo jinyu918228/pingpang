@@ -211,8 +211,9 @@
 
     <include src="../../score.wxml"/>
     <view wx:if="{{error}}" id="editor-error" class="error">{{error}}</view>
+    <view wx:if="{{loadError}}" class="error" bindtap="refresh">{{loadError}} · 点此重试</view>
     <view class="row editor-actions">
-      <button disabled="{{busy || editor.warning}}" bindtap="submit">{{editor.action === 'join' ? (editor.event.live ? '报名并签到' : '确认并报名') : editor.title}}</button>
+      <button disabled="{{busy || loading || loadError || editor.warning}}" bindtap="submit">{{editor.action === 'join' ? (editor.event.live ? '报名并签到' : '确认并报名') : editor.title}}</button>
       <button disabled="{{busy}}" class="plain" bindtap="cancel">取消</button>
     </view>
   </view>

@@ -217,8 +217,8 @@ export async function communityApi(ctx) {
       if(action==='primary' && await row(db,'SELECT 1 FROM club_closures WHERE club_id=?',[id])) fail(409,'组织已停业');
       if(action==='primary' && player.club_id===id) return {ok:true};
       if(action==='primary'||player.club_id===id) {
-        if(await hasTeamLock(db,me.id)||await row(db,`SELECT 1 FROM registrations r JOIN events e ON e.id=r.event_id LEFT JOIN event_control c ON c.event_id=e.id
-          WHERE r.player_id=? AND e.format='team' AND c.ended_at IS NULL AND c.cancelled_at IS NULL AND NOT EXISTS(SELECT 1 FROM team_settings t WHERE t.event_id=e.id) LIMIT 1`,[me.id])) fail(409,'有团体报名，请在截止前退队或等待结赛');
+        if(await hasTeamLock(db,me.id))
+          fail(409,'有团体报名，请在截止前退队或等待结赛');
         if(d.team_lock_until && Date.now()<new Date(d.team_lock_until).getTime()) fail(409,'团体出场或上次换队未满 90 天');
         await db.execute('UPDATE players SET club_id=?,club_bound_at=NOW(3) WHERE id=?',[action==='primary'?id:null,me.id]);
         if(d.team_lock_until && action==='primary') await db.execute('UPDATE player_details SET team_lock_until=NOW(3)+INTERVAL 90 DAY WHERE player_id=?',[me.id]);

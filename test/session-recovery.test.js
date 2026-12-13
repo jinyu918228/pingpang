@@ -5,9 +5,9 @@ import {runInNewContext} from 'node:vm';
 
 const source=readFileSync(new URL('../wechat/api.js',import.meta.url),'utf8');
 const token='b'.repeat(64);
-function client(respond,cloud=true){
-  const calls=[];
-  let stored='expired';
+function client(respond,cloud=true,onLaunch){
+  const calls=[],launches=[],cleared=[];
+  let stored='expired',owner=2;
   const send=async({path,url,method,header})=>{
     const key=(path||url).slice(5);
     calls.push([key,method]);
@@ -17,15 +17,22 @@ function client(respond,cloud=true){
     cloud:{callContainer:send},
     request:opts=>send(opts).then(opts.success,opts.fail),
     login:opts=>opts.success({code:'test'}),
-    getStorageSync:k=>k.endsWith(':owner')?2:stored,setStorageSync:(k,value)=>{if(!k.endsWith(':owner'))stored=value;},removeStorageSync:k=>{if(!k.endsWith(':owner'))stored=null;},
+    reLaunch:({url})=>{launches.push(url);onLaunch?.();},
+    getStorageSync:k=>k.endsWith(':owner')?owner:stored,
+    setStorageSync:(k,value)=>{if(k.endsWith(':owner'))owner=value;else stored=value;},
+    removeStorageSync:k=>{
+      cleared.push(k);
+      if(k.endsWith(':owner'))owner=null;
+      else if(k.startsWith('clubSession'))stored=null;
+    },
   };
   const module={exports:{}};
   runInNewContext(source,{wx,module,require:()=>({cloudEnv:cloud?'test':'',apiBase:'/api/'})});
-  return {api:module.exports,calls,session:()=>stored};
+  return {api:module.exports,calls,launches,cleared,session:()=>stored};
 }
 
 for (const cloud of [true,false]) test((cloud?'云端':'本地')+'并发过期只续期一次，重取只读结果，不重复报名',async()=>{
-  const {api,calls,session}=client((path,authorization)=>{
+  const {api,calls,session,launches}=client((path,authorization)=>{
     if(path==='auth/wechat')return {statusCode:200,data:{playerId:2,sessionToken:token}};
     if(authorization==='Bearer '+token)return {statusCode:200,data:{id:2}};
     return path==='me'?{statusCode:200,data:null}:{statusCode:401};
@@ -37,6 +44,8 @@ for (const cloud of [true,false]) test((cloud?'云端':'本地')+'并发过期�
   assert.equal(me.id,2);
   assert.equal(matches.id,2);
   assert.equal(session(),token);
+  assert.equal(api.currentPlayerId(),2);
+  assert.deepEqual(launches,[]);
   assert.equal(calls.filter(([s])=>s==='auth/wechat').length,1);
   assert.equal(calls.filter(([s])=>s==='events/1/join').length,1);
 });
@@ -77,4 +86,67 @@ test('换微信账号时中止续期，不重取原账号的私有页面',async(
   await assert.rejects(api('matches?view=profile&page=1'),/账号已变化/);
   assert.equal(session(),null);
   assert.equal(calls.length,2);
+});
+
+
+test('并发续期失败只清理一次旧账号导航和草稿，迟到的成功响应不能恢复旧数据',async()=>{
+  let release;
+  const {api,launches,cleared}=client(path=>{
+    if(path==='club-requests')return new Promise(resolve=>{release=resolve;});
+    return {statusCode:401};
+  });
+  const privateResult=api('club-requests');
+  const results=await Promise.allSettled([api('me'),api('events?view=current'),api('clubs')]);
+  assert.ok(results.every(r=>r.status==='rejected'));
+  assert.equal(api.currentPlayerId(),null);
+  assert.deepEqual(launches,['/pages/profile/index']);
+  for(const key of ['draw-focus-event','publish-club-id','my-clubs','my-events'])assert.ok(cleared.includes(key));
+  release({statusCode:200,data:[{id:1}]});
+  await assert.rejects(privateResult,/账号已切换/);
+});
+
+test('服务返回的账号和本地不一致时不展示新资料，旧退出响应不清掉新账号',async()=>{
+  const switched=client(()=>({statusCode:200,data:{id:3}}));
+  await assert.rejects(switched.api('me'),/账号已变化/);
+  assert.deepEqual(switched.launches,['/pages/profile/index']);
+  assert.equal(switched.api.currentPlayerId(),null);
+  let finish;
+  const {api,session}=client(path=>path==='logout'
+    ?new Promise(resolve=>{finish=resolve;})
+    :{statusCode:200,data:{playerId:3,sessionToken:token}});
+  const old=api('logout',{});
+  await api.wechatLogin();
+  finish({statusCode:200});
+  await assert.rejects(old,/账号已切换/);
+  assert.equal(session(),token);
+  assert.equal(api.currentPlayerId(),3);
+});
+
+test('续期失败返回我的时，游客页面可以立即读取公开资料',async()=>{
+  let guest;
+  const {api}=client((path,authorization)=>authorization?{statusCode:401}:{statusCode:200,data:[]},
+    true,()=>{guest=api('events');});
+  await assert.rejects(api('me'));
+  assert.deepEqual(await guest,[]);
+});
+
+test('退出后新账号可立即加载，不受上一账号尚未返回的续期影响',async()=>{
+  let release;
+  const {api}=client((path,authorization)=>{
+    if(path==='auth/wechat'){
+      if(!release)return new Promise(resolve=>{release=resolve;});
+      return {statusCode:200,data:{playerId:3,sessionToken:token}};
+    }
+    if(path==='logout')return {statusCode:200};
+    return authorization==='Bearer '+token ? {statusCode:200,data:{id:3}} : {statusCode:401};
+  });
+  const old=api('me');
+  await new Promise(resolve=>setImmediate(resolve));
+  await api('logout',{});
+  await api.wechatLogin();
+  const current=api('me');
+  release({statusCode:200,data:{playerId:2,sessionToken:'c'.repeat(64)}});
+  await assert.rejects(old,/登录状态已改变/);
+  assert.equal((await current).id,3);
+  assert.equal(api.currentPlayerId(),3);
 });

@@ -3,7 +3,7 @@
   <view wx:if="{{loading}}" class="empty">正在加载赛程…</view>
   <block wx:if="{{page}}">
     <view class="card draw-hero">
-      <view class="draw-row"><text class="draw-label">{{page.event.tier}} · {{page.mode}}</text><text>{{page.cancelled?'已取消':page.ended?'已结束':page.active?'进行中':page.phase?'签到中':'待设置'}}</text></view>
+      <view class="draw-row"><text class="draw-label">{{page.event.tier}} · {{page.mode}}</text><text>{{page.cancelled?'已取消':page.ended?'已结束':page.active?(page.early?'已锁定 · 待开赛':'进行中'):page.phase?'签到中':'待设置'}}</text></view>
       <view class="draw-name">{{page.event.title}}</view>
       <view>{{page.start}} · {{page.event.venue}}</view>
       <view class="draw-row"><text>已签到 {{page.checked}} / {{page.roster.length}} 人</text><text wx:if="{{page.config}}">{{page.config.tables}} 张球台</text></view>
@@ -100,7 +100,7 @@
         <view class="draw-row"><button disabled="{{busy}}" bindtap="submitJudge">核对提交</button><button class="plain" bindtap="cancelJudge">取消</button></view>
       </view>
       <view wx:if="{{page.upNext}}" class="draw-note">我的下一场 · 第 {{page.upNext.wave}} 批　{{page.upNext.pair}}</view>
-      <button wx:if="{{!page.pendingRuling && page.stage!=='tie' && !page.action}}" bindtap="score">去赛事页记分或核对</button>
+      <button wx:if="{{!page.pendingRuling && page.stage!=='tie' && !page.action}}" bindtap="score">{{page.early?'返回赛事页':'去赛事页记分或核对'}}</button>
       <button class="plain draw-note" bindtap="refresh">刷新赛况</button>
     </view>
     <view wx:if="{{page.byeText}}" class="card">首轮轮空　{{page.byeText}}</view>

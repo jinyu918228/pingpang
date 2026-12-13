@@ -1,4 +1,5 @@
-import { linkIdentity } from './features/identity.js';
+import {clubDirectory} from './features/directory.js';
+import { linkIdentity, needsPhoneConfirmation } from './features/identity.js';
 import { historyFor, nationalRank, playerStats, publicName, rankings } from './features/rankings.js';
 import { photoRef } from './features/public.js';
 import { awardSheet, awardCases, reviewAwards, authorizeAwards } from './features/awards.js';
@@ -8,8 +9,8 @@ import { changePenalty, penaltyList } from './features/club-penalties.js';
 import {drawApi,refreshDrawResults} from './features/draw.js';
 import {eventApi,releaseExpired,eventReminders,saveAccess,checkAccess,publication,recordPublisher,advanceWaitlist} from './features/event.js';
 import {settings as drawSettings} from './features/draw-engine.js';
-import {communityApi} from './features/community.js';
-import {scoreContexts,numberOf,officialApi,scoreRights,scoreContext,applyScore} from './features/official.js';
+import {communityApi,flagReview,reviewPlayers} from './features/community.js';
+import {scoreContexts,numberOf,officialApi,scoreRights,scoreContext,applyScore,manualExitActions,applyManualExit} from './features/official.js';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
@@ -91,7 +92,7 @@ function application(data) {
   const points = Number(data.initial_rating);
   if (!startingLevels.some(level => level.points === points)) fail(400, '请选择初始积分档');
   const gender = data.gender === 'F' ? 'F' : 'M';
-  const city = optionalClean(data.city, 40) ?? '徐州市';
+  const city = optionalClean(data.city, 40) ?? '未填写';
   return { name, phone, points, gender, city };
 }
 
@@ -138,15 +139,18 @@ async function issueSession(req, res, playerId) {
 
 const isPlatformAdmin = me => Boolean(me && (me.admin || me.role === 'platform_admin'));
 
-// Founders are kept in clubs.owner_id and cannot be revoked through delegation.
+// A suspended assignment still exists and still requires handover before leaving.
 async function clubAuthority(db, clubId, me, lock = false) {
   const suffix = lock ? ' FOR SHARE' : '';
   const club = await row(db, 'SELECT owner_id FROM clubs WHERE id=?' + suffix, [clubId]);
   if (!club) fail(404, '俱乐部不存在');
   const delegates = await rows(db, 'SELECT player_id FROM club_admins WHERE club_id=?' + suffix, [clubId]);
+  const assigned=club.owner_id===me.id || delegates.some(d=>d.player_id===me.id);
+  const enabled=me.review_status==='approved';
   return {
-    manager: club.owner_id === me.id || delegates.some(d => d.player_id === me.id),
-    canRevoke: club.owner_id === me.id || isPlatformAdmin(me),
+    assigned,
+    manager: assigned && enabled,
+    canRevoke: (club.owner_id === me.id && enabled) || isPlatformAdmin(me),
     vacant: club.owner_id == null && !delegates.length,
     ownerId: club.owner_id,
   };
@@ -155,6 +159,7 @@ async function clubAuthority(db, clubId, me, lock = false) {
 async function canOrganizeEvent(db, me, clubId, eventId=null) {
   if (!me) return false;
   if (isPlatformAdmin(me)) return true;
+  if(me.review_status!=='approved') return false;
   if (clubId && await row(db,`SELECT 1 FROM clubs c LEFT JOIN event_host_history h ON h.event_id=?
     JOIN city_grants g ON g.province=COALESCE(h.province,c.province) AND g.city=COALESCE(h.city,c.city)
     WHERE c.id=? AND g.player_id=? AND g.expires_at>NOW(3) FOR SHARE`,[eventId,clubId,me.id])) return true;
@@ -162,6 +167,7 @@ async function canOrganizeEvent(db, me, clubId, eventId=null) {
 }
 
 async function managedIds(me) {
+  if(me.review_status!=='approved') return [];
   const clubs = await rows(pool,
     `SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id AS id FROM club_admins WHERE player_id=?
        UNION SELECT c.id FROM clubs c JOIN city_grants g ON c.province=g.province AND c.city=g.city
@@ -213,20 +219,29 @@ async function requestMembership(db, applicantId, clubId) {
   return { id: saved.insertId, status: 'pending' };
 }
 
-async function listClubRequests(me) {
+async function listClubRequests(me,{status,clubId,scope,page}={}) {
+  const conditions=[],args=[];
+  if(status){conditions.push('r.status=?');args.push(status);}
+  if(clubId){conditions.push('r.club_id=?');args.push(clubId);}
+  if(scope==='history'){conditions.push("r.applicant_id=? AND r.status<>'pending'");args.push(me.id);}
   const requests = await rows(pool,
     `SELECT r.id,r.kind,r.name,r.status,r.applicant_id,r.club_id,r.reason,r.details,r.created_at,
             ${publicName('p')} nickname,p.city,
-            (r.status='pending' AND (CASE
+            (r.status='pending' AND ? AND (CASE
               WHEN r.kind='create' THEN ?
               WHEN c.owner_id IS NULL AND NOT EXISTS (SELECT 1 FROM club_admins WHERE club_id=r.club_id) THEN ?
               ELSE c.owner_id <=> ? OR EXISTS (SELECT 1 FROM club_admins WHERE club_id=r.club_id AND player_id=?)
             END)) AS canReview
      FROM club_requests r JOIN players p ON r.applicant_id=p.id LEFT JOIN clubs c ON c.id=r.club_id
-     WHERE r.applicant_id=? OR r.status='pending'
-     HAVING r.applicant_id=? OR canReview=1 ORDER BY r.id DESC`,
-    [isPlatformAdmin(me),isPlatformAdmin(me),me.id,me.id,me.id,me.id]);
-  return requests.map(r => ({ ...r, mine: r.applicant_id === me.id, canReview: Boolean(r.canReview && r.applicant_id!==me.id) }));
+     WHERE (r.applicant_id=? OR r.status='pending') ${conditions.length?'AND '+conditions.join(' AND '):''}
+     HAVING r.applicant_id=? OR canReview=1 ORDER BY r.id DESC${page?.sql||''}`,
+    [me.review_status==='approved'||isPlatformAdmin(me),isPlatformAdmin(me),isPlatformAdmin(me),me.id,me.id,me.id,...args,me.id]);
+  return requests.map(r => {
+    const mine = r.applicant_id === me.id;
+    const canReview = Boolean(r.canReview && !mine);
+    const canContact = canReview && me.review_status==='approved' && r.kind==='create' && r.details?.shareContact===true;
+    return {...r,mine,canReview,canContact};
+  });
 }
 
 async function decideClubRequest(db, me, id, action, data) {
@@ -306,7 +321,8 @@ async function awardSeasonPoints(db,event,live,data,actor,approved=false) {
   const changes = new Map();
   for (const item of list) {
     const player = integer(item?.player_id, '选手编号');
-    if (!qpPlacements.some(p => p.code === item.placement)) fail(400, '名次档位无效');
+    if (item.placement!=='withdraw' && !qpPlacements.some(p => p.code === item.placement && Object.hasOwn(eventTiers[tier].qp,p.code)))
+      fail(400, '本场不支持该名次档位');
     if (changes.has(player)) fail(400, '同一选手只能提交一个名次');
     changes.set(player, item.placement);
   }
@@ -331,14 +347,18 @@ async function awardSeasonPoints(db,event,live,data,actor,approved=false) {
   }
   const roster = await rows(db, 'SELECT player_id, club_id FROM registrations WHERE event_id=?', [id]);
   const clubs = new Map(roster.map(r => [r.player_id, r.club_id]));
-  for (const player of changes.keys()) {
-    if (!clubs.has(player)) fail(400, '仅可为本场已报名选手颁发赛季分');
-    if (!played.has(player)) fail(409, '仅可为本场已有确认赛果的选手颁发赛季分');
-  }
-
   const prior = await rows(db, 'SELECT player_id,placement,season_id FROM qp_awards WHERE event_id=?', [id]);
   const standings = new Map(prior.map(p => [p.player_id, p.placement]));
-  for (const [player, place] of changes) standings.set(player, place);
+  for (const [player,place] of changes) {
+    if (place==='withdraw') {
+      if (!standings.delete(player)) fail(409,'没有可撤销的名次，请刷新后核对');
+      continue;
+    }
+    if (!clubs.has(player)) fail(400, '仅可为本场已报名选手颁发赛季分');
+    if (!played.has(player)) fail(409, '仅可为本场已有确认赛果的选手颁发赛季分');
+    standings.set(player, place);
+  }
+
   const podium = new Map();
   for (const [player, place] of standings) {
     if (place !== 'champion' && place !== 'runner_up') continue;
@@ -357,10 +377,18 @@ async function awardSeasonPoints(db,event,live,data,actor,approved=false) {
 
   // Keep previously posted awards in their original season. For old unpublished
   // results ignore any preassigned season based on the date of publication.
-  const seasonId = prior[0]?.season_id ?? (await seasonForTime(db, starts)).id;
+  const withdrawn=approved && !prior.length && await row(db,
+    "SELECT 1 FROM operations WHERE action='withdraw-qp' AND target=? LIMIT 1",[id]);
+  const seasonId = prior[0]?.season_id ?? (withdrawn ? event.season_id : null) ?? (await seasonForTime(db, starts)).id;
   if (prior.some(p => p.season_id !== seasonId)) fail(409, '已有名次跨赛季，请联系平台核对');
   if (event.season_id !== seasonId) await db.execute('UPDATE events SET season_id=? WHERE id=?', [seasonId, id]);
   for (const [player, place] of changes) {
+    if (place==='withdraw') {
+      await db.execute('DELETE FROM qp_awards WHERE event_id=? AND player_id=?',[id,player]);
+      await db.execute("INSERT INTO notices(player_id,event_id,title,detail) VALUES (?,?,'赛季名次已撤销',?)",
+        [player,id,event.title+' · 经平台复核，本场名次和对应赛季分已撤销。']);
+      continue;
+    }
     const points = qpForPlacement(tier, place);
     await db.execute(
       `INSERT INTO qp_awards (season_id, event_id, player_id, track, placement, points)
@@ -748,15 +776,46 @@ async function liveAction(db, event, live, action, data, me) {
   return {ok:true};
 }
 
-async function visibleMatches(me,context,ids,active=false,provided=null) {
+// Keep unpaged responses for older clients. Only bounded positive integers reach LIMIT.
+function listPage(params, size=30) {
+  if (!params.has('page')) return null;
+  const offset=(integer(params.get('page'),'页码')-1)*size;
+  return {
+    sql:` LIMIT ${size+1} OFFSET ${offset}`,
+    result:items=>({items:items.slice(0,size),more:items.length>size}),
+    slice:items=>({items:items.slice(offset,offset+size),more:items.length>offset+size}),
+  };
+}
+
+async function visibleMatches(me,context,ids,active=false,provided=null,query={}) {
+  if(ids && !ids.length) return [];
+  const {view,term,page,clubId,status}=query;
+  const conditions=[],args=[];
+  if(ids) {
+    conditions.push('m.event_id IN ('+ids.map(()=>'?').join(',')+')');
+    args.push(...ids);
+  }
+  if(clubId) {conditions.push('e.club_id=?');args.push(clubId);}
+  if(status) {conditions.push('m.status=?');args.push(status);}
+  if(active) conditions.push("m.status IN ('scheduled','reported','disputed')");
+  if(view==='records' || view==='corrections') {
+    conditions.push("m.status='confirmed'",view==='records'?'? IN (m.a,m.b)':'? NOT IN (m.a,m.b)');
+    args.push(me.id);
+  }
+  if(term) {
+    conditions.push(`LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',${publicName('a')},${publicName('b')},e.title,host.name,m.id)))>0`);
+    args.push(term);
+  }
   const result=await rows(pool,
     `SELECT m.id,COALESCE(lt.table_no,dm.table_no) table_no, dm.match_id draw_id,lt.match_id live_id,
             m.event_id, m.team_match_id, m.rubber_no, m.a, m.b, m.starts_at, m.venue, m.status, m.games,
-            m.reporter, m.dispute,${publicName('rp')} reporter_name,
+            m.reporter, m.dispute,${publicName('rp')} reporter_name, e.format event_format,
+            IF(m.dispute='manual-exit',(SELECT op.detail FROM operations op
+              WHERE op.action='manual-exit' AND op.target=m.id ORDER BY op.id DESC LIMIT 1),NULL) AS manual_exit,
             COALESCE(ss.revision,0) revision,ss.a_ok,ss.b_ok,
             ${publicName('a')} AS a_name, ${publicName('b')} AS b_name,
             ca.name AS a_club, cb.name AS b_club,
-            e.title AS event_title, e.tier AS event_tier, e.best_of, e.club_id AS event_club_id,
+            e.title AS event_title, e.tier AS event_tier, e.best_of, e.club_id AS event_club_id,host.name event_club_name,
             la.after_rating - la.before_rating AS a_delta,
             lb.after_rating - lb.before_rating AS b_delta, la.repeat_factor
      FROM matches m LEFT JOIN live_tables lt ON lt.match_id=m.id
@@ -769,20 +828,27 @@ async function visibleMatches(me,context,ids,active=false,provided=null) {
      LEFT JOIN match_affiliations h ON h.match_id=m.id
      LEFT JOIN clubs ca ON ca.id=IF(h.match_id IS NULL,ra.club_id,h.club_a_id)
      LEFT JOIN clubs cb ON cb.id=IF(h.match_id IS NULL,rb.club_id,h.club_b_id)
-     JOIN events e ON e.id=m.event_id
+     JOIN events e ON e.id=m.event_id LEFT JOIN clubs host ON host.id=e.club_id
+     LEFT JOIN event_control ec ON ec.event_id=e.id LEFT JOIN live_sessions live ON live.event_id=e.id
      LEFT JOIN rating_ledger la ON la.match_id=m.id AND la.player_id=m.a AND la.qr_weight>0
      LEFT JOIN rating_ledger lb ON lb.match_id=m.id AND lb.player_id=m.b AND lb.qr_weight>0
-     WHERE ${ids?'m.event_id IN ('+ids.map(()=>'?').join(',')+')':'1'} ${active?"AND m.status IN ('scheduled','reported','disputed')":''} ORDER BY m.starts_at DESC,m.id DESC`,ids||[]);
-  const contexts=provided||await scoreContexts(pool,ids,me,context),visible=[];
+     WHERE ${conditions.join(' AND ')||'1'}
+     ORDER BY ${view==='records'?'IF(COALESCE(ec.ended_at,live.ended_at)>=NOW(3)-INTERVAL 72 HOUR,1,0) DESC,':''}
+       m.starts_at DESC,m.id DESC${page?.sql||''}`,args);
+  if(!result.length)return [];
+  const contexts=provided||await scoreContexts(pool,[...new Set(result.map(m=>m.event_id))],me,context),visible=[];
   for (const m of result) {
     const c=contexts.get(m.event_id);
     const mine=me && [m.a,m.b].includes(me.id);
     const privileged=mine||c.manager||(!c.ended_at&&!c.cancelled_at&&c.staff.some(o=>o.player_id===me?.id&&
       (o.scope==='event'||(o.scope==='table'?m.table_no===o.target:m.id===o.target))));
-    if(privileged && m.status==='reported')m.reporter_number=numberOf(m.reporter);
+    if(privileged && (m.status==='reported'||m.dispute==='manual-exit'))m.reporter_number=numberOf(m.reporter);
+    if(!c.manager&&!mine) delete m.manual_exit;
+    else if(typeof m.manual_exit==='string') m.manual_exit=JSON.parse(m.manual_exit);
     if (m.event_tier==='T0' && !privileged && (c.ended_at||c.cancelled_at||m.status==='confirmed')) continue;
     m.actions=scoreRights(m,c);
     if(canVoid(m,c)) m.actions.push('void');
+    m.actions.push(...manualExitActions(m,c));
     m.canAppeal=Boolean(mine&&m.status==='confirmed'&&c.ended_at&&Date.now()-new Date(c.ended_at).getTime()<=72*3600000);
     if (!privileged) {m.reporter=null;m.dispute=null;m.reporter_name=null;}
     visible.push(m);
@@ -811,6 +877,9 @@ async function api(req, res, path, urlObj) {
     : null;
 
   const method = req.method;
+  // A public GET with an expired session must not silently lose the user's tasks.
+  if (token && !me && method==='GET' && path!=='/api/me' && req.headers['x-club-client']==='miniprogram')
+    fail(401,'登录已过期，请重新登录');
   if (!['GET','POST'].includes(method)) fail(405,'请求方式错误');
   if (process.env.NODE_ENV==='production' && ['/api/login','/api/register'].includes(path)) fail(403,'请使用微信登录');
   const moduleName = path.match(/^\/api\/(team|draw|event|community|official)\//)?.[1];
@@ -850,7 +919,7 @@ async function api(req, res, path, urlObj) {
     if (path === '/api/meta') {
       const season = await seasonForTime(pool);
       return {
-        version:'2.0.0',
+        version:'2.0.1',
         season,
         startingLevels,
         wechatPhoneConfigured: Boolean(process.env.WECHAT_APPID && process.env.WECHAT_SECRET),
@@ -879,28 +948,34 @@ async function api(req, res, path, urlObj) {
 
     if (path === '/api/club-requests') {
       if (!me) fail(401, '请先登录');
-      return listClubRequests(me);
+      const params=urlObj.searchParams;
+      const page=listPage(params);
+      const clubId=params.has('clubId')?integer(params.get('clubId')):null;
+      const view=params.get('view');
+      if(page && (view==='profile'||view==='history')){
+        const items=await listClubRequests(me,{scope:'history',page});
+        if(view==='history')return page.result(items);
+        const pending=await listClubRequests(me,{status:'pending'});
+        return {...page.result(items),pending};
+      }
+      const requests=await listClubRequests(me,{status:params.get('status'),clubId,page});
+      return page?page.result(requests):requests;
     }
 
-    if (path === '/api/reviews') {
-      if (!isPlatformAdmin(me)) fail(403, '需要平台管理员权限');
-      return rows(
-        pool,
-        `SELECT p.id, p.nickname, p.real_name, p.phone, p.initial_rating, p.gender, p.city, p.club_id, c.name AS club_name
-         FROM players p LEFT JOIN clubs c ON c.id = p.club_id
-         WHERE p.review_status='pending' ORDER BY p.id`
-      );
-    }
+    if (path === '/api/reviews') return reviewPlayers(context);
 
     if (path === '/api/me') {
       if (!me) return null;
       const card = await computePlayerCard(pool, me.id);
       return {
         ...me,number:numberOf(me.id),played:card?.played||0,
+        cardSummary:card && {nickname:card.nickname,played:card.played,wins:card.wins,winRate:card.winRate,inactive:card.inactive},
         unread:(await row(pool,'SELECT COUNT(*) n FROM notices WHERE player_id=? AND seen=0',[me.id])).n,
-        ...await row(pool,'SELECT created_at FROM players WHERE id=?',[me.id]),
+        ...await row(pool,`SELECT created_at, (review_status='approved' AND EXISTS (
+          SELECT 1 FROM city_grants g WHERE g.player_id=p.id AND g.expires_at>NOW(3))) AS hasCityGrant
+          FROM players p WHERE id=?`,[me.id]),
         ...await row(pool,'SELECT province,COALESCE(city,?) city,district,moved_at,avatar_url,team_lock_until FROM player_details WHERE player_id=?',[me.city,me.id]),
-        clubAdminIds:(await rows(pool,'SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id AS id FROM club_admins WHERE player_id=?',[me.id,me.id])).map(r=>r.id),
+        clubAdminIds:me.review_status==='approved'?(await rows(pool,'SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id AS id FROM club_admins WHERE player_id=?',[me.id,me.id])).map(r=>r.id):[],
         memberClubIds:(await rows(pool,'SELECT club_id FROM club_members WHERE player_id=?',[me.id])).map(r=>r.club_id),
         managedClubIds: await managedIds(me),
         ...ratingProgress(me.rating),
@@ -930,7 +1005,32 @@ async function api(req, res, path, urlObj) {
     if (path === '/api/clubs') {
       const city = urlObj.searchParams.get('city');
       const orgType = urlObj.searchParams.get('org_type');
-      return loadClubsWithScores(pool, { city, org_type: orgType });
+      const params=urlObj.searchParams;
+      const page=listPage(params);
+      const view=params.get('view');
+      if(view==='management'){
+        if(!me)fail(401,'请先登录');
+        return rows(pool,`SELECT id,name FROM clubs WHERE ? OR (? AND
+          (owner_id=? OR id IN (SELECT club_id FROM club_admins WHERE player_id=?))) ORDER BY id`,
+          [isPlatformAdmin(me),me.review_status==='approved',me.id,me.id]);
+      }
+      const clubs=await loadClubsWithScores(pool, { city, org_type: orgType });
+      if(view==='directory'&&page){
+        const [members,managers,requests]=me?await Promise.all([
+          rows(pool,'SELECT club_id FROM club_members WHERE player_id=?',[me.id]),
+          rows(pool,'SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id AS id FROM club_admins WHERE player_id=?',[me.id,me.id]),
+          listClubRequests(me,{status:'pending'}),
+        ]):[[],[],[]];
+        const viewer=me && {city:me.city,club_id:me.club_id,isPlatformAdmin:isPlatformAdmin(me),
+          memberClubIds:members.map(c=>c.club_id),clubAdminIds:me.review_status==='approved'?managers.map(c=>c.id):[]};
+        const {items,applications}=clubDirectory(clubs,viewer,requests,params);
+        return {...page.slice(items),total:items.length,applications};
+      }
+      if(params.has('clubId')){
+        const clubId=integer(params.get('clubId'));
+        return clubs.filter(c=>c.id===clubId);
+      }
+      return page?page.slice(clubs):clubs;
     }
 
     if (path === '/api/calibration') {
@@ -986,6 +1086,18 @@ async function api(req, res, path, urlObj) {
     if (path === '/api/events') {
       const view=urlObj.searchParams.get('view');
       const compact=['current','history'].includes(view);
+      const params=urlObj.searchParams;
+      const page=listPage(params,view==='history'?12:30);
+      const filters=[],filterArgs=[];
+      const filter=params.get('filter');
+      const tiers={weekly:"e.tier IN ('T0','T1')",monthly:"e.tier IN ('T2','T3')",regional:"e.tier IN ('T4','T5')"};
+      if(Object.hasOwn(tiers,filter))filters.push(tiers[filter]);
+      if(filter==='team')filters.push("e.format='team'");
+      if(params.has('clubId')) {filters.push('e.club_id=?');filterArgs.push(integer(params.get('clubId')));}
+      if(params.get('q')) {
+        filters.push("LOCATE(LOWER(?),LOWER(CONCAT_WS(' ',e.title,COALESCE(eh.name,c.name),e.city,e.venue)))>0");
+        filterArgs.push(clean(params.get('q'),'搜索词',100));
+      }
       const focus=urlObj.searchParams.has('focus')?integer(urlObj.searchParams.get('focus')):0;
       const elapsed=`(ec.cancelled_at IS NOT NULL OR COALESCE(live.ended_at,ec.ended_at,de.ended_at) IS NOT NULL OR
         (live.opened_at IS NULL AND COALESCE(de.phase,'')<>'playing'
@@ -999,6 +1111,7 @@ async function api(req, res, path, urlObj) {
                 ${compact?`${elapsed} AS elapsed,
                   (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id) AS pairing_count,
                   (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id AND m.status<>'void') AS nonvoid_count,
+                  (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id AND m.status='void' AND m.dispute='manual-exit') AS exit_count,
                   (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id AND m.status='confirmed') AS completed_count,`:''}
                 s.name AS season_name, live.table_count, live.opened_at,
                 COALESCE(live.ended_at,ec.ended_at,de.ended_at) AS ended_at,ec.cancelled_at,
@@ -1044,11 +1157,13 @@ async function api(req, res, path, urlObj) {
          LEFT JOIN draw_events de ON de.event_id=e.id
          LEFT JOIN clubs c ON c.id = e.club_id
          LEFT JOIN seasons s ON s.id = e.season_id
-         ${compact?'WHERE '+(view==='history'?elapsed:'NOT '+elapsed+' OR e.id=?'):''}
-         ORDER BY e.starts_at DESC, e.id DESC`,
-        [...Array(7).fill(me?.id ?? null),...(view==='current'?[focus]:[])]
+         WHERE ${compact?(view==='history'?elapsed:'(NOT '+elapsed+' OR e.id=?)'):'1'}
+           ${filters.length?' AND '+filters.join(' AND '):''}
+         ${filter==='joined'?'HAVING joined OR on_waitlist':''}
+         ORDER BY e.starts_at DESC, e.id DESC${page?.sql||''}`,
+        [...Array(7).fill(me?.id ?? null),...(view==='current'?[focus]:[]),...filterArgs]
       );
-      if(!events.length)return [];
+      if(!events.length)return page?page.result([]):[];
       const ids=events.map(e=>e.id);
       const contexts=await scoreContexts(pool,ids,me,context);
       if(compact){
@@ -1079,7 +1194,7 @@ async function api(req, res, path, urlObj) {
         const group=faces.get(p.event_id);
         group.push({index:group.length,char:p.initial,url:p.avatar_url});
       }
-      return events.map(event => {
+      const cards=events.map(event => {
         const tierMeta = eventTiers[event.tier] ?? eventTiers.T1;
         const elig = me ? checkDivisionEligibility(event.division, me, graduated) : { eligible: null, entryRating: null, reason: null };
         return {
@@ -1093,6 +1208,7 @@ async function api(req, res, path, urlObj) {
           ineligibleReason: elig.reason,
         };
       });
+      return page?page.result(cards):cards;
     }
 
     if (path === '/api/rankings') {
@@ -1106,12 +1222,43 @@ async function api(req, res, path, urlObj) {
     }
 
     if (path === '/api/matches') {
-      const eventId=urlObj.searchParams.has('eventId')?integer(urlObj.searchParams.get('eventId')):null;
-      return visibleMatches(me,context,eventId?[eventId]:null);
+      const params=urlObj.searchParams;
+      const view=params.get('view');
+      const eventId=params.has('eventId')?integer(params.get('eventId')):null;
+      const clubId=params.has('clubId')?integer(params.get('clubId')):null;
+      const status=params.get('status');
+      const ids=eventId?[eventId]:null;
+      if(['profile','records','corrections'].includes(view)) {
+        if(!me)fail(401,'请先登录');
+        const page=listPage(params,view==='corrections'?40:15);
+        if(!page)fail(400,'请提供页码');
+        if(view==='corrections') {
+          // Select only manageable events before paging, respecting city grants and venue changes.
+          const contexts=await scoreContexts(pool,ids,me,context);
+          const managed=[...contexts.values()].filter(c=>c.manager&&!c.cancelled_at).map(c=>c.id);
+          const term=params.get('q')?clean(params.get('q'),'搜索词',100):'';
+          const matches=await visibleMatches(me,context,managed,false,contexts,{view,term,page,clubId});
+          return page.result(matches.filter(m=>m.actions.includes('correct')));
+        }
+        const records=await visibleMatches(me,context,ids,false,null,{view:'records',page,clubId});
+        if(view==='records')return page.result(records);
+        // All unresolved actions are checked, regardless of how many finished games preceded them.
+        const active=await visibleMatches(me,context,ids,true,null,{clubId});
+        return {...page.result(records),pending:active.filter(m=>m.actions.length)};
+      }
+      const matches=await visibleMatches(me,context,ids,false,null,{clubId,status});
+      const page=listPage(params);
+      return page?page.slice(matches):matches;
     }
 
     if (path === '/api/team-matches') {
-      return rows(
+      const params=urlObj.searchParams;
+      const page=listPage(params);
+      const conditions=[],args=[];
+      if(params.has('eventId')) {conditions.push('tm.event_id=?');args.push(integer(params.get('eventId')));}
+      if(params.has('clubId')) {conditions.push('? IN (e.club_id,tm.club_a_id,tm.club_b_id)');args.push(integer(params.get('clubId')));}
+      if(params.has('status')) {conditions.push('tm.status=?');args.push(params.get('status'));}
+      const matches=await rows(
         pool,
         `SELECT tm.*, ca.name AS club_a_name, cb.name AS club_b_name,
                 e.title AS event_title, e.tier AS event_tier, e.team_rating_cap
@@ -1119,8 +1266,10 @@ async function api(req, res, path, urlObj) {
          JOIN clubs ca ON ca.id = tm.club_a_id
          JOIN clubs cb ON cb.id = tm.club_b_id
          JOIN events e ON e.id = tm.event_id
-         ORDER BY tm.id DESC`
+         WHERE ${conditions.join(' AND ')||'1'}
+         ORDER BY tm.id DESC${page?.sql||''}`,args
       );
+      return page?page.result(matches):matches;
     }
 
     const roster = path.match(/^\/api\/events\/(\d+)\/roster$/);
@@ -1133,7 +1282,9 @@ async function api(req, res, path, urlObj) {
       return rows(
         pool,
         `SELECT p.id, ${publicName('p')} AS nickname,
-                p.rating, p.rd, p.club_id, c.name AS club_name, r.entry_rating
+                p.rating, p.rd, p.club_id, c.name AS club_name, r.entry_rating,
+                (SELECT COUNT(*) FROM matches m WHERE m.event_id=r.event_id AND (m.status<>'void' OR m.dispute='manual-exit')
+                  AND r.player_id IN (m.a,m.b)) AS paired_count
          FROM registrations r
          JOIN players p ON p.id = r.player_id
          LEFT JOIN clubs c ON c.id = p.club_id
@@ -1172,7 +1323,7 @@ async function api(req, res, path, urlObj) {
         }
         openid = wxData.openid;
         unionid = unionid || optionalClean(wxData.unionid, 128);
-      } else if (!linking && !process.env.WECHAT_SECRET && process.env.DEV_WECHAT_LOGIN === 'true'
+      } else if (process.env.NODE_ENV!=='production' && !linking && !process.env.WECHAT_SECRET && process.env.DEV_WECHAT_LOGIN === 'true'
         && process.env.HOST === '127.0.0.1' && process.env.COOKIE_SECURE !== 'true') {
         openid = optionalClean(data.dev_openid, 128) || (code ? `dev_wx_${digest(code).slice(0, 16)}` : null);
       }
@@ -1184,13 +1335,21 @@ async function api(req, res, path, urlObj) {
     if (linking) return linkIdentity({me,tokenHash:digest(token),data,openid,unionid,transaction,row,fail,digest,derive});
     let isNew = false;
     let player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=?', [openid]);
+    // Silent renewal must never create a player or switch the account of an open page.
+    // The id is only a consistency check. WeChat still authenticates the user above.
+    if (data.resumePlayer!=null) {
+      const previous=token && await row(pool,'SELECT player_id FROM sessions WHERE token_hash=?',[digest(token)]);
+      const expected=previous?.player_id || data.resumePlayer;
+      if(!token || !player || player.id!==expected || (data.resumePlayer && data.resumePlayer!==player.id))
+        fail(401,'账号已变化，请重新微信登录');
+    }
     if (!player) {
       isNew = true;
       const fallbackNick = optionalClean(data.nickname, 30) || `微信球友${randomBytes(2).toString('hex').toUpperCase()}`;
       try {
         const [inserted] = await pool.execute(
           `INSERT INTO players(email,nickname,password_hash,wechat_openid,wechat_unionid,review_status,rating,initial_rating,peak_rating_12m,rd,gender,city)
-           VALUES (NULL,?,NULL,?,?,'incomplete',1100,1100,1100,?,'M','徐州市')`,
+           VALUES (NULL,?,NULL,?,?,'incomplete',1100,1100,1100,?,'M','未填写')`,
           [fallbackNick, openid, unionid, RD_INIT]
         );
         player = { id: inserted.insertId, review_status: 'incomplete' };
@@ -1203,7 +1362,7 @@ async function api(req, res, path, urlObj) {
       await pool.execute('UPDATE players SET wechat_unionid=? WHERE id=?', [unionid, player.id]);
     }
     const sessionRes = await issueSession(req, res, player.id);
-    return { ...sessionRes, isNew, needsProfile: player.review_status === 'incomplete' };
+    return { ...sessionRes, playerId: player.id, isNew, needsProfile: player.review_status === 'incomplete' };
   }
 
   if (path === '/api/login') {
@@ -1327,6 +1486,21 @@ async function api(req, res, path, urlObj) {
   const delegate = path.match(/^\/api\/clubs\/(\d+)\/admins\/(\d+)\/(grant|revoke)$/);
   if (delegate) return transaction(db => changeDelegate(db,me,integer(delegate[1]),integer(delegate[2]),delegate[3] === 'grant'));
 
+  // Keep registration details out of the inbox. A withdrawal, decision or
+  // revocation must also invalidate a reviewer who still has the old card open.
+  const contactRequest=path.match(/^\/api\/club-requests\/(\d+)\/contact$/);
+  if (contactRequest) return transaction(async db=>{
+    const id=integer(contactRequest[1]);
+    const actor=await row(db,'SELECT role,admin,review_status FROM players WHERE id=? FOR SHARE',[me.id]);
+    if (!isPlatformAdmin(actor) || actor.review_status!=='approved') fail(403,'仅限平台审核人员核实申请人');
+    const request=await row(db,"SELECT applicant_id,details FROM club_requests WHERE id=? AND kind='create' AND status='pending' FOR SHARE",[id]);
+    if (!request || request.applicant_id===me.id || request.details?.shareContact!==true)
+      fail(403,'此申请未授权核实或已处理');
+    const contact=await row(db,'SELECT real_name,phone FROM players WHERE id=?',[request.applicant_id]);
+    await db.execute("INSERT INTO operations(actor,action,target) VALUES(?,'club-request-contact',?)",[me.id,id]);
+    return contact;
+  });
+
   const decision = path.match(/^\/api\/club-requests\/(\d+)\/(approve|reject|cancel)$/);
   if (decision) return transaction(db => decideClubRequest(db, me, integer(decision[1]), decision[2], data));
 
@@ -1344,6 +1518,11 @@ async function api(req, res, path, urlObj) {
       if (!clubExists) fail(400, '所选俱乐部不存在');
     }
     return transaction(async db => {
+      const current=await row(db,'SELECT review_status,phone FROM players WHERE id=? FOR UPDATE',[me.id]);
+      if(!['incomplete','rejected'].includes(current.review_status)) fail(409,'当前状态无法修改申请，请刷新个人资料');
+      if(await needsPhoneConfirmation(db,context,current,details.phone,data.confirm_separate)) {
+        return {needsPhoneConfirmation:true};
+      }
       const [updated] = await db.execute(
         `UPDATE players
          SET nickname = COALESCE(?, nickname),
@@ -1354,8 +1533,8 @@ async function api(req, res, path, urlObj) {
              initial_rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=? AND qr_weight>0) THEN initial_rating ELSE ? END,
              rating=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=? AND qr_weight>0) THEN rating ELSE ? END,
              peak_rating_12m=CASE WHEN EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=? AND qr_weight>0) THEN peak_rating_12m ELSE ? END,
-             review_status=IF(review_status='rejected','pending','approved'),
-             review_reason=NULL
+             review_reason=IF(review_status='rejected',review_reason,NULL),
+             review_status=IF(review_status='rejected','pending','approved')
          WHERE id=? AND review_status IN ('incomplete','rejected')`,
         [
           nickname,
@@ -1378,21 +1557,8 @@ async function api(req, res, path, urlObj) {
     });
   }
 
-  if (path === '/api/reviews/flag') {
-    if (!isPlatformAdmin(me)) fail(403, '需要平台管理员权限');
-    const nickname = clean(data.nickname, '球场昵称', 30);
-    const phone = clean(data.phone, '手机号', 11);
-    if (!/^1[3-9][0-9]{9}$/.test(phone)) fail(400, '请输入 11 位手机号');
-    return transaction(async db => {
-      const people = await rows(db, 'SELECT id,admin,role,review_status FROM players WHERE nickname=? AND phone=? LIMIT 2 FOR UPDATE', [nickname, phone]);
-      if (people.length !== 1) fail(409, '无法唯一匹配球友，请核对昵称和手机号');
-      const target = people[0];
-      if (target.admin || target.role !== 'player' || target.id === me.id) fail(403, '仅可复核普通球友');
-      if (target.review_status !== 'approved') fail(409, '请先查看球友当前的登记状态');
-      await db.execute("UPDATE players SET review_status='pending',reviewed_by=?,reviewed_at=NOW(3) WHERE id=?", [me.id, target.id]);
-      return { ok: true };
-    });
-  }
+  if (path === '/api/reviews/search') return reviewPlayers(context,clean(data.query,'完整球员编号或昵称',128));
+  if (path === '/api/reviews/flag') return flagReview(context,data);
 
   const review = path.match(/^\/api\/reviews\/(\d+)\/(approve|reject)$/);
   if (review) {
@@ -1407,44 +1573,52 @@ async function api(req, res, path, urlObj) {
       if (!Number.isInteger(ov) || ov < QR_MIN || ov > QR_MAX) fail(400, `校准起点分需在 ${QR_MIN}–${QR_MAX} 之间`);
       overrideRating = ov;
     }
-    const [updated] = await pool.execute(
-      `UPDATE players
-       SET review_status=?,
-           review_reason=?,
-           reviewed_by=?,
-           reviewed_at=NOW(3),
-           rating = COALESCE(?, rating),
-           initial_rating = COALESCE(?, initial_rating),
-           peak_rating_12m = COALESCE(?, peak_rating_12m)
-       WHERE id=? AND review_status='pending'
-         AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=? AND qr_weight>0))`,
-      [approved ? 'approved' : 'rejected', reason, me.id, overrideRating, overrideRating, overrideRating, targetId, overrideRating, targetId]
-    );
-    if (!updated.affectedRows) fail(409, '申请已处理或不存在，已有计分记录时请留空校准分');
-    return { ok: true };
+    return transaction(async db=>{
+      const [updated] = await db.execute(
+        `UPDATE players
+         SET review_status=?,
+             review_reason=?,
+             reviewed_by=?,
+             reviewed_at=NOW(3),
+             rating = COALESCE(?, rating),
+             initial_rating = COALESCE(?, initial_rating),
+             peak_rating_12m = COALESCE(?, peak_rating_12m)
+         WHERE id=? AND review_status='pending' AND admin=0 AND role<>'platform_admin'
+           AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM rating_ledger WHERE player_id=? AND qr_weight>0))`,
+        [approved ? 'approved' : 'rejected', reason, me.id, overrideRating, overrideRating, overrideRating, targetId, overrideRating, targetId]
+      );
+      if (!updated.affectedRows) fail(409, '申请已处理或不存在，已有计分记录时请留空校准分');
+      await db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',
+        [me.id,'review-'+review[2],targetId,JSON.stringify({overrideRating})]);
+      await db.execute('INSERT INTO notices(player_id,title,detail) VALUES (?,?,?)',
+        [targetId,approved?'资料复核通过':'登记资料已退回',reason||'可继续报名，仍有效的管理授权已恢复。']);
+      return { ok: true };
+    });
   }
 
   if (path === '/api/clubs') {
     const name = clean(data.name, '俱乐部/战队名称', 60);
     const orgType = ['venue','club','association','company','training'].includes(data.org_type) ? data.org_type : 'club';
-    const province = optionalClean(data.province, 30) ?? '江苏省';
-    const city = optionalClean(data.city, 30) ?? me.city ?? '徐州市';
+    const province = optionalClean(data.province, 30) ?? '';
+    const city = optionalClean(data.city, 30) ?? me.city;
     const district = optionalClean(data.district, 30) ?? '';
     const address = optionalClean(data.address, 120) ?? '';
     const tableCount = nonNegInt(data.table_count,0);
-    if(orgType==='venue' && (!address||!district||tableCount<1)) fail(400,'实体球馆请填写区县、地址及实际球台数');
-    const contact=optionalClean(data.contact,40) || me.real_name;
-    if(!contact) fail(400,'请填写联系人');
+    if(orgType==='venue' && (!province||!optionalClean(data.city,30)||!address||!district||tableCount<1)) fail(400,'实体球馆请填写省市区、地址及实际球台数');
+    const contact=optionalClean(data.contact,40) || '申请人';
+    const shareContact=data.share_contact===true;
 
     return transaction(async db => {
       const creator = await row(db, 'SELECT role,admin,review_status FROM players WHERE id=? FOR UPDATE', [me.id]);
       if (creator.review_status !== 'approved' && !isPlatformAdmin(creator)) fail(403, '请先在「我的」完成参赛登记或处理复核');
+      if (await row(db, "SELECT id FROM club_requests WHERE applicant_id=? AND kind='create' AND status='pending' LIMIT 1 FOR UPDATE",[me.id]))
+        fail(409,'已有待审入驻申请，请在俱乐部页查看或撤回');
       if (await row(db, 'SELECT id FROM clubs WHERE name=? AND province=? AND city=? AND district=?', [name,province,city,district])) fail(409, '已有同名俱乐部');
       if (await row(db, "SELECT id FROM club_requests WHERE kind='create' AND name=? AND status='pending' AND details->>'$.province'=? AND details->>'$.city'=? AND details->>'$.district'=? FOR UPDATE", [name,province,city,district])) {
-        fail(409, '已提交同名申请，请在「我的」查看');
+        fail(409, '同地区已有同名入驻申请正在审核');
       }
       const [saved] = await db.execute("INSERT INTO club_requests(applicant_id,kind,name,details) VALUES (?,'create',?,?)",
-        [me.id,name,JSON.stringify({orgType,province,city,district,address,tableCount,contact})]);
+        [me.id,name,JSON.stringify({orgType,province,city,district,address,tableCount,contact,shareContact})]);
       return { id: saved.insertId, status: 'pending' };
     });
   }
@@ -1470,6 +1644,7 @@ async function api(req, res, path, urlObj) {
     if (!tierMeta) fail(400, '赛事级别无效');
 
     const format = data.format === 'team' ? 'team' : 'singles';
+    if (format==='team' && data.team_mode!==true) fail(400,'新团体赛请按队报名，请更新小程序并确认队数');
     const bestOf = Number(data.best_of) === 5 ? 5 : 3;
     const feeYuan = nonNegInt(data.fee_yuan, 0);
     const rewardType = ['honor', 'supplies', 'tickets', 'sponsored_cash'].includes(data.reward_type)
@@ -1496,7 +1671,6 @@ async function api(req, res, path, urlObj) {
     }
 
     const season = await seasonForTime(pool, starts);
-    const city = optionalClean(data.city, 40) ?? me.city ?? '徐州市';
     const mode = data.mode ?? 'admin';
     if (!['admin','direct','players'].includes(mode)) fail(400, '请选择确认模式');
     if (data.double_check !== undefined && typeof data.double_check !== 'boolean') fail(400, '请确认是否启用双人复核');
@@ -1508,6 +1682,8 @@ async function api(req, res, path, urlObj) {
       const previous=await publication(db,me.id,data,fail);
       if (previous) return {insertId:previous};
       const club = (await loadClubsWithScores(db)).find(c=>c.id===clubId);
+      const city = optionalClean(data.city, 40) ?? club.city;
+      if (!city || city==='未填写') fail(400,'请填写比赛城市');
       if(club.closed_at) fail(409,'组织已停业');
       if (club.suspended) fail(403,'本馆处于停赛期，暂无法发布赛事');
       if (tierMeta.minStar>=3 && !club.verified) fail(403,'T3 及以上赛事需要先通过官方认证');
@@ -1540,7 +1716,7 @@ async function api(req, res, path, urlObj) {
       await db.execute('INSERT INTO event_host_history(event_id,name,province,city,district) VALUES (?,?,?,?,?)',[saved.insertId,club.name,club.province,club.city,club.district]);
       await db.execute('INSERT INTO event_control(event_id,mode,double_check) VALUES(?,?,?)',
         [saved.insertId,mode,Boolean(data.double_check)]);
-      if (format === 'team' && data.team_mode) await createTeamSettings(db, saved.insertId, data, capacity);
+      if (format === 'team') await createTeamSettings(db, saved.insertId, data, capacity);
       await saveAccess(db,saved.insertId,data,fail);
       await recordPublisher(db,saved.insertId,me.id,data.publish_key);
       if (format==='singles' && ['group','league','knockout'].includes(data.drawMode)) {
@@ -1611,23 +1787,22 @@ async function api(req, res, path, urlObj) {
         const b = integer(data.b);
         const roster = await rows(db, 'SELECT player_id FROM registrations WHERE event_id=? AND player_id IN (?,?)', [id, a, b]);
         if (roster.length !== 2) fail(400, '请选择两位不同的已报名选手');
-        if (data.allow_rematch === false) {
-          const existing = await row(
-            db,
-            `SELECT id FROM matches WHERE event_id=? AND status <> 'void'
-             AND ((a=? AND b=?) OR (a=? AND b=?)) LIMIT 1`,
-            [id, a, b, b, a]
-          );
-          if (existing) fail(409, '这两位选手已有对阵，请返回刷新后确认是否再安排');
-        }
-        await db.execute("INSERT INTO matches(event_id,a,b,starts_at,venue,status) VALUES (?,?,?,?,?,'scheduled')", [
+        // The event lock also serializes reverse-order picks and retries of the same rematch.
+        const latest = await row(db,
+          `SELECT id FROM matches WHERE event_id=? AND (status <> 'void' OR dispute='manual-exit')
+           AND ((a=? AND b=?) OR (a=? AND b=?)) ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+          [id, a, b, b, a]);
+        if (latest && data.allow_rematch !== true) fail(409, '这两位选手已有对阵，请刷新后确认是否加赛');
+        if (data.allow_rematch === true && (!latest || latest.id !== data.rematch_after))
+          fail(409, '对阵已变化，请刷新后重新核对是否加赛');
+        const [saved] = await db.execute("INSERT INTO matches(event_id,a,b,starts_at,venue,status) VALUES (?,?,?,?,?,'scheduled')", [
           id,
           a,
           b,
           event.starts_at,
           event.venue,
         ]);
-        return { ok: true };
+        return { ok: true, id: saved.insertId };
       }
 
       if (action === 'auto-pair') {
@@ -1639,7 +1814,7 @@ async function api(req, res, path, urlObj) {
            JOIN players p ON p.id = r.player_id
            WHERE r.event_id=?
              AND NOT EXISTS (
-               SELECT 1 FROM matches m WHERE m.event_id=? AND m.status <> 'void' AND (m.a=r.player_id OR m.b=r.player_id)
+               SELECT 1 FROM matches m WHERE m.event_id=? AND (m.status <> 'void' OR m.dispute='manual-exit') AND (m.a=r.player_id OR m.b=r.player_id)
              )
            ORDER BY p.rating DESC, r.player_id ASC`,
           [id, id]
@@ -1746,7 +1921,7 @@ async function api(req, res, path, urlObj) {
       if (state.joined) return data.checkIn ? checkIn(db,event,me.id) : { ok: true };
       await checkAccess(db,event,me.id,row,fail);
 
-      if (action!=='waitlist' && tierMeta.requireWaiver && !data.waiver_agreed) {
+      if (action!=='waitlist' && tierMeta.requireWaiver && data.waiver_agreed!==true) {
         fail(400, '请先确认健康安全声明');
       }
 
@@ -1769,14 +1944,14 @@ async function api(req, res, path, urlObj) {
       await db.execute(
         `INSERT INTO registrations (event_id, player_id, club_id, insurance_agreed, waiver_agreed, entry_rating)
          VALUES (?,?,?,?,?,?)`,
-        [id, me.id, player.club_id, false, Boolean(data.waiver_agreed), elig.entryRating]
+        [id, me.id, player.club_id, false, data.waiver_agreed===true, elig.entryRating]
       );
       if (data.checkIn) return checkIn(db,event,me.id);
       return { ok: true };
     });
   }
 
-  const matchAction = path.match(/^\/api\/matches\/(\d+)\/(report|confirm|return-score|correct|void)$/);
+  const matchAction = path.match(/^\/api\/matches\/(\d+)\/(report|confirm|return-score|correct|void|manual-exit|approve-exit|return-exit)$/);
   if (!matchAction) fail(404, '接口不存在');
   const [, rawId, action] = matchAction;
 
@@ -1788,9 +1963,12 @@ async function api(req, res, path, urlObj) {
     const match = await row(db, 'SELECT * FROM matches WHERE id=? FOR UPDATE', [integer(rawId)]);
     if (!match?.event_id) fail(404, '比赛不存在');
 
+    if(action.endsWith('-exit')) return applyManualExit(db,context,event,match,action,data);
     if(action==='void') {
       const c=await scoreContext(db,event.id,event.club_id,me,context,true);
       if(!canVoid(match,c)||await row(db,'SELECT 1 FROM draw_matches WHERE match_id=? UNION SELECT 1 FROM live_tables WHERE match_id=?',[match.id,match.id])) fail(409,'请在对应的现场赛程中处理');
+      const revision=await row(db,'SELECT revision FROM score_state WHERE match_id=?',[match.id]);
+      if ((data.expected??0)!==(revision?.revision??0)) fail(409,'对阵已变化，请刷新后再作废');
       await db.execute("UPDATE matches SET status='void' WHERE id=?",[match.id]);
       await db.execute("INSERT INTO operations(actor,action,target,detail) VALUES (?,'void',?,?)",[me.id,match.id,JSON.stringify({reason:clean(data.reason,'作废原因',200)})]);
       return {ok:true};

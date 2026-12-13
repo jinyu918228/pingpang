@@ -1,6 +1,7 @@
 import { eventTiers } from '../rules.js';
 import { publicName,photoRef } from './public.js';
 import { playerNo,numberOf } from './official.js';
+import {settleTeamDeadline} from './team.js';
 import {createHash} from 'node:crypto';
 
 const local = when => new Date(+when + 8 * 3600000).toISOString().slice(0,16).replace('T',' ');
@@ -191,7 +192,7 @@ async function roster(ctx, db, e) {
 
 export async function eventApi(ctx) {
   const {path,method,data,me,row,transaction,fail,integer,clean,canOrganizeEvent,loadClubsWithScores,seasonForTime}=ctx;
-  const route=path.match(/^\/api\/event\/(\d+)\/(roster|poster|change|cancel|reopen|confirm|leave|finish|payment|duty|roll)$/);
+  const route=path.match(/^\/api\/event\/(\d+)\/(roster|poster|change|cancel|reopen|close|start-now|absent|confirm|leave|finish|payment|duty|roll)$/);
   if (!route) fail(404,'操作不存在');
   const id=integer(route[1]), op=route[2];
   const read=method==='GET';
@@ -216,7 +217,7 @@ export async function eventApi(ctx) {
     const log=details=>db.execute('INSERT INTO operations(actor,action,target,detail) VALUES(?,?,?,?)',
       [me.id,'event-'+op,id,JSON.stringify(details)]);
     await releaseExpired(db,id);
-    if (!['cancel','change','reopen'].includes(op)) await advanceWaitlist(db,id);
+    if (!['cancel','change','reopen','close'].includes(op)) await advanceWaitlist(db,id);
     if (op==='payment') {
       const who=integer(data.player_id), payment=data.payment;
       if (!['paid','refunded','unpaid'].includes(payment)) fail(400,'请核对线下收款状态');
@@ -242,7 +243,7 @@ export async function eventApi(ctx) {
       if (!target && role==='lead') fail(409,'请指定新负责人');
       if (target && role==='desk' && +e.starts_at+86400000<=+now) fail(409,'已过临时前台授权时限');
       if (target) {
-        const player=await row(db,"SELECT id,role,admin FROM players WHERE id=? AND review_status='approved' FOR SHARE",[target]);
+        const player=await row(db,"SELECT id,role,admin,review_status FROM players WHERE id=? AND review_status='approved' FOR SHARE",[target]);
         if (!player) fail(409,'请指定已完成登记的球友');
         if (role!=='desk' && !await canOrganizeEvent(db,player,e.club_id,e.id)) fail(403,'当班及替班人员需已有本场管理权限');
         if (role!=='desk' && await row(db,"SELECT 1 FROM event_duty WHERE event_id=? AND player_id=? AND duty IN ('lead','backup') AND duty<>?",[id,target,role])) {
@@ -277,21 +278,79 @@ export async function eventApi(ctx) {
       await log({removed:!p});
       return {ok:true};
     }
+    // Called under the event lock, including for roster changes and score writes.
+    if (['close','start-now','absent'].includes(op)) {
+      if (controls.opened_at || controls.phase==='ended') fail(409,'请在对应赛制页面办理');
+      if (Number(data.revision)!==controls.revision) fail(409,'赛事信息已更新，请刷新后重试');
+      const reason=clean(data.reason,'操作原因',160);
+      if (!reason) fail(400,'请说明操作原因');
+      if (await row(db,'SELECT 1 FROM event_reconfirm WHERE event_id=? LIMIT 1',[id])) fail(409,'仍有报名待重新确认');
+      if (op==='absent') {
+        if (e.format!=='singles' || e.deadline>now || (controls.phase && controls.phase!=='open') ||
+            await row(db,"SELECT 1 FROM matches WHERE event_id=? AND (status<>'void' OR dispute='manual-exit') LIMIT 1",[id]))
+          fail(409,'仅限单打报名截止后、排赛前处理缺席');
+        const who=integer(data.player_id,'参赛者');
+        const [removed]=await db.execute(`DELETE r FROM registrations r
+          LEFT JOIN event_roll v ON v.event_id=r.event_id AND v.player_id=r.player_id
+          LEFT JOIN draw_checkins d ON d.event_id=r.event_id AND d.player_id=r.player_id
+          WHERE r.event_id=? AND r.player_id=? AND v.player_id IS NULL AND d.player_id IS NULL`,[id,who]);
+        if (!removed.affectedRows) fail(409,'该球员已到场、已签到或报名已变动，请核对名单');
+        await db.execute(`INSERT INTO notices(player_id,event_id,title,detail) VALUES(?,?,'已登记缺席',?)`,
+          [who,id,e.title+' · '+reason+'。如有疑问或涉及退费，请联系主办方。']);
+        await log({who,reason,revision:controls.revision});
+      } else if (op==='close') {
+        if (e.deadline<=now || (controls.phase && controls.phase!=='open')) fail(409,'报名已截止或赛程已锁定');
+        if (await row(db,'SELECT 1 FROM event_waitlist WHERE event_id=? AND offer_until>NOW(3) LIMIT 1',[id]) ||
+            await row(db,"SELECT 1 FROM team_squads WHERE event_id=? AND state IN ('offered','filling') LIMIT 1",[id]))
+          fail(409,'尚有候补保留名额或队伍补人，请等待处理完毕');
+        await db.execute('UPDATE events SET deadline=? WHERE id=?',[now,id]);
+        if (e.format==='team') await settleTeamDeadline(db,id,now);
+        await notify(db,id,'报名提前截止',e.title+' · '+reason+'。开赛时间仍为 '+local(e.starts_at));
+        await db.execute(`INSERT INTO notices(player_id,event_id,title,detail)
+          SELECT player_id,event_id,'候补报名提前截止',? FROM event_waitlist WHERE event_id=? AND offer_until IS NULL`,
+          [e.title+' · '+reason+'。未转正的候补暂停。',id]);
+        await log({reason,previous:e.deadline,deadline:now});
+      } else {
+        if (e.deadline>now || e.starts_at<=now) fail(409,'仅限报名已截止、尚未开赛的比赛');
+        if (day(now)!==day(e.starts_at) || e.starts_at-now>7200000)
+          fail(409,'跨日或提前超过 2 小时请通过调整安排重新确认');
+        if (e.format==='team' && (await settleTeamDeadline(db,id,now))<2)
+          fail(409,'至少两支已报名队伍才能提前开赛');
+        const attendance=await row(db,`SELECT COUNT(*) n,COUNT(COALESCE(d.player_id,v.player_id)) arrived
+          FROM registrations r LEFT JOIN draw_checkins d ON d.event_id=r.event_id AND d.player_id=r.player_id
+          LEFT JOIN event_roll v ON v.event_id=r.event_id AND v.player_id=r.player_id WHERE r.event_id=?`,[id]);
+        if (attendance.n<2 || attendance.n!==attendance.arrived) fail(409,'至少两人且全员签到或核对到场后才能提前开赛');
+        if (await row(db,"SELECT 1 FROM matches WHERE event_id=? AND (status NOT IN ('scheduled','void') OR dispute='manual-exit') LIMIT 1",[id]))
+          fail(409,'已有赛果，请刷新后核对');
+        const season=await seasonForTime(db,now);
+        await db.execute('UPDATE events SET starts_at=?,season_id=? WHERE id=?',[now,season.id,id]);
+        await db.execute("UPDATE matches SET starts_at=? WHERE event_id=? AND status='scheduled'",[now,id]);
+        await notify(db,id,'赛事提前开赛',e.title+' · '+local(now)+' 开始。'+reason);
+        await log({reason,previous:e.starts_at,starts_at:now});
+      }
+      // Do not put a player's absence reason on the public event card.
+      const note=op==='absent'?'参赛名单已调整':(op==='close'?'提前截止报名':'提前开赛');
+      await db.execute(`INSERT INTO event_details(event_id,original_start,change_reason,changed_at,revision)
+        VALUES(?,?,?,NOW(3),1) ON DUPLICATE KEY UPDATE change_reason=?,changed_at=NOW(3),revision=revision+1`,
+        [id,e.starts_at,note,note]);
+      return {ok:true,revision:controls.revision+1};
+    }
     if (controls.opened_at || ['playing','ended'].includes(controls.phase)) fail(409,'赛程已锁定');
     if (op==='finish') {
       if (controls.phase || e.deadline>now || await row(db,'SELECT 1 FROM team_settings WHERE event_id=?',[id]))
         fail(409,'请在对应赛制页面结赛');
       const m=await row(db,`SELECT SUM(m.status='confirmed') played,
+        SUM(m.status='void' AND m.dispute='manual-exit') exits,
         SUM(CASE WHEN m.status IN ('void','confirmed') THEN 0
           WHEN m.status='scheduled' AND t.status='confirmed' THEN 0 ELSE 1 END) pending
         FROM matches m LEFT JOIN team_matches t ON t.id=m.team_match_id WHERE m.event_id=?`,[id]);
-      if (!Number(m.played) || Number(m.pending) || await row(db,"SELECT 1 FROM team_matches WHERE event_id=? AND status<>'confirmed' LIMIT 1",[id]))
+      if (!(Number(m.played)||Number(m.exits)) || Number(m.pending) || await row(db,"SELECT 1 FROM team_matches WHERE event_id=? AND status<>'confirmed' LIMIT 1",[id]))
         fail(409,'请确认全部对局后再结赛');
       await db.execute('INSERT INTO event_control(event_id,ended_at) VALUES(?,NOW(3)) ON DUPLICATE KEY UPDATE ended_at=NOW(3)',[id]);
       await log({played:m.played});
       return {ok:true};
     }
-    if (await row(db,"SELECT 1 FROM matches WHERE event_id=? AND status<>'void' LIMIT 1",[id])) fail(409,'已有对阵，请先处理对阵');
+    if (await row(db,"SELECT 1 FROM matches WHERE event_id=? AND (status<>'void' OR dispute='manual-exit') LIMIT 1",[id])) fail(409,'已有对阵，请先处理对阵');
     if (Number(data.revision)!==controls.revision) fail(409,'赛事信息已更新，请刷新后重试');
     if (mine) {
       if (e.format!=='singles') fail(409,'请从团体赛管理报名');

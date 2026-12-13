@@ -2,14 +2,14 @@
   <view wx:if="{{loading}}" class="empty">正在核对完赛球员…</view>
   <view wx:if="{{title}}" class="card">
     <view class="heading">{{title}}</view>
-    <view class="sub-text">仅列出有确认赛果的参赛者。换冠亚军请同时选好两个人，再一起提交。</view>
+    <view class="sub-text">仅有确认赛果的参赛者可获分。互换冠亚军请同时选好两个人。误发时点原名次，选「撤销名次及本场赛季分」。</view>
     <view wx:for="{{people}}" wx:key="id" class="entry">
-      <view>{{item.nickname}}<view class="sub-text">{{item.number}}</view></view>
-      <picker range="{{labels}}" disabled="{{busy}}" value="{{item.index}}" data-index="{{index}}" bindchange="pick">
-        <view class="selection {{item.index!==item.original?'changed':''}}">{{labels[item.index]}} ›</view>
+      <view>{{item.nickname}}<view class="sub-text">{{item.number}}</view><view wx:if="{{item.withdrawOnly}}" class="sub-text">缺有效参赛记录，仅可撤销</view></view>
+      <picker range="{{item.labels}}" disabled="{{busy}}" value="{{item.index}}" data-index="{{index}}" bindchange="pick">
+        <view class="selection {{item.index!==item.original?'changed':''}}">{{item.labels[item.index]}} ›</view>
       </picker>
     </view>
-    <view class="sub-text">补发、更改已公布名次或为自己登记时需填说明，由另一位平台管理员复核。</view>
+    <view class="sub-text">补发、调整、撤销或为自己登记时需填说明。另一位平台管理员复核通过前，原名次和赛季分不变。</view>
     <input class="control" maxlength="250" value="{{reason}}" bindinput="note" placeholder="名次复核说明"/>
     <button disabled="{{busy||!people.length}}" bindtap="submit">预览并提交名次</button>
   </view>

@@ -1,0 +1,2 @@
+.card { display: flex; flex-direction: column; gap: 16rpx; line-height: 1.75; }
+.heading { color: var(--accent); }

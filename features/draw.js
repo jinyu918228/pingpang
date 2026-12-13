@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { validatePartial } from './team.js';
 import { publicName } from './rankings.js';
 import { requireDraw as check, digest, settings, estimate, makeSheet, resolveGroups, correctionPlan,
   nextStep, outcome, finalTable, suggestedGroups } from './draw-engine.js';
@@ -144,6 +145,7 @@ function preview(event,draw,roster,raw) {
 }
 
 async function adjudicate(db,event,draw,results,data,me,control) {
+  check(event.starts_at<=new Date(),'尚未开赛，不能裁定');
   const {sheet}=draw, wave=sheet.waves[sheet.cursor];
   const game=wave.games[Number(data.table)-1];
   check(game && !game.skip,'请选择当前正在比赛的球台');
@@ -172,8 +174,7 @@ async function adjudicate(db,event,draw,results,data,me,control) {
   const reason=String(data.reason??'').trim();
   check(reason && reason.length<=150,'请填写缺席或伤退原因（不超过 150 字）',400);
   const partial=data.partial??[];
-  check(Array.isArray(partial)&&partial.length<=event.best_of&&partial.every(pair=>Array.isArray(pair)&&pair.length===2&&
-    pair.every(n=>Number.isSafeInteger(n)&&n>=0&&n<10000)),'请输入真实的已打局分',400);
+  validatePartial(partial.length?'retired':'absent',partial,event.best_of);
   if (wave.stage==='group') {
     check(!results.some(r=>r.stage==='group' && r.status==='reported' && [r.a,r.b].includes(id)),'请先核对待确认比分');
     if (!sheet.withdrawn.includes(id)) sheet.withdrawn.push(id);

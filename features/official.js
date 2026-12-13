@@ -1,4 +1,5 @@
 import { winner } from '../rules.js';
+import { validatePartial } from './team.js';
 import { numberOf, publicName } from './public.js';
 export { numberOf };
 
@@ -21,11 +22,12 @@ export async function scoreContexts(db,eventId,me,ctx) {
       LEFT JOIN live_sessions l ON l.event_id=e.id WHERE ${where('e.id')}`,ids),
     me?list(db,`SELECT o.* FROM officials o JOIN players p ON p.id=o.player_id
       WHERE ${where('event_id')} AND p.review_status='approved'`,ids):[],
-    me?list(db,`SELECT id club_id,owner_id player_id FROM clubs WHERE owner_id IS NOT NULL
-      UNION SELECT club_id,player_id FROM club_admins`):[],
+    me?list(db,`SELECT c.id club_id,c.owner_id player_id FROM clubs c JOIN players p ON p.id=c.owner_id WHERE p.review_status='approved'
+      UNION SELECT a.club_id,a.player_id FROM club_admins a JOIN players p ON p.id=a.player_id WHERE p.review_status='approved'`):[],
     me?list(db,`SELECT e.id,g.player_id FROM events e JOIN clubs c ON e.club_id=c.id
       LEFT JOIN event_host_history h ON h.event_id=e.id
       JOIN city_grants g ON g.city=COALESCE(h.city,c.city) AND g.province=COALESCE(h.province,c.province)
+      JOIN players p ON p.id=g.player_id AND p.review_status='approved'
       WHERE g.expires_at>NOW(3) AND ${where('e.id')}`,ids):[]
   ]);
   const byClub=new Map();
@@ -51,10 +53,11 @@ export async function scoreContext(db, eventId, clubId, me, ctx, write=false) {
     FROM events e LEFT JOIN event_control c ON c.event_id=e.id LEFT JOIN live_sessions l ON l.event_id=e.id WHERE e.id=?`,[eventId]);
   const staff=await list(db,`SELECT player_id,duty,scope,target FROM officials o JOIN players p ON p.id=o.player_id
     WHERE event_id=? AND p.review_status='approved'`,[eventId]);
-  const managers=clubId?(await list(db,`SELECT owner_id id FROM clubs WHERE id=? AND owner_id IS NOT NULL
-    UNION SELECT player_id FROM club_admins WHERE club_id=?
+  const managers=clubId?(await list(db,`SELECT c.owner_id id FROM clubs c JOIN players p ON p.id=c.owner_id WHERE c.id=? AND p.review_status='approved'
+    UNION SELECT a.player_id FROM club_admins a JOIN players p ON p.id=a.player_id WHERE a.club_id=? AND p.review_status='approved'
     UNION SELECT g.player_id FROM clubs c LEFT JOIN event_host_history h ON h.event_id=?
       JOIN city_grants g ON g.city=COALESCE(h.city,c.city) AND g.province=COALESCE(h.province,c.province)
+      JOIN players p ON p.id=g.player_id AND p.review_status='approved'
      WHERE c.id=? AND g.expires_at>NOW(3)`,[clubId,clubId,eventId,clubId])).map(p=>p.id):[];
   const manager=write ? await ctx.canOrganizeEvent(db,me,clubId,eventId) : ctx.isPlatformAdmin(me)||managers.includes(me?.id);
   return {...control,staff,managers,manager,me};
@@ -90,6 +93,48 @@ export function scoreRights(m,c) {
   const actions=confirm?['confirm']:[];
   if (confirm||c.manager||mine||scorer&&m.reporter===id) actions.push('return-score');
   return actions;
+}
+
+// Manual singles never manufacture a finished score from an absence or injury.
+// Fixed draws, live tables and team rubbers have their own completion paths.
+export function manualExitActions(m,c) {
+  if (!c.manager || c.early || c.cancelled_at || c.ended_at || [m.a,m.b].includes(c.me?.id) ||
+      m.event_format!=='singles' || m.team_match_id || m.draw_id || m.live_id) return [];
+  if (m.status==='scheduled') return ['manual-exit'];
+  if (m.status!=='disputed' || m.dispute!=='manual-exit') return [];
+  return m.reporter===c.me.id ? ['return-exit'] : ['approve-exit','return-exit'];
+}
+
+export async function applyManualExit(db,ctx,event,m,action,data) {
+  const {me,integer,clean,fail}=ctx;
+  const c=await scoreContext(db,event.id,event.club_id,me,ctx,true);
+  if (!c.manager || [m.a,m.b].includes(me.id)) fail(403,'请未参加本场对局的赛事管理员操作');
+  const info=await one(db,`SELECT COALESCE(s.revision,0) revision,d.match_id draw_id,l.match_id live_id
+    FROM matches m LEFT JOIN score_state s ON s.match_id=m.id
+    LEFT JOIN draw_matches d ON d.match_id=m.id LEFT JOIN live_tables l ON l.match_id=m.id WHERE m.id=?`,[m.id]);
+  if (info.revision!==data.expected ||
+      !manualExitActions({...m,...info,event_format:event.format},c).includes(action))
+    fail(409,'对阵状态或权限已变化，请刷新后核对');
+  const pending=action==='manual-exit' && c.double_check;
+  const returned=action==='return-exit';
+  let detail={revision:info.revision};
+  if (action==='manual-exit') {
+    const player=integer(data.player,'退出方');
+    if (![m.a,m.b].includes(player)) fail(400,'请选择本场退出方');
+    const partial=data.partial ?? [];
+    validatePartial(data.kind,partial,event.best_of);
+    detail={...detail,player,kind:data.kind,partial,reason:clean(data.reason,'裁定原因',150)};
+  } else if (returned) detail.reason=clean(data.reason,'退回原因',150);
+  await db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',
+    [me.id,action,m.id,JSON.stringify(detail)]);
+  await db.execute('UPDATE matches SET status=?,dispute=?,reporter=? WHERE id=?',
+    [returned?'scheduled':pending?'disputed':'void',returned?null:'manual-exit',returned?null:m.reporter??me.id,m.id]);
+  await db.execute(`INSERT INTO score_state(match_id,revision) VALUES(?,1)
+    ON DUPLICATE KEY UPDATE revision=revision+1,a_ok=0,b_ok=0`,[m.id]);
+  if (returned) await notify(db,m.reporter,event.id,'弃权或伤退已退回',event.title+' · 第 '+m.id+' 场，请核对后重新处理');
+  else if (!pending) for (const player of [m.a,m.b])
+    await notify(db,player,event.id,'手动排赛裁定',event.title+' · 第 '+m.id+' 场因弃权或伤退结束，不计个人胜负和水平分。');
+  return {ok:true,message:pending?'待另一位管理员复核':returned?'已退回':'裁定已生效'};
 }
 
 export async function applyScore(db,ctx,event,m,action,data) {
@@ -167,6 +212,7 @@ export async function officialApi(ctx) {
   const {me,method,path,transaction,row,rows,integer,clean,data,fail,isPlatformAdmin,canOrganizeEvent,pool}=ctx;
   if (!me) fail(401,'请先登录');
   const admin=isPlatformAdmin(me);
+  const clubActor=me.review_status==='approved'?me.id:null;
   if(path==='/api/official/cases' && method==='GET') {
     const result=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,w.detail,w.status,w.reply,w.created_at,w.handled_at,
        JSON_REMOVE(w.payload,'$.proof') payload,COALESCE(LENGTH(w.payload->>'$.proof'),0)>0 hasProof,
@@ -176,7 +222,7 @@ export async function officialApi(ctx) {
        JOIN players a ON m.a=a.id JOIN players b ON m.b=b.id
        WHERE w.kind IN ('appeal','correction') AND (w.author=? OR ? OR
        (w.kind='appeal' AND (e.club_id IN (SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id FROM club_admins WHERE player_id=?))))
-       ORDER BY w.id DESC`,[me.id,admin,me.id,me.id]);
+       ORDER BY w.id DESC`,[me.id,admin,clubActor,clubActor]);
     return result.map(w=>({...w,mine:w.author===me.id,canAct:w.author!==me.id&&![w.a,w.b].includes(me.id)&&
       ((w.kind==='appeal'&&w.status==='pending')||(admin && (w.status==='escalated'||w.kind==='correction'&&w.status==='pending'))),
       canEscalate:w.author===me.id&&w.kind==='appeal'&&(w.status==='answered'||w.status==='pending'&&w.overdue)}));
@@ -189,7 +235,7 @@ export async function officialApi(ctx) {
         JOIN events e ON e.id=m.event_id JOIN clubs c ON c.id=e.club_id
         WHERE w.id=? AND w.kind='appeal' AND (w.author=? OR
         (? NOT IN (m.a,m.b) AND (? OR c.owner_id=? OR EXISTS
-          (SELECT 1 FROM club_admins a WHERE a.player_id=? AND a.club_id=c.id))))`,[id,me.id,me.id,admin,me.id,me.id]);
+          (SELECT 1 FROM club_admins a WHERE a.player_id=? AND a.club_id=c.id))))`,[id,me.id,me.id,admin,clubActor,clubActor]);
       if(!w?.proof)fail(403,'无权查看材料或未附证明');
       return {files:[w.proof]};
     }
@@ -264,7 +310,7 @@ export async function officialApi(ctx) {
       await db.execute('DELETE FROM officials WHERE event_id=? AND id=?',[id,integer(data.staffId)]);
     } else if (action==='mode') {
       if(!['admin','direct','players'].includes(data.mode)||typeof data.double_check!=='boolean'||data.mode==='direct'&&data.double_check) fail(400,'请核对确认方式和双人复核');
-      if(await row(db,"SELECT 1 FROM matches WHERE event_id=? AND status IN ('reported','confirmed')",[id])) fail(409,'已有比分，不能修改确认方式');
+      if(await row(db,"SELECT 1 FROM matches WHERE event_id=? AND status IN ('reported','confirmed','disputed')",[id])) fail(409,'已有比分或待复核裁定，不能修改确认方式');
       await db.execute('INSERT IGNORE INTO event_control(event_id) VALUES (?)',[id]);
       await db.execute('UPDATE event_control SET mode=?,double_check=? WHERE event_id=?',[data.mode,data.double_check,id]);
     } else fail(404,'操作不存在');

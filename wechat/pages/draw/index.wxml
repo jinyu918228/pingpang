@@ -73,12 +73,13 @@
     </block>
 
     <view wx:if="{{page.active}}" class="card">
+      <view wx:if="{{page.early}}" class="sub-text">赛程已锁定。请在 {{page.start}} 开赛后刷新，再记分或裁定。{{page.manager?'如需提前开赛，请回赛事页办理。':''}}</view>
       <view class="draw-row"><text class="heading">{{page.stageName}} · 第 {{page.round}} 轮</text><text class="tag blue">第 {{page.wave}} 批</text></view>
       <view wx:for="{{page.games}}" wx:key="table_no" class="draw-game">
         <view class="draw-row"><text class="tag blue">{{item.table_no}} 号台</text><text wx:if="{{item.bronze}}">季军赛</text><text class="sub-text">{{item.state}}</text></view>
         <view class="heading">{{item.pair}}</view>
         <view wx:if="{{item.score}}" class="draw-score">{{item.score}}</view>
-        <block wx:if="{{page.manager && !page.pendingRuling && !item.win && !item.skip}}">
+        <block wx:if="{{page.manager && !page.early && !page.pendingRuling && !item.win && !item.skip}}">
           <button wx:if="{{page.stage==='tie'}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">{{item.reported?'复核单局':'登记加赛结果'}}</button>
           <view wx:elif="{{item.status==='scheduled'}}" class="draw-row">
             <button class="plain sm" data-index="{{index}}" data-id="{{item.a}}" bindtap="openJudge">左方弃权</button>

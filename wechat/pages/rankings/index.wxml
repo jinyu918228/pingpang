@@ -17,13 +17,18 @@
     </block>
   </view>
   <view class="chips tracks">
-    <view wx:for="{{trackOptions}}" wx:key="key" class="chip {{rankTrack===item.key?'active':''}}" data-track="{{item.key}}" bindtap="switchTrack">{{item.label}}</view>
+    <view wx:for="{{trackOptions}}" wx:key="key" class="chip {{rankTrack===item.key?'active':''}}" data-track="{{item.key}}" bindtap="switchTrack">{{rankMode==='qp' && item.key==='all' ? '跨组汇总' : item.label}}</view>
   </view>
+  <view wx:if="{{rankMode==='qr'}}" class="sub-text">
+    实力榜按当前水平分筛选，公开组不限分。报名另看核定分和升组记录。
+    <view wx:if="{{entryNote}}">{{entryNote}}</view>
+  </view>
+  <view wx:else class="sub-text">{{rankTrack==='all' ? '跨组汇总 · 从所有组别合取' : '单组排名 · 只取该组'}}最好 {{bestN}} 站</view>
   <view class="title-line">
     <view class="heading">{{title}} · {{rankMode==='qr'?'实力榜':'赛季榜'}}</view>
     <picker mode="region" value="{{region}}" bindchange="selectRegion"><view class="action">切换地区 ›</view></picker>
   </view>
-  <picker wx:if="{{rankMode==='qp' && seasons.length}}" range="{{seasons}}" range-key="name" value="{{seasonIndex}}" bindchange="selectSeason"><view class="season">{{seasonName}} · 取最好 8 站　⌄</view></picker>
+  <picker wx:if="{{rankMode==='qp' && seasons.length}}" range="{{seasons}}" range-key="name" value="{{seasonIndex}}" bindchange="selectSeason"><view class="season">{{seasonName}} · 切换赛季　⌄</view></picker>
   <view wx:if="{{needRegion}}" class="region-help sub-text" bindtap="fillRegion">完善常住地区后可加入本地排名　<text class="action">去完善 ›</text></view>
   <view wx:if="{{loadError}}" class="card">
     <view class="error">{{loadError}}</view><button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="initialize">重新加载</button>

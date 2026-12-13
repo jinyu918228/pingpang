@@ -12,6 +12,16 @@ async function attempt(db,row,key,limit) {
   return (await row(db,'SELECT attempts FROM identity_rate WHERE key_hash=?',[key])).attempts<=limit;
 }
 
+// Leave a duplicate phone uncommitted until the user decides which account
+// to keep. Bound repeated lookups per applicant, without logging the number.
+export async function needsPhoneConfirmation(db,ctx,current,phone,confirmed){
+  if(phone===current.phone || confirmed===true) return false;
+  const {row,me,digest,fail}=ctx;
+  if(!await attempt(db,row,digest('registration:'+me.id),5))
+    fail(429,'登记核对次数过多，请 15 分钟后重试');
+  return Boolean(await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? LIMIT 1 FOR UPDATE',[phone,me.id]));
+}
+
 // A sign-in placeholder is never merged with an established player. Keep the
 // placeholder itself and block the operation if any user activity is attached.
 async function untouched(db,row,p) {

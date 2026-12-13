@@ -10,6 +10,9 @@ const labels = {
   report: '录入比分',
   confirm: '确认比分', void:'作废对阵',
   'return-score': '退回重录',
+  'manual-exit': '弃权或伤退',
+  'approve-exit': '复核通过裁定',
+  'return-exit': '退回裁定',
   correct: '更正比分',
   createClub: '申请入驻俱乐部',
   awardQp: '颁发赛季分',
@@ -94,6 +97,9 @@ function decorateMatch(m, me) {
     ? (m.games.filter(([a,b]) => a > b).length > m.games.length / 2) === (me.id === m.a)
     : null;
   const opponentName = mine ? (me.id === m.a ? m.b_name : m.a_name) : '';
+  const exit=m.manual_exit;
+  const exitState=exit && ((exit.kind==='absent'?'弃权':'伤退')+
+    (m.status==='disputed'?' · 待复核':' · 不计分'));
   const scoreDisplay = (m.games || [])
     .map(g => {
       if (!mine || me.id === m.a) return g[0] + '-' + g[1];
@@ -107,10 +113,10 @@ function decorateMatch(m, me) {
     won,
     opponentName,
     actions,
-    state: m.event_tier==='T0' && m.status==='confirmed' ? '已确认 · 练习' : states[m.status] || m.status,
+    state: exitState || (m.event_tier==='T0' && m.status==='confirmed' ? '已确认 · 练习' : states[m.status] || m.status),
     when: shortWhen(m.starts_at),
     tierDisplay: friendlyTierMap[m.event_tier] || '认证赛',
-    score: (m.games || []).map(g => g.join(':')).join('  '),
+    score: (exit?.partial || m.games || []).map(g => g.join(':')).join('  '),
     scoreDisplay,
     deltaNum: delta,
     deltaText: delta !== null ? (delta >= 0 ? '+' : '') + delta : '',
@@ -143,6 +149,23 @@ function scoreEditor(match, action) {
     }
   }
   if (match.score) summary.push((action === 'correct' ? '原比分：' : '比分：') + match.score);
+  if (action.endsWith('-exit')) {
+    let fields=[];
+    if(action==='manual-exit') {
+      summary.push('开打后中止请按左右顺序填写实际局分，弃权留空。请勿填写病情或联系方式。');
+      const player=side=>({id:match[side],nickname:match[side+'_name']+' · QT-'+String(match[side]).padStart(8,'0')});
+      fields=[select('player','退出方',[player('a'),player('b')]),
+        select('kind','退出类型',[{id:'absent',nickname:'赛前弃权'},{id:'retired',nickname:'比赛中伤退'}]),
+        {...field('partial','实际局分（伤退必填）'),optional:true,placeholder:'例如 11:8 3:5'},
+        field('reason','裁定原因（150 字以内）')];
+    } else {
+      const exit=match.manual_exit;
+      summary.push('退出方 · QT-'+String(exit.player).padStart(8,'0')+' · '+(exit.player===match.a?match.a_name:match.b_name)+' · '+match.state,'裁定原因 · '+exit.reason);
+      if(action==='return-exit') fields=[field('reason','退回原因（150 字以内）')];
+    }
+    summary.push(action==='return-exit'?'退回后重新记分或裁定。':'裁定生效后，不计个人胜负或水平分。');
+    return {action,summary,expected:match.revision,title:labels[action],path:'matches/'+match.id+'/'+action,fields,games:null};
+  }
   return {
     action, summary, expected:match.revision,
     title: labels[action],
@@ -154,6 +177,16 @@ function scoreEditor(match, action) {
       scores: ((match.games && match.games[i]) || ['', '']).map(String),
     })),
   };
+}
+
+function readExit(data) {
+  if(data.kind==='absent' && data.partial) throw new Error('赛前弃权请留空局分');
+  if(data.kind==='retired' && !data.partial) throw new Error('伤退请填写实际局分');
+  data.player=Number(data.player);
+  data.partial=data.partial ? data.partial.split(/[，,、\s]+/).map(pair=>{
+    if (!/^\d{1,4}[:：]\d{1,4}$/.test(pair)) throw new Error('请用 11:8 3:5 这样的格式填写实际局分');
+    return pair.split(/[:：]/).map(Number);
+  }) : [];
 }
 
 function readScores(games) {
@@ -168,7 +201,7 @@ function readScores(games) {
 }
 
 module.exports = {
-  scoreEditor, readScores,
+  scoreEditor, readScores, readExit,
   labels,
   states,
   reviewLabels,

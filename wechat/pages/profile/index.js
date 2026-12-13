@@ -1,7 +1,22 @@
 const api = require('../../api');
 const media = require('../../media');
 const theme = require('../../theme');
-const { labels, orgTypes, scoreEditor, readScores, reviewLabels, friendlyConf, decorateMatch, field } = require('../../utils');
+const { labels, orgTypes, scoreEditor, readScores, readExit, reviewLabels, friendlyConf, decorateMatch, field } = require('../../utils');
+
+function taskRow(match, me) {
+  const m=decorateMatch(match,me);
+  return {...m,clubName:m.event_club_name||'',buttons:m.actions.map(key=>({key,label:labels[key]}))};
+}
+
+function requestRow(r){
+  return {
+    ...r,
+    title: (r.kind === 'create' ? '建部 · ' : '入会 · ') + r.name,
+    applicant: r.nickname + ' · QT-' + String(r.applicant_id).padStart(8,'0') + ' · ' + r.city,
+    state: { pending: '待审核', approved: '已通过', rejected: '已退回', cancelled: '已撤回' }[r.status],
+    detail: r.details ? [orgTypes[r.details.orgType],r.details.city,r.details.district,r.details.address,r.details.contact,r.details.tableCount + ' 张球台'].filter(Boolean).join(' · ') : '',
+  };
+}
 
 Page({
   data: {
@@ -74,25 +89,30 @@ Page({
   },
 
   clearAccount() {
-    this.tasks=[];this.filtered=[];this.records=[];
+    this.tasks=[];this.filtered=[];this.corrections=[];
+    clearTimeout(this.searchTimer);
     this.setData({me:null,records:[],hasMoreRecords:false,requests:[],reviews:[],inbox:[],outbox:[],
       editor:null,section:'',managedClubs:[],selectedClub:null,members:[],scoreTasks:[],scoreRows:[],
-      taskTotal:0,taskQuery:'',taskFilter:'pending',todoCount:0,taskError:'',error:'',loaded:true});
+      taskTotal:0,taskQuery:'',taskFilter:'pending',loadingRequests:false,hasMoreRequests:false,todoCount:0,taskError:'',error:'',loaded:true,loading:false,loadingScores:false,loadingRecords:false,scoreError:''});
   },
   async logout() {
-    const modal = await wx.showModal({ title: '退出登录', content: '确认退出当前账号吗？' });
+    const modal = await wx.showModal({ title: '退出登录', content: '退出将清除未提交的表单和当前页面，确认退出吗？' });
     if (!modal.confirm) return;
     try { await api('logout', {}); }
     catch(e) { wx.showToast({title:e.message||'退出失败，请重试',icon:'none'});return; }
+    this.revision=(this.revision||0)+1;
     this.clearAccount();
+    for(const key of ['draw-focus-event','publish-club-id','my-clubs','my-events']) wx.removeStorageSync(key);
+    // switchTab keeps drafts and other tabs alive; destroy them on an account boundary.
+    if(wx.reLaunch)return wx.reLaunch({url:'/pages/profile/index'});
     await this.refresh();
-    wx.showToast({ title: '已退出', icon: 'none' });
   },
 
   myEvents(){wx.setStorageSync('my-events',true);wx.switchTab({url:'/pages/events/index'});},
   privateDetails(){
     const me=this.data.me;
-    wx.showModal({title:'我的登记资料',content:[me.real_name,me.phone,me.reviewActionText,'如需修改，请在反馈与申诉中申请更正。'].filter(Boolean).join('\n'),showCancel:false});
+    wx.showModal({title:'我的登记资料',content:[me.number,me.real_name,me.masked,me.gender==='F'?'女':'男',me.reviewActionText,
+      '如需修改，请在「'+(me.isPlatformAdmin?'平台管理与审核':'反馈与申诉进度')+'」申请更正登记资料。'].filter(Boolean).join('\n'),showCancel:false});
   },
   myClubs(){
     wx.setStorageSync('my-clubs',true);
@@ -118,17 +138,49 @@ Page({
       fields:[field('nickname','球场昵称','text',this.data.me.nickname)]});
   },
   copyNumber(){wx.setClipboardData({data:this.data.me.number});},
-  taskSearch(e){this.setData({taskQuery:e.detail.value},()=>this.filterTasks());},
-  taskToggle(e){this.setData({taskFilter:e.currentTarget.dataset.key},()=>this.filterTasks());},
-  filterTasks(){
+  taskSearch(e){
+    this.setData({taskQuery:e.detail.value},()=>this.filterTasks(true));
+  },
+  taskToggle(e){
+    this.setData({taskFilter:e.currentTarget.dataset.key},()=>this.filterTasks());
+  },
+  filterTasks(debounce=false){
+    clearTimeout(this.searchTimer);
+    this.scoreRevision=(this.scoreRevision||0)+1;
     const {taskFilter,taskQuery}=this.data;
+    if(taskFilter==='done'){
+      this.corrections=[];
+      this.setData({scoreRows:[],taskTotal:0,scoreError:'',loadingScores:true});
+      if(debounce)this.searchTimer=setTimeout(()=>this.loadCorrections(1),250);
+      else return this.loadCorrections(1);
+      return;
+    }
     const q=taskQuery.trim().toLowerCase();
-    const matches=(this.tasks||[]).filter(m=>(taskFilter==='done')===(m.status==='confirmed')&&
+    this.filtered=(this.tasks||[]).filter(m=>
+      (taskFilter==='pending' || m.status===taskFilter || (taskFilter==='reported' && m.status==='disputed')) &&
       [m.a_name,m.b_name,m.event_title,m.clubName,String(m.id)].join(' ').toLowerCase().includes(q));
-    this.setData({scoreRows:matches.slice(0,40),taskTotal:matches.length});
-    this.filtered=matches;
+    this.setData({scoreRows:this.filtered.slice(0,40),taskTotal:this.filtered.length,loadingScores:false,scoreError:''});
+  },
+  async loadCorrections(page){
+    const {revision,scoreRevision}=this;
+    const current=()=>revision===this.revision && scoreRevision===this.scoreRevision;
+    this.setData({loadingScores:true,scoreError:''});
+    try{
+      const {items,more}=await api('matches?view=corrections&page='+page+'&q='+encodeURIComponent(this.data.taskQuery.trim()));
+      if(!current())return;
+      const rows=items.map(m=>taskRow(m,this.data.me));
+      this.corrections=page===1?rows:this.corrections.concat(rows);
+      this.scorePage=page;
+      this.setData({scoreRows:this.corrections,taskTotal:this.corrections.length+Number(more)});
+    }catch(err){
+      if(current())this.setData({scoreError:err.message||'未能加载，请重试'});
+    }finally{
+      if(current())this.setData({loadingScores:false});
+    }
   },
   moreTasks(){
+    if(this.data.loadingScores)return;
+    if(this.data.taskFilter==='done')return this.loadCorrections(this.corrections.length?this.scorePage+1:1);
     const n=this.data.scoreRows.length;
     this.setData({scoreRows:this.filtered.slice(0,n+40)});
   },
@@ -141,6 +193,25 @@ Page({
   openTask(editor) {
     this.setData({ editor, error: '' });
     wx.pageScrollTo({ scrollTop: 0, duration: 0 });
+  },
+
+  onHide() { this.contactLookup = null; },
+  async checkContact(e) {
+    const {me, section, inbox} = this.data;
+    if (!me?.isPlatformAdmin || section !== 'review' || this.contactLookup) return;
+    const item = inbox.find(r => r.id === Number(e.currentTarget.dataset.id));
+    if (!item?.canReview || item.kind !== 'create' || item.status !== 'pending' || item.canContact !== true) return;
+    const lookup = this.contactLookup = {};
+    const revision = this.revision;
+    const active = () => this.contactLookup === lookup && revision === this.revision && this.data.section === 'review' && this.data.me?.id === me.id;
+    try {
+      const {real_name, phone} = await api('club-requests/'+item.id+'/contact', {});
+      if (active()) wx.showModal({title:'核实申请人',content:item.title+'\n'+real_name+' · '+phone+'\n仅供本次入驻审核，请勿转发。',showCancel:false});
+    } catch (err) {
+      if (active()) wx.showModal({title:'无法核实申请人',content:err.message,showCancel:false});
+    } finally {
+      if (this.contactLookup === lookup) this.contactLookup = null;
+    }
   },
 
   decideRequest(e) {
@@ -156,7 +227,7 @@ Page({
   },
 
   editScore(e) {
-    const m = (this.tasks||[]).find(x => x.id === Number(e.currentTarget.dataset.id));
+    const m = (this.data.taskFilter==='done'?this.corrections:this.tasks||[]).find(x => x.id === Number(e.currentTarget.dataset.id));
     if (!m) return;
     this.openTask(scoreEditor(m,e.currentTarget.dataset.action));
   },
@@ -167,14 +238,22 @@ Page({
   },
 
   openFlagEditor() {
-    this.setData({
-      error: '',
-      editor: {
-        title: '发起复核',
-        path: 'reviews/flag',
-        summary: ['仅用于异常球友。复核期间暂停新报名和建部，已报名的比赛保留。'],
-        fields: [field('nickname', '球场昵称'), field('phone', '登记手机号', 'number')],
-      },
+    this.openTask({
+      title:'查询球员',path:'reviews/search',candidates:[],
+      summary:['仅显示已登记、可发起复核的球员。遇到同名请核对完整 QT 编号。'],
+      fields:[field('query','完整 QT 编号或昵称')],
+    });
+  },
+
+  chooseReviewPlayer(e) {
+    if(this.data.busy)return;
+    const player=this.data.editor.candidates[e.currentTarget.dataset.index];
+    this.openTask({
+      title:'确认发起复核',path:'reviews/flag',number:player.number,
+      summary:[player.nickname+' · '+player.number,player.city+' · '+player.duties,
+        player.has_played?'已有正式计分，起点分不能更改。':'尚无正式计分。',
+        '复核期间暂停新报名、建部和管理权限，保留原报名。原因将通知本人。'],
+      fields:[field('reason','复核原因')],
     });
   },
 
@@ -188,9 +267,10 @@ Page({
       editor: {
         title: isApprove ? '审核通过' : '退回修改',
         path: 'reviews/' + id + '/' + action,
-        summary: [app.real_name + ' · ' + app.nickname, '自评起步分 ' + app.initial_rating + ' 分'],
+        summary: [app.real_name+' · '+app.nickname+' · '+app.number,app.duties,app.review_reason,
+          app.has_played?'已有正式计分，起点分不能更改。':'自评起步分 '+app.initial_rating+' 分'].filter(Boolean),
         fields: isApprove
-          ? [{ ...field('override_rating', '校准起点分（可选）', 'number', ''), optional: true, placeholder: '留空则按自评分' }]
+          ? (app.has_played?[]:[{ ...field('override_rating', '校准起点分（可选）', 'number', ''), optional: true, placeholder: '留空则按自评分' }])
           : [field('reason', '退回原因')],
       },
     });
@@ -201,7 +281,15 @@ Page({
   },
 
   change(e) {
+    if(this.data.editor.path==='reviews/search')this.setData({'editor.candidates':[]});
     this.setData({ ['editor.fields[' + e.currentTarget.dataset.index + '].value']: e.detail.value, error: '' });
+  },
+
+  pickExit(e) {
+    const index=e.currentTarget.dataset.index;
+    const option=this.data.editor.fields[index].options[e.detail.value];
+    this.setData({['editor.fields['+index+'].value']:option.id,['editor.fields['+index+'].display']:option.nickname,
+      ['editor.fields['+index+'].optionIndex']:Number(e.detail.value),error:''});
   },
 
   async submitEditor() {
@@ -216,8 +304,15 @@ Page({
     this.setData({ busy: true, error: '' });
     try {
       if (this.data.editor.games) data.games = readScores(this.data.editor.games);
+      if (this.data.editor.action==='manual-exit') readExit(data);
       if(this.data.editor.expected!=null)data.expected=this.data.editor.expected;
+      if(path==='reviews/flag')data.number=this.data.editor.number;
       const result=await api(path, data);
+      if(path==='reviews/search') {
+        if(this.data.editor?.path!==path || this.data.editor.fields[0].value.trim()!==data.query)return;
+        this.setData({'editor.candidates':result,error:result.length?'':'无匹配的可复核球员，请核对编号和登记状态'});
+        return;
+      }
       this.setData({ editor: null });
       await this.refresh();
       wx.showToast({ title: result.message||'已保存', icon: 'none' });
@@ -228,8 +323,40 @@ Page({
     }
   },
 
-  moreRecords(){const n=this.data.records.length+15;this.setData({records:this.records.slice(0,n),hasMoreRecords:n<this.records.length});},
+  async moreRequests(){
+    if(this.data.loadingRequests||this.data.loading||!this.data.hasMoreRequests)return;
+    const revision=this.revision,page=this.requestPage+1;
+    this.setData({loadingRequests:true});
+    try{
+      const {items,more}=await api('club-requests?view=history&page='+page);
+      if(revision!==this.revision)return;
+      const next=items.map(requestRow);
+      this.requestPage=page;
+      this.setData({outbox:this.data.outbox.concat(next),hasMoreRequests:more});
+    }catch(err){
+      if(revision===this.revision)wx.showToast({title:err.message||'申请未加载，请重试',icon:'none'});
+    }finally{
+      if(revision===this.revision)this.setData({loadingRequests:false});
+    }
+  },
+  async moreRecords(){
+    if(this.data.loadingRecords||this.data.loading||!this.data.hasMoreRecords)return;
+    const revision=this.revision,page=this.recordPage+1;
+    this.setData({loadingRecords:true});
+    try{
+      const {items,more}=await api('matches?view=records&page='+page);
+      if(revision!==this.revision)return;
+      const records=this.data.records.concat(items.map(m=>decorateMatch(m,this.data.me)));
+      this.recordPage=page;
+      this.setData({records,hasMoreRecords:more});
+    }catch(err){
+      if(revision===this.revision)wx.showToast({title:err.message||'战绩未加载，请重试',icon:'none'});
+    }finally{
+      if(revision===this.revision)this.setData({loadingRecords:false});
+    }
+  },
   async refresh() {
+    clearTimeout(this.searchTimer);
     const revision = (this.revision = (this.revision || 0) + 1);
     this.setData({ loading: true, loadError: '' });
     try {
@@ -242,17 +369,18 @@ Page({
       if(this.data.me && this.data.me.id!==meRaw.id)this.clearAccount();
 
       const [cardRes, matchesRes, reviewsRes, requestsRes, clubsRes] = await Promise.allSettled([
-        api('me/card'),
-        api('matches'),
+        meRaw.cardSummary || api('me/card'),
+        api('matches?view=profile&page=1'),
         meRaw.isPlatformAdmin ? api('reviews') : Promise.resolve([]),
-        api('club-requests'),
-        meRaw.isPlatformAdmin || (meRaw.managedClubIds || []).length ? api('clubs') : Promise.resolve([]),
+        api('club-requests?view=profile&page=1'),
+        meRaw.isPlatformAdmin || (meRaw.managedClubIds || []).length ? api('clubs?view=management') : Promise.resolve([]),
       ]);
       if (revision !== this.revision) return;
 
       if(cardRes.status==='rejected'||!cardRes.value) throw Error('战绩未加载成功，请刷新后再查看或分享');
       const card=cardRes.value;
-      const matches = matchesRes.status === 'fulfilled' && matchesRes.value ? matchesRes.value : [];
+      const feed=matchesRes.value;
+      const hasFeed=Array.isArray(feed?.pending)&&Array.isArray(feed?.items);
       const reviews = reviewsRes.status === 'fulfilled' && reviewsRes.value ? reviewsRes.value : [];
 
       const played = card.played || 0;
@@ -288,31 +416,21 @@ Page({
       };
 
       const managedClubs = (clubsRes.value || []).filter(c => me.isPlatformAdmin || (me.clubAdminIds || []).includes(c.id)).map(c=>({id:c.id,name:c.name}));
-      me.canScore = Boolean(me.isPlatformAdmin || (me.managedClubIds||[]).length);
-      const requests = (requestsRes.value || []).map(r => ({
-        ...r,
-        title: (r.kind === 'create' ? '建部 · ' : '入会 · ') + r.name,
-        applicant: r.nickname + ' · QT-' + String(r.applicant_id).padStart(8,'0') + ' · ' + r.city,
-        state: { pending: '待审核', approved: '已通过', rejected: '已退回', cancelled: '已撤回' }[r.status],
-        detail: r.details ? [orgTypes[r.details.orgType],r.details.city,r.details.district,r.details.address,r.details.contact,r.details.tableCount + ' 张球台'].filter(Boolean).join(' · ') : '',
-      }));
+      me.canScore = Boolean(me.isPlatformAdmin || me.hasCityGrant || (me.managedClubIds||[]).length);
+      const pending=requestsRes.value?.pending||[];
+      const history=requestsRes.value?.items||[];
+      const requests=pending.concat(history).map(requestRow);
+      this.requestPage=1;
       const inbox = requests.filter(r => r.canReview);
       const outbox = requests.filter(r => r.mine);
-      const decorated = matches.map(m => decorateMatch(m, me));
-      const scoreTasks = decorated.filter(m => m.actions.length)
-         .map(m => ({ ...m,clubName:((clubsRes.value||[]).find(c=>c.id===m.event_club_id)||{}).name||'',
-          buttons:m.actions.map(key=>({key,label:labels[key]})) }))
-        .sort((a,b) => Number(a.status === 'confirmed') - Number(b.status === 'confirmed'));
-      this.tasks=scoreTasks;me.canScore=me.canScore||scoreTasks.length>0;
-      const todoCount = scoreTasks.filter(m => m.status !== 'confirmed').length;
-      const taskError = [requestsRes,clubsRes,matchesRes,reviewsRes].some(r => r.status === 'rejected') ? '部分数据加载失败，请下拉刷新' : '';
-      const records = decorated
-        .filter(m => m.mine && m.status === 'confirmed')
-        .sort((a,b)=>Number(b.canAppeal)-Number(a.canAppeal));
-      this.records=records;
-
-      this.setData({ me, records:records.slice(0,15),hasMoreRecords:records.length>15,reviews,loaded:true,requests,inbox,outbox,managedClubs,
-        todoCount,taskError },()=>this.filterTasks());
+      this.tasks=hasFeed?feed.pending.map(m=>taskRow(m,me)):[];
+      me.canScore=me.canScore||this.tasks.length>0;
+      const taskError = !hasFeed || [requestsRes,clubsRes,reviewsRes].some(r => r.status === 'rejected') ? '部分数据加载失败，请下拉刷新' : '';
+      const records=hasFeed?feed.items.map(m=>decorateMatch(m,me)):[];
+      this.recordPage=1;
+      this.setData({me,records,hasMoreRecords:hasFeed&&feed.more,loadingRecords:false,reviews,loaded:true,requests,inbox,outbox,managedClubs,
+        hasMoreRequests:Boolean(requestsRes.value?.more),loadingRequests:false,
+        todoCount:this.tasks.length,taskError,recordsFailed:!hasFeed},()=>this.filterTasks());
     } catch (err) {
       if (revision === this.revision) this.setData({ loadError: err.message });
     } finally {

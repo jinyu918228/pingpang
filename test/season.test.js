@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import { runInNewContext } from 'node:vm';
 import { createDatabasePool } from '../database.js';
 import { BEST_N_EVENTS, eventTiers, qpPlacements, qpForPlacement } from '../rules.js';
+import { awardSheet } from '../features/awards.js';
 
 // Exercise the server's rules without starting its network listener or opening
 // a database. The MySQL scenario below checks the actual queries and locks.
@@ -40,6 +41,21 @@ test('赛季边界使用北京时间，闰年末最后一毫秒仍属本年', as
   assert.equal(next.code, '2029-S1');
   assert.equal(old.ends_at.getTime() + 1, next.starts_at.getTime());
   assert.equal(old.best_n, 8);
+});
+
+test('手动颁分只列本级别设置的名次，T3 十六强 30 分与参与 15 分区分',async()=>{
+  const sheet=tier=>awardSheet({
+    transaction:run=>run({}),row:async()=>({id:1,club_id:1,tier,ended:1}),
+    rows:async()=>[],canOrganizeEvent:async()=>true,digest:s=>s,
+    fail:(_,message)=>{throw Error(message);}
+  },1);
+  await assert.rejects(sheet('T0'),/不能手动登记/);
+  for (const tier of ['T1','T2','T3','T4','T5']) {
+    const {options}=await sheet(tier);
+    assert.deepEqual(Object.fromEntries(options.map(o=>[o.code,o.points])),eventTiers[tier].qp);
+    assert.equal(options.find(o=>o.code==='top16')?.points,tier==='T3'?30:undefined);
+  }
+  assert.equal((await sheet('T3')).options.find(o=>o.code==='participant').points,15);
 });
 
 test('团体赛以实际出战队伍归属颁分，同队共享冠军，不同队不能并列冠军', async () => {
@@ -157,6 +173,9 @@ test('MySQL 8：北京时间跨年、旧赛补发、赛前拦截和并发冠军�
   await api('event/'+future+'/finish',{});
   const initial=await api('awards/'+future);
   assert.equal(initial.people.length,2);
+  assert.equal(initial.options.some(o=>o.code==='top16'),false);
+  await api(award,{player_id:1,placement:'top16'},400);
+  await api(award,{player_id:1,placement:'withdraw'},409);
   const race = await Promise.all([first,second].map(item => api(award,item,null)));
   assert.deepEqual(race.slice().sort(), [200,409]);
   const [winner, other] = race[0] === 200 ? [first,second] : [second,first];
@@ -180,4 +199,29 @@ test('MySQL 8：北京时间跨年、旧赛补发、赛前拦截和并发冠军�
   assert.deepEqual((await api('rankings')).qp, []);
   await api('rankings?season=missing', undefined, 404);
   assert.equal((await query("SELECT * FROM qp_awards WHERE placement='champion'")).length, 1);
+
+  // A legacy award with no played match must be removable but cannot be promoted.
+  await query(`INSERT INTO qp_awards(season_id,event_id,player_id,track,placement,points)
+    SELECT season_id,id,3,division,'participant',10 FROM events WHERE id=?`,[future]);
+  const invalid=await api('awards/'+future);
+  assert.ok(invalid.people.find(p=>p.id===3).withdrawOnly);
+  await api(award,{player_id:3,placement:'quarterfinal',version:invalid.version,reason:'改档'},409);
+  const undo={awards:invalid.people.map(p=>({player_id:p.id,placement:'withdraw'})),version:invalid.version};
+  await api(award,undo,400);
+  const revoke=await api(award,{...undo,reason:'核对原记录，本次误发'});
+  assert.equal(revoke.review,true);
+  assert.equal((await query('SELECT * FROM qp_awards')).length,3);
+  const withdrawalPath='awards/'+revoke.id+'/approve';
+  await api(withdrawalPath,{reply:'本人操作'},403);
+  await api(withdrawalPath,{reply:'复核通过'},200,reviewer);
+  await api(withdrawalPath,{reply:'重复提交'},409,reviewer);
+  assert.deepEqual((await api('rankings?season=' + (year - 1) + '-S1')).qp,[]);
+  assert.equal((await query("SELECT * FROM notices WHERE title='赛季名次已撤销'")).length,3);
+  const cleared=await api('awards/'+future);
+  assert.equal(cleared.people.length,2);
+  assert.notEqual(cleared.version,initial.version);
+  await api(award,{...first,version:initial.version},409);
+  const reissue=await api(award,{...first,version:cleared.version,reason:'补发须复核'});
+  assert.equal(reissue.review,true);
+  assert.equal((await query('SELECT * FROM qp_awards')).length,0);
 });

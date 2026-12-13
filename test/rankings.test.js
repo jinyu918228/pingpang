@@ -1,4 +1,6 @@
 import {test} from 'node:test';
+import {readFile} from 'node:fs/promises';
+import {runInNewContext} from 'node:vm';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
@@ -119,4 +121,34 @@ test('MySQL 8 榜单和档案：公开脱敏、T0仅本人、零变动计入、�
   assert.equal(own.official[0].after,1400);
   assert.ok(!/隐私练习|旧姓名|13900000000|睢宁县/.test(JSON.stringify(pub)));
   for (const k of ['practice','phone','real_name','city','province','role','admin','review_status','rd'])assert.ok(!(k in pub));
+  // Nine results across two divisions: the overall score excludes the lowest station once.
+  for(let n=1;n<=9;n++){
+    const track=n<=4?'进阶组 U1600':'精英公开组 Open';
+    const [{insertId}]=await pool.execute("INSERT INTO events(title,venue,starts_at,deadline,capacity,division,tier,season_id) VALUES('积分赛','球馆',NOW(3),NOW(3),8,?,'T1',?)",[track,board.season.id]);
+    await sql("INSERT INTO qp_awards(season_id,event_id,player_id,track,placement,points) VALUES(?,?,1,?,'participant',?)",[board.season.id,insertId,track,n]);
+  }
+  const overall=(await api('rankings?track=all')).qp[0];
+  assert.deepEqual([overall.seasonQp,overall.totalEvents,overall.eventsCounted],[44,9,8]);
+  assert.equal((await api('rankings?track=U1600')).qp[0].seasonQp,10);
+  assert.equal((await api('rankings?track=Open')).qp[0].seasonQp,35);
+  await sql("UPDATE players SET rating_floor=1650 WHERE id=1");
+  assert.equal((await api('me',true)).entryRating,1650);
+  assert.ok((await api('rankings?track=U1600')).qr.some(p=>p.id===1));
+  assert.ok(!(await api('rankings?track=U1900')).qr.some(p=>p.id===1));
+});
+
+test('排行榜显示本人水平分和报名核定分，切换为游客后清除本人信息',async()=>{
+  let page,me={id:1,review_status:'approved',rating:1250,entryRating:1470};
+  const res={qr:[],qp:[],seasons:[],season:{name:'测试赛季',best_n:8},totals:{qr:0,qp:0}};
+  const api=async path=>path==='me'?me:res;
+  runInNewContext(await readFile('wechat/pages/rankings/index.js','utf8'),{
+    Page(def){page=def;},require:key=>key.endsWith('/api')?api:{friendlyDivShort:{}},
+    wx:{getStorageSync:()=>null},clearTimeout
+  });
+  page.setData=(patch,cb)=>{Object.assign(page.data,patch);cb?.();};
+  await page.initialize();
+  assert.match(page.data.entryNote,/水平分 1250.*核定分 1470.*峰值/);
+  me=null;
+  await page.initialize();
+  assert.equal(page.data.entryNote,'');
 });

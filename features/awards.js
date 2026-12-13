@@ -1,11 +1,14 @@
-import { qpPlacements,qpForPlacement } from '../rules.js';
+import { eventTiers,qpPlacements } from '../rules.js';
 import { numberOf,publicName } from './public.js';
 
 // Bind the editing screen and the review to the same results and placements.
 async function version(db,id,rows,digest){
   const old=await rows(db,'SELECT player_id,placement,points FROM qp_awards WHERE event_id=? ORDER BY player_id',[id]);
   const matches=await rows(db,'SELECT id,status,games FROM matches WHERE event_id=? ORDER BY id',[id]);
-  return digest(JSON.stringify([old,matches]));
+  // An empty sheet after withdrawal must not validate an old first-publication form.
+  const [withdrawal]=await rows(db,"SELECT id FROM operations WHERE action='withdraw-qp' AND target=? ORDER BY id DESC LIMIT 1",[id]);
+  return {version:digest(JSON.stringify(withdrawal?[old,matches,withdrawal.id]:[old,matches])),
+    published:old.length>0 || Boolean(withdrawal)};
 }
 
 export async function awardSheet(ctx,id){
@@ -18,14 +21,18 @@ export async function awardSheet(ctx,id){
       WHERE e.id=? FOR SHARE`,[id]);
     if(!event||!await canOrganizeEvent(db,me,event.club_id,id))fail(403,'仅赛事管理员可操作');
     if(!event.ended||event.cancelled_at||event.fixed||event.by_team||event.tier==='T0')fail(409,'本场不能手动登记名次，请先核对赛制及结赛状态');
-    const people=await rows(db,`SELECT p.id,${publicName('p')} nickname,q.placement FROM players p
-      JOIN registrations r ON r.player_id=p.id AND r.event_id=?
-      LEFT JOIN qp_awards q ON q.event_id=r.event_id AND q.player_id=p.id
-      WHERE EXISTS(SELECT 1 FROM matches m WHERE m.event_id=r.event_id AND m.status='confirmed' AND p.id IN(m.a,m.b))
-      ORDER BY p.id`,[id]);
-    return {title:event.title,version:await version(db,id,rows,digest),
-      people:people.map(p=>({...p,number:numberOf(p.id)})),
-      options:qpPlacements.map(p=>({...p,points:qpForPlacement(event.tier,p.code)}))};
+    const people=await rows(db,`SELECT p.id,${publicName('p')} nickname,q.placement,q.points,
+      EXISTS(SELECT 1 FROM matches m WHERE m.event_id=r.event_id AND m.status='confirmed' AND p.id IN(m.a,m.b)) eligible
+      FROM (SELECT player_id FROM registrations WHERE event_id=? UNION SELECT player_id FROM qp_awards WHERE event_id=?) ids
+      JOIN players p ON p.id=ids.player_id
+      LEFT JOIN registrations r ON r.player_id=p.id AND r.event_id=?
+      LEFT JOIN qp_awards q ON q.event_id=? AND q.player_id=p.id
+      HAVING eligible OR q.placement IS NOT NULL ORDER BY p.id`,[id,id,id,id]);
+    const points=eventTiers[event.tier].qp;
+    return {title:event.title,...await version(db,id,rows,digest),
+      people:people.map(p=>({...p,number:numberOf(p.id),withdrawOnly:!p.eligible,
+        priorLabel:qpPlacements.find(o=>o.code===p.placement)?.label})),
+      options:qpPlacements.filter(p=>Object.hasOwn(points,p.code)).map(p=>({...p,points:points[p.code]}))};
   });
 }
 
@@ -37,27 +44,28 @@ export async function authorizeAwards(db,ctx){
   const existing=new Map(prior.map(p=>[p.player_id,p.placement]));
   const edited=[...changes].filter(([player,place])=>existing.get(player)!==place);
   if(!edited.length)return {ok:true,unchanged:true};
-  const current=await version(db,id,rows,digest);
-  if((prior.length||approved||data.version)&&data.version!==current)fail(409,'成绩已变化，请刷新并重新核对');
+  const {version:current,published}=await version(db,id,rows,digest);
+  if((published||approved||data.version)&&data.version!==current)fail(409,'成绩已变化，请刷新并重新核对');
   const awards=edited.map(([player_id,placement])=>({player_id,placement,before:existing.get(player_id)||null}));
   if(!approved){
     if(await row(db,"SELECT 1 FROM casework WHERE kind='award' AND object_id=? AND status='pending'",[id]))fail(409,'本场已有名次申请，待平台处理');
-    if(prior.length||changes.has(actor)){
+    if(published||changes.has(actor)){
       const reason=clean(data.reason,'名次复核说明',500);
       const [work]=await db.execute(`INSERT INTO casework(kind,author,object_id,detail,payload)
         VALUES ('award',?,?,?,?)`,[actor,id,reason,JSON.stringify({version:current,awards})]);
       return {ok:true,review:true,id:work.insertId,message:'名次已提交平台复核'};
     }
   }
-  await db.execute("INSERT INTO operations(actor,action,target,detail) VALUES (?,'award-qp',?,?)",
-    [actor,id,JSON.stringify({awards,approved})]);
+  const action=awards.some(p=>p.placement==='withdraw')?'withdraw-qp':'award-qp';
+  await db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',
+    [actor,action,id,JSON.stringify({awards,approved})]);
 }
 
 export async function awardCases({rows,pool,isPlatformAdmin,me}){
   const admin=isPlatformAdmin(me);
   const list=await rows(pool,`SELECT w.*,e.id event_id,e.title FROM casework w JOIN events e ON e.id=w.object_id
     WHERE w.kind='award' AND (w.author=? OR ?)`,[me.id,admin]);
-  const name=code=>qpPlacements.find(x=>x.code===code)?.label||'无';
+  const name=code=>code==='withdraw'?'撤销名次及本场赛季分':qpPlacements.find(x=>x.code===code)?.label||'无';
   return list.map(w=>({...w,canAct:admin&&w.author!==me.id&&w.status==='pending'&&!w.payload.awards.some(p=>p.player_id===me.id),
     changes:w.payload.awards.map(p=>numberOf(p.player_id)+' '+name(p.before)+' → '+name(p.placement)).join('、')}));
 }

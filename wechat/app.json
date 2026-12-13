@@ -12,7 +12,8 @@
     "pages/awards/index",
     "pages/manage/index",
     "pages/player/index",
-    "pages/identity/index"
+    "pages/identity/index",
+    "pages/privacy/index"
   ],
   "usingComponents": { "public-photo": "/components/photo/index" },
   "window": {

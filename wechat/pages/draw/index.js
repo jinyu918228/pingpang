@@ -48,6 +48,7 @@ function decorate(page) {
   page.enrolled=!!my;
   page.signed=Boolean(my&&my.checked);
   page.start=shortWhen(page.event.starts_at);
+  page.early=Date.parse(page.event.starts_at)>Date.now();
   page.mode=page.config?options.mode.find(t=>t[0]===page.config.mode)[1]:'尚未配置';
   page.canEdit=!page.cancelled&&!page.ended&&!page.wave&&page.manager;
   page.canCheck=!page.cancelled&&!page.ended&&page.phase==='open';

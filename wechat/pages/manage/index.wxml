@@ -10,6 +10,9 @@
       <view class="field-label">{{item.label}}</view>
       <input class="control" data-index="{{index}}" bindinput="input" type="{{item.kind}}" value="{{item.value}}" maxlength="240"/>
     </view>
+    <picker wx:if="{{form.info.identity}}" range="{{['保留原登记性别','男','女']}}" value="{{form.genderIndex||0}}" bindchange="gender">
+      <view class="control">{{form.genderIndex===1?'男':form.genderIndex===2?'女':'保留原登记性别'}} ›</view>
+    </picker>
     <button wx:if="{{form.action==='edit'}}" class="plain" bindtap="pictures">{{form.cover?'已选封面，重新选择':'修改封面'}}</button>
     <button wx:if="{{form.action==='certify'||form.action==='appeal'}}" class="plain" bindtap="pictures">上传证明 {{form.files.length}} / {{form.proofCount}} {{form.action==='appeal'?'（选填）':''}}</button>
     <view class="ops"><button bindtap="submit" loading="{{busy}}" disabled="{{busy}}">确认{{form.title}}</button><button class="plain" bindtap="cancel" disabled="{{busy}}">取消</button></view>

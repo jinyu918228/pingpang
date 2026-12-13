@@ -32,7 +32,7 @@ Page({
     scopes:[{key:'national',label:'全国'},{key:'province',label:'省'},{key:'city',label:'市'},
       {key:'district',label:'区县'},{key:'club',label:'主战俱乐部'}],
     scope:'national',region:[],title:'全国',needRegion:false,keyword:'',seasons:[],seasonName:'',
-    list:[],count:0,ownSummary:null,loading:true,loaded:false,loadError:''
+    list:[],count:0,ownSummary:null,entryNote:'',bestN:8,loading:true,loaded:false,loadError:''
   },
   onShow(){theme.apply(this);this.initialize();},
   onHide(){clearTimeout(this.searchTimer);this.revision=(this.revision||0)+1;},
@@ -54,7 +54,10 @@ Page({
       this.custom=!!saved.custom;
       let scope=saved.scope||(region.length?'district':'national');
       if(!region.length&&scope!=='national'&&scope!=='club') scope='national';
-      this.setData({needRegion:!!this.me.id&&!this.home.length,region,scope});
+      const entryNote=me && me.review_status==='approved' && me.entryRating!=null
+        ? '我的水平分 '+me.rating+' · 报名核定分 '+me.entryRating+
+          (me.entryRating>me.rating?'（受近一年峰值或保底分影响）':'') : '';
+      this.setData({entryNote,needRegion:!!this.me.id&&!this.home.length,region,scope});
       await this.load();
     }catch(e){if(rev===this.revision)this.setData({loadError:e.message,loading:false});}
   },
@@ -83,6 +86,7 @@ Page({
     const {scope,region,rankTrack,keyword}=this.data;
     const title={national:'全国',club:this.me.club_name||'主战俱乐部',province:region[0],city:region[1],district:region[2]}[scope];
     this.setData({title,loading:true,loadError:'',...(append?{}:{list:[],loaded:false,ownSummary:null})});
+    if(!append) this.boards=null;
     const page=append?this.page+1:1;
     const params={scope,province:region[0],city:region[1],district:region[2],club_id:this.me.club_id,
       track:rankTrack,q:keyword.trim(),season:this.season,page};
@@ -93,7 +97,7 @@ Page({
       this.page=page;
       if(append){res.qr=this.boards.qr.concat(res.qr);res.qp=this.boards.qp.concat(res.qp);}
       this.boards=res;
-      this.setData({seasonName:res.season.name,seasons:res.seasons,seasonIndex:Math.max(0,res.seasons.findIndex(s=>s.code===res.season.code))});
+      this.setData({bestN:res.season.best_n || 8,seasonName:res.season.name,seasons:res.seasons,seasonIndex:Math.max(0,res.seasons.findIndex(s=>s.code===res.season.code))});
       this.render();
     }catch(e){if(rev===this.revision)this.setData({loadError:e.message});}
     finally{if(rev===this.revision)this.setData({loading:false});}

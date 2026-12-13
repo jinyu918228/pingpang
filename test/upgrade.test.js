@@ -178,6 +178,8 @@ for (const verifyUpgrade of [false,true]) test(verifyUpgrade
   created = true;
   url.pathname = '/' + schema;
   const env = { ...process.env, DATABASE_URL:url.href, NODE_ENV:'production', HOST:'127.0.0.1',
+    WECHAT_APPID:'',WECHAT_SECRET:'',WECHAT_TRUST_CLOUD_IDENTITY:'false',
+    DEV_WECHAT_LOGIN:'true',COOKIE_SECURE:'false', // Production must ignore a stale local development switch.
     PINGPANG_VERIFY_UPGRADE:verifyUpgrade ? '1' : '0' };
   pool = createDatabasePool(env);
   const query = async (sql,args=[]) => (await pool.execute(sql,args))[0];
@@ -280,6 +282,11 @@ for (const verifyUpgrade of [false,true]) test(verifyUpgrade
     assert.match(await request('/'),/请在微信小程序/);
     for (const file of ['/app.js','/style.css']) await request(file,null,404);
     for (const path of ['/api/register','/api/login']) await request(path,null,403,'POST');
+    const auth = await fetch('http://127.0.0.1:' + env.PORT + '/api/auth/wechat',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dev_openid:'isolated-test'}),
+    });
+    assert.equal(auth.status,400);
+    assert.equal((await request('/api/meta')).version,JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version);
     const owner = await request('/api/me',1);
     assert.equal(owner.number,'QT-00000001');
     assert.equal(owner.isPlatformAdmin,true);

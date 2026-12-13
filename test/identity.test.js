@@ -73,6 +73,18 @@ test('MySQL 8 微信核验和原电脑账号关联', {skip:!database,timeout:600
   await sql("INSERT INTO registrations(event_id,player_id) VALUES (?,?)",[event,old]);
   const session=randomBytes(32).toString('hex');
   await sql('INSERT INTO sessions VALUES(SHA2(?,256),?,DATE_ADD(NOW(),INTERVAL 1 DAY))',[session,old]);
+  await t.test('只允许同一微信续期，切换身份不能借续期自动建号',async()=>{
+    const old=await signIn('renew-test');
+    await sql("UPDATE sessions SET expires_at=NOW()-INTERVAL 1 DAY WHERE player_id=?",[old.id]);
+    await api('events?view=current',old,undefined,401);
+    const another={...old,openid:'different-test'};
+    await api('auth/wechat',another,{resumePlayer:old.id},401);
+    assert.equal(await one("SELECT id FROM players WHERE wechat_openid='different-test'"),undefined);
+    const same=await api('auth/wechat',old,{resumePlayer:old.id});
+    assert.equal(same.playerId,old.id);
+    await sql('DELETE FROM sessions WHERE player_id=?',[old.id]);
+    assert.equal((await api('auth/wechat',old,{resumePlayer:old.id})).playerId,old.id);
+  });
   await t.test('生产环境关闭电脑登录，必须核对当前本人微信及邮箱密码',async()=>{
     await api('login',null,original,403);
     const fresh=await signIn('fresh');

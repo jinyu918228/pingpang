@@ -62,7 +62,14 @@ test('MySQL 8 单打全流程：签到锁定、伤退、晋级、并发结算、
   let page=await api();
   await assert.rejects(api('advance',{rev:page.rev}),/全部对局/);
   const g=page.games.find(m=>m.a===8||m.b===8);
-  await api('judge',{table:g.table_no,matchId:g.match,playerId:8,reason:'测试伤退',partial:[[11,7],[3,5]],rev:page.rev});
+  const ruling={table:g.table_no,matchId:g.match,playerId:8,reason:'测试伤退'};
+  await sql('UPDATE events SET starts_at=DATE_ADD(NOW(3),INTERVAL 1 HOUR) WHERE id=1');
+  await assert.rejects(api('judge',{...ruling,rev:(await api()).rev}),/尚未开赛/);
+  await sql('UPDATE events SET starts_at=NOW(3) WHERE id=1');
+  page=await api();
+  await assert.rejects(api('judge',{...ruling,partial:[[11,5],[11,7]],rev:page.rev}),/已有完整胜负/);
+  await assert.rejects(api('judge',{...ruling,partial:[[2,3],[11,7]],rev:page.rev}),/最后一局/);
+  await api('judge',{...ruling,partial:[[11,7],[3,5]],rev:page.rev});
   const publicView=await api('',{},1);
   assert.ok(!JSON.stringify(publicView).includes('测试伤退'));
   for(let i=0;i<10;i++){

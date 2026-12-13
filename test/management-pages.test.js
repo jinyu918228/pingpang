@@ -3,6 +3,7 @@ import {test} from 'node:test';
 import {readFileSync, readdirSync} from 'node:fs';
 import {posix} from 'node:path';
 import {runInNewContext} from 'node:vm';
+import {clubDirectory} from '../features/directory.js';
 
 const root = new URL('../wechat/', import.meta.url);
 const read = path => readFileSync(new URL(path, root), 'utf8');
@@ -35,7 +36,29 @@ function app(fixtures = {}) {
     calls.push(plain({path,data}));
     const key = path.split('?')[0];
     if (fixtures[key] instanceof Error) throw fixtures[key];
+    if (key==='reviews/search') return structuredClone(fixtures[key]);
     if (data) return {};
+    if(path.startsWith('clubs?view=directory')||path.startsWith('club-requests?view=')){
+      const params=new URLSearchParams(path.split('?')[1]);
+      const offset=(Number(params.get('page'))-1)*30;
+      const requests=fixtures['club-requests']||[];
+      if(key==='clubs'){
+        const {items,applications}=clubDirectory(fixtures.clubs,fixtures.me,requests,params);
+        return {items:items.slice(offset,offset+30),total:items.length,more:offset+30<items.length,applications};
+      }
+      const history=requests.filter(r=>r.status!=='pending'&&r.mine);
+      return {items:history.slice(offset,offset+30),pending:requests.filter(r=>r.status==='pending'||r.canReview),more:offset+30<history.length};
+    }
+    if (key==='matches' && Array.isArray(fixtures.matches)) {
+      const params=new URLSearchParams(path.split('?')[1]);
+      const pending=fixtures.matches.filter(m=>m.status!=='confirmed' && m.actions.length);
+      const records=fixtures.matches.filter(m=>m.status==='confirmed' && [m.a,m.b].includes(fixtures.me.id));
+      const done=fixtures.matches.filter(m=>m.status==='confirmed' && m.actions.includes('correct'));
+      const corrections=params.get('view')==='corrections', size=corrections?40:15;
+      const offset=(Number(params.get('page'))-1)*size;
+      const list=corrections?done:records;
+      return structuredClone({items:list.slice(offset,offset+size),more:offset+size<list.length,pending});
+    }
     assert.ok(Object.hasOwn(fixtures,key),'缺少模拟数据 '+key);
     return structuredClone(fixtures[key]);
   };
@@ -84,6 +107,25 @@ test('手动赛名次预览同时提交冠亚军与成绩版本，确认前不�
   await p.submit();
   assert.deepEqual(calls[1],{path:'events/41/award-qp',data:{version:'v41',reason:'裁判记录已核对',
     awards:[{player_id:1,placement:'runner_up'},{player_id:2,placement:'champion'}]}});
+});
+
+test('撤销误发名次先核对旧档位和说明，缺有效赛果只可撤销',async()=>{
+  const {page,calls,wx}=app({'awards/42':{version:'v42',title:'手动赛复核',
+    people:[{id:3,nickname:'丙',number:'QT-00000003',placement:'top16',points:30,priorLabel:'十六强',withdrawOnly:true}],
+    options:[{code:'champion',label:'冠军',points:250}]}});
+  const p=page('awards');
+  p.id=42;
+  await p.load();
+  assert.deepEqual(plain(p.data.people[0].labels),['撤销名次及本场赛季分','十六强 · 30 分']);
+  p.pick(event({index:0},'0'));
+  await p.submit();
+  assert.match(p.data.error,/撤销原因/);
+  assert.equal(calls.length,1);
+  p.note(event({},'误发给缺席者'));
+  wx.showModal=async opts=>({confirm:opts.content.includes('十六强 · 30 分 → 撤销名次')});
+  await p.submit();
+  assert.deepEqual(calls[1],{path:'events/42/award-qp',data:{version:'v42',reason:'误发给缺席者',
+    awards:[{player_id:3,placement:'withdraw'}]}});
 });
 
 test('小程序导航、图标、页面注册与实际文件一致',()=>{
@@ -227,6 +269,49 @@ test('本馆负责人、受托管理员、平台管理操作区分，退回申�
   }
 });
 
+test('入驻待审只展示本人的申请，主战锁到期时间按北京时间显示，撤回只针对指定申请',async()=>{
+  const create={id:91,kind:'create',name:'东馆',status:'pending',mine:true,details:{province:'浙江省',city:'杭州市',district:'测试区'}};
+  const client=app({...clubData,me:{...player,team_lock_until:'2099-05-31T20:00:00Z'},
+    'club-requests':[create,{...create,id:92,mine:false},{...create,id:93,status:'approved'}]});
+  const page=client.page('clubs');
+  await page.refresh();
+  assert.equal(page.data.lockUntil,'2099-06-01 04:00');
+  assert.deepEqual(plain(page.data.applications),[{id:91,name:'东馆',region:'浙江省 · 杭州市 · 测试区'}]);
+  await page.cancelApplication(event({id:91}));
+  assert.deepEqual(client.calls.filter(c=>c.data),[{path:'club-requests/91/cancel',data:{}}]);
+});
+
+test('复核通过完整编号区分同名，禁止已计分者重新校准，普通用户只看本人脱敏资料',async()=>{
+  const owner={nickname:'本地球友',number:'QT-00000852',id:852,city:'杭州市',duties:'负责人',has_played:true};
+  const choices=[{...owner,number:'QT-00000093',id:93,duties:'球友'},owner];
+  const client=app({...profile,...clubData,me:{...player,isPlatformAdmin:true},'reviews/search':choices,
+    reviews:[{...owner,real_name:'复核测试',review_reason:'请核对资料'}]});
+  const page=client.page('profile');
+  await page.refresh();
+  page.openFlagEditor();
+  page.change(event({index:0},'本地球友'));
+  await page.submitEditor();
+  assert.equal(page.data.editor.candidates.length,2);
+  page.chooseReviewPlayer(event({index:1}));
+  assert.match(page.data.editor.summary.join(' '),/负责人.*已有正式计分/);
+  await page.submitEditor();
+  assert.match(page.data.error,/请填写复核原因/);
+  page.change(event({index:0},'请核对资料'));
+  await page.submitEditor();
+  assert.deepEqual(client.calls.find(c=>c.path==='reviews/flag'),{path:'reviews/flag',data:{number:owner.number,reason:'请核对资料'}});
+  page.openReviewEditor(event({id:owner.id,action:'approve'}));
+  assert.equal(page.data.editor.fields.length,0);
+  assert.match(page.data.editor.summary.join(' '),/请核对资料/);
+  const self=app({...profile,me:{...player,gender:'F'}});
+  const p=self.page('profile');
+  await p.refresh();
+  self.wx.showModal=({content})=>{
+    assert.match(content,/138\*\*\*\*0009\n女/);
+    assert.equal(content.includes(player.phone),false);
+  };
+  p.privateDetails();
+});
+
 test('消息只标记到当前最新一条，回到对应赛事，成绩申诉使用对局编号',async()=>{
   const client=app({me:player,'community/notices':[{id:55,event_id:4,created_at:player.created_at},{id:41,created_at:player.created_at}]});
   const p=client.page('manage');
@@ -294,8 +379,48 @@ test('临时记分人仅看到有操作权的任务，分页、搜索和退回�
   assert.deepEqual(client.calls.find(c=>c.data),{path:'matches/42/return-score',data:{expected:4}});
   p.taskSearch(event({},''));
   p.taskToggle(event({key:'done'}));
+  await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(plain(p.data.scoreRows.map(m=>m.id)),[44]);
   assert.equal(p.data.records.length,0);
+});
+
+test('记分待办可按场次搜索再筛选待录分、待确认，保留待复核裁定',async()=>{
+  const game={event_id:2,event_title:'周赛',a:1,b:2,a_name:'甲',b_name:'乙'};
+  const matches=[{...game,id:10,status:'scheduled',actions:['report']},
+    {...game,id:11,status:'reported',actions:['confirm']},
+    {...game,id:12,status:'disputed',actions:['approve-exit']},
+    {...game,id:13,event_title:'月赛',status:'scheduled',actions:['report']}];
+  const p=app({...profile,matches}).page('profile');
+  await p.refresh();
+  p.taskSearch(event({},'周赛'));
+  for (const [key,expected] of [['scheduled',[10]],['reported',[11,12]],['pending',[10,11,12]]]) {
+    p.taskToggle(event({key}));
+    assert.deepEqual(plain(p.data.scoreRows.map(m=>m.id)),expected);
+    assert.equal(p.data.todoCount,4);
+  }
+});
+
+test('手动赛伤退录入与复核展示退出人、真实局分、原因和记录版本',async()=>{
+  const game={event_id:2,event_title:'周赛',id:30,a:1,b:2,a_name:'甲',b_name:'乙',status:'scheduled',actions:['manual-exit'],revision:0};
+  const client=app({...profile,matches:[game]}), p=client.page('profile');
+  await p.refresh();
+  p.editScore(event({id:30,action:'manual-exit'}));
+  p.pickExit(event({index:0},'1'));
+  p.pickExit(event({index:1},'1'));
+  p.change(event({index:3},'中途退出'));
+  await p.submitEditor();
+  assert.match(p.data.error,/实际局分/);
+  p.change(event({index:2},'11:8 3：5'));
+  await p.submitEditor();
+  const data={player:2,kind:'retired',partial:[[11,8],[3,5]],reason:'中途退出',expected:0};
+  assert.deepEqual(client.calls.find(c=>c.data),{path:'matches/30/manual-exit',data});
+  const review=app({...profile,matches:[{...game,status:'disputed',actions:['approve-exit'],revision:1,manual_exit:data}]});
+  const q=review.page('profile');
+  await q.refresh();
+  q.editScore(event({id:30,action:'approve-exit'}));
+  assert.match(q.data.editor.summary.join(' '),/11:8  3:5.*QT-00000002.*中途退出/);
+  await q.submitEditor();
+  assert.deepEqual(review.calls.find(c=>c.data),{path:'matches/30/approve-exit',data:{expected:1}});
 });
 
 test('记分时先检查比分是否完整，只提交实际录入的局及对应版本',async()=>{
@@ -346,4 +471,70 @@ test('北京时间年末与元旦的发赛录入、列表展示和编辑回填�
     assert.equal(instant(Object.fromEntries(fields.map(f=>[f.key,f.value])),'start'),iso);
   }
   assert.match(shortWhen('2026-12-31T16:00:00.000Z'),/^1月1日 .*五.*00:00$/);
+});
+
+
+test('个人首页只读待办和首屏战绩，200 条历史按需读取至末页，切换账号后清空',async()=>{
+  const matches=Array.from({length:201},(_,i)=>({event_id:2,id:i+1,a:player.id,b:8,a_name:'甲',b_name:'乙',
+    games:[[11,2],[11,9]],status:'confirmed',actions:[]}));
+  const data={...profile,me:{...player,cardSummary:profile['me/card']},matches};
+  const client=app(data),p=client.page('profile');
+  await p.refresh();
+  assert.equal(p.data.records.length,15);
+  assert.equal(p.data.hasMoreRecords,true);
+  assert.ok(client.calls.every(c=>!['matches','me/card'].includes(c.path)));
+  assert.ok(client.calls.some(c=>c.path==='matches?view=profile&page=1'));
+  for(let i=0;i<13;i++)await Promise.all([p.moreRecords(),p.moreRecords()]);
+  assert.equal(p.data.records.length,201);
+  assert.equal(p.data.records.at(-1).id,201);
+  assert.equal(p.data.hasMoreRecords,false);
+  assert.equal(client.calls.filter(c=>c.path.startsWith('matches?view=records')).length,13);
+  data.me={...data.me,id:99};
+  await p.refresh();
+  assert.equal(p.data.records.length,0);
+});
+
+test('俱乐部列表先按本馆和会员身份排好序再翻页，跨页搜索和待审入驻互不影响',async()=>{
+  const clubs=Array.from({length:65},(_,i)=>({id:i+1,name:'球馆'+(i+1),rank:i+1,org_type:'club'}));
+  const requests=[{id:66,kind:'create',mine:true,status:'pending',name:'筹备中',details:{district:'城东'}}];
+  const client=app({me:{...player,clubAdminIds:[65],memberClubIds:[64]},clubs,'club-requests':requests});
+  const p=client.page('clubs');
+  await p.refresh();
+  assert.equal(p.data.clubs.length,30);
+  assert.deepEqual(plain(p.data.clubs.slice(0,2).map(c=>c.id)),[65,64]);
+  await p.moreClubs();await p.moreClubs();
+  assert.equal(p.data.clubs.length,65);
+  assert.equal(p.data.hasMore,false);
+  p.setData({query:'球馆63'});
+  await p.refresh();
+  assert.deepEqual(plain(p.data.visibleClubs.map(c=>c.id)),[63]);
+  await p.switchFilter(event({filter:'mine'}));
+  assert.equal(p.data.visibleClubs.length,0);
+  assert.equal(p.data.applications[0].name,'筹备中');
+});
+
+test('历史申请分批加载不截断待审核和待撤回任务',async()=>{
+  const history=Array.from({length:65},(_,i)=>({id:i+1,status:'approved',mine:true}));
+  const pending=[{id:71,status:'pending',mine:true},{id:72,status:'pending',canReview:true}];
+  const p=app({...profile,'club-requests':history.concat(pending)}).page('profile');
+  await p.refresh();
+  assert.equal(p.data.outbox.length,31);
+  assert.equal(p.data.inbox[0].id,72);
+  await p.moreRequests();await p.moreRequests();
+  assert.equal(p.data.outbox.length,66);
+  assert.equal(p.data.hasMoreRequests,false);
+  p.decideRequest(event({id:71,action:'cancel'}));
+  assert.equal(p.data.editor.path,'club-requests/71/cancel');
+});
+
+test('退出时重建小程序页面，清空所有待跳转的赛事和发赛信息',async()=>{
+  const client=app(profile),p=client.page('profile');
+  await p.refresh();
+  client.storage.set('publish-club-id',3);
+  client.storage.set('draw-focus-event',6);
+  client.wx.reLaunch=({url})=>client.navigation.push(url);
+  await p.logout();
+  assert.equal(p.data.me,null);
+  assert.equal(client.storage.size,0);
+  assert.deepEqual(client.navigation,['/pages/profile/index']);
 });

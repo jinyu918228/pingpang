@@ -163,6 +163,19 @@ async function eventInfo(db,id) {
     LEFT JOIN event_control c ON c.event_id=e.id WHERE e.id=? AND e.format='team' FOR UPDATE`,[id]);
 }
 
+// The caller holds the event lock. Apply the same expiry rules on a manual
+// cutoff as on a natural deadline, including roster cleanup and notifications.
+export async function settleTeamDeadline(db,id,now) {
+  const event=await eventInfo(db,id);
+  if (!event) {
+    const {n}=await one(db,'SELECT COUNT(DISTINCT club_id) n FROM registrations WHERE event_id=?',[id]);
+    return n;
+  }
+  const squads=await loadTeams(db,id);
+  await advance(db,event,squads,now);
+  return squads.filter(s=>s.state==='confirmed').length;
+}
+
 // Optional periodic sweep. Accessing the event also runs the exact same check,
 // including after a cloud container restarts.
 export async function sweepTeamTimers(pool, transaction) {
@@ -240,7 +253,7 @@ export async function lockTeamAppearance(db, match) {
 }
 
 async function managedClubs(db,ctx) {
-  if (!ctx.me) return [];
+  if (!ctx.me || ctx.me.review_status!=='approved') return [];
   return result(db,`SELECT c.id,c.name FROM clubs c WHERE (c.suspended_until IS NULL OR c.suspended_until<=NOW())
     AND (?=1 OR c.owner_id=? OR EXISTS (SELECT 1 FROM club_admins a WHERE a.club_id=c.id AND a.player_id=?))
     ORDER BY c.id FOR SHARE`,[Number(ctx.isPlatformAdmin(ctx.me)),ctx.me.id,ctx.me.id]);
@@ -372,7 +385,7 @@ async function updateInvitation(db,event,squad,action,ctx) {
     const elig = checkDivisionEligibility(event.division,player,grad.get(id) ?? []);
     demand(elig.eligible,elig.reason);
     await db.execute(`INSERT INTO registrations(event_id,player_id,club_id,waiver_agreed,entry_rating) VALUES (?,?,?,?,?)`,
-      [event.id,id,squad.club_id,Boolean(data.waiver_agreed),elig.entryRating]);
+      [event.id,id,squad.club_id,data.waiver_agreed===true,elig.entryRating]);
     await db.execute("UPDATE team_invitations SET status='accepted',entry_rating=? WHERE squad_id=? AND player_id=?",
       [elig.entryRating,squad.id,id]);
     await notify(db,squad,'球员已确认，请查看队伍名单',squad.leader_id);

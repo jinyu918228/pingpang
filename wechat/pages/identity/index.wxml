@@ -10,10 +10,15 @@
     <view class="sub-text note">使用刚才的微信重新登录即可查看原账号。</view>
     <button bindtap="enter" disabled="{{busy}}">重新微信登录</button>
   </view>
-  <button wx:elif="{{!ready}}" bindtap="load">重新登录微信</button>
+  <view wx:elif="{{!ready}}" class="card">
+    <view>请先用本人的微信登录，再核验原账号。</view>
+    <navigator class="sub-text note" url="/pages/privacy/index">资料使用说明 ›</navigator>
+    <button bindtap="login">微信登录后继续</button>
+  </view>
   <view wx:elif="{{eligible}}" class="card">
     <view class="heading">核验原账号</view>
     <view class="sub-text note">当前微信临时编号 {{number}}。只有未登记、没有业务记录的微信账号可以关联。</view>
+    <view class="sub-text">原注册邮箱和密码用于核验账号归属。</view>
     <form bindsubmit="submit">
       <view class="label">原注册邮箱</view>
       <input class="control" name="email" maxlength="254" placeholder="输入电脑端注册邮箱" disabled="{{busy}}"/>

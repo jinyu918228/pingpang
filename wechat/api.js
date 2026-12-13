@@ -2,9 +2,21 @@ const { apiBase, cloudEnv, cloudService } = require('./config');
 
 const AUTH_PATHS = ['login', 'register', 'auth/wechat'];
 
+const sessionKey = cloudEnv ? 'clubSession:' + cloudEnv + ':' + cloudService : 'clubSession';
+const ownerKey=sessionKey+':owner';
+function clearSession(){
+  wx.removeStorageSync(sessionKey);
+  wx.removeStorageSync(ownerKey);
+}
+
 let refreshing;
+let accountRevision = 0;
 async function request(path, data, renewed=false) {
-  const sessionKey = cloudEnv ? 'clubSession:' + cloudEnv + ':' + cloudService : 'clubSession';
+  if (refreshing && !AUTH_PATHS.includes(path) && path!=='logout') {
+    await refreshing;
+    if (data!==undefined) throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
+  }
+  const revision=accountRevision;
   const session = wx.getStorageSync(sessionKey);
   const method = data === undefined ? 'GET' : 'POST';
   const header = { 'content-type': 'application/json' };
@@ -31,21 +43,45 @@ async function request(path, data, renewed=false) {
   }
   // Renew only a session that was already present. Never repeat a write
   // implicitly, especially after changing the signed-in WeChat account.
-  if(cloudEnv && session && !renewed && !AUTH_PATHS.includes(path) && path!=='logout' &&
-      (response.statusCode===401 || (path==='me' && response.statusCode===200 && !response.data))) {
-    if(wx.getStorageSync(sessionKey)===session) {
-      if(!refreshing)refreshing=request.wechatLogin().finally(()=>{refreshing=null;});
+  const expired=response.statusCode===401 || (path==='me' && response.statusCode===200 && !response.data);
+  if (session && expired && !AUTH_PATHS.includes(path) && path!=='logout' && path!=='identity/link') {
+    if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
+    if (wx.getStorageSync(sessionKey)===session) {
+      if (renewed || (!cloudEnv && !wx.login)) {
+        clearSession();
+        throw Error('登录已过期，请重新登录');
+      }
+      if (!refreshing) {
+        const resumePlayer=wx.getStorageSync(ownerKey)||0;
+        refreshing=request.wechatLogin({resumePlayer}).catch(err=>{
+          if (wx.getStorageSync(sessionKey)===session) clearSession();
+          throw err;
+        }).finally(()=>{refreshing=null;});
+      }
       await refreshing;
     }
-    if(method==='GET')return request(path,undefined,true);
+    if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
+    if (method==='GET' && !renewed && wx.getStorageSync(sessionKey)) return request(path,undefined,true);
     throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
+  }
+  if (path==='logout' && (expired || response.statusCode===200)) {
+    accountRevision++;
+    clearSession();
+    return {ok:true};
   }
   if (response.statusCode < 200 || response.statusCode >= 300) {
     throw new Error((response.data && response.data.error) || '请求失败，请刷新重试');
   }
   if (AUTH_PATHS.includes(path)) {
+    if (revision!==accountRevision) throw Error('登录状态已改变，请重新登录');
     const token = response.data && response.data.sessionToken;
+    const playerId=response.data && response.data.playerId;
+    if (data?.resumePlayer!=null) {
+      if (!playerId || (data.resumePlayer && playerId!==data.resumePlayer)) throw Error('账号已变化，请重新微信登录');
+    } else accountRevision++;
     if (token && /^[a-f0-9]{64}$/.test(token)) {
+      if (playerId) wx.setStorageSync(ownerKey,playerId);
+      else wx.removeStorageSync(ownerKey);
       wx.setStorageSync(sessionKey, token);
       const safe = { ...response.data };
       delete safe.sessionToken;
@@ -59,12 +95,15 @@ async function request(path, data, renewed=false) {
     const cookie = cookies.join('; ').match(/(?:^|[;,]\s*)club_session=([a-f0-9]{64})/);
     if (cookie) wx.setStorageSync(sessionKey, 'club_session=' + cookie[1]);
   }
-  if (path === 'logout') wx.removeStorageSync(sessionKey);
+
+  if(revision!==accountRevision && !AUTH_PATHS.includes(path)) throw Error('账号已切换，请重新加载');
+  if(path==='me' && response.data?.id && session===wx.getStorageSync(sessionKey)) wx.setStorageSync(ownerKey,response.data.id);
   return response.data;
 }
 
 request.wechatLogin = async function wechatLogin(extra = {}) {
   if (cloudEnv) return request('auth/wechat', extra);
+  const revision=accountRevision;
   const code = await new Promise((resolve, reject) => {
     if (!wx.login) return reject(new Error('当前环境不支持微信登录'));
     wx.login({
@@ -77,6 +116,7 @@ request.wechatLogin = async function wechatLogin(extra = {}) {
       },
     });
   });
+  if(revision!==accountRevision) throw Error('账号已切换，请重新加载');
   return request('auth/wechat', { code, ...extra });
 };
 

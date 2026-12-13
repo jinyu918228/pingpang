@@ -2,7 +2,7 @@ const api = require('../../api');
 const theme = require('../../theme');
 const { eventPromotion } = require('../../config');
 const {
-  scoreEditor, readScores, labels,
+  scoreEditor, readScores, readExit, labels,
   friendlyTierMap,
   friendlyDivShort,
   decorateMatch,
@@ -23,12 +23,24 @@ const feeField = value => field('fee_yuan', '赛务费（元，免费填 0）', 
 const playerOption = p => ({...p,nickname:p.nickname+' · QT-'+String(p.id).padStart(8,'0')});
 const bib = (eventId,id)=>eventId+'-'+String(id).padStart(3,'0');
 const withBib = (m, me) => decorateMatch({...m,aBib:bib(m.event_id,m.a),bBib:bib(m.event_id,m.b)},me);
-const historyPage = 12;
 const matchPage = 30;
 const paymentText = {paid:'已收款',refunded:'已退费',unpaid:'待收款'};
 const roles=[['publisher','发布人'],['lead','当班负责人'],['backup','替班人'],['desk','前台核对']];
 const wxCall = (fn,args) => new Promise((resolve,reject)=>fn({...args,success:resolve,fail:reject}));
+function publishWarning(fields, changed, value) {
+  const selected = key => {
+    const field = fields.find(f => f.key === key);
+    return field.options.find(o => o.id === (changed === key ? value : field.value));
+  };
+  const host = selected('club_id'), tier = selected('tier');
+  if (!host || !tier) return '';
+  if (host.starLevel < tier.minStar) return '当前主办馆为 ' + host.starLevel + ' 星，请选择符合星级的比赛规格。';
+  if (tier.minStar >= 3 && !host.verified) return '本规格须由已通过官方认证的主办馆发布。';
+  return '';
+}
+
 const edits = {
+  close:['close','提前截止报名'], 'start-now':['start-now','确认提前开赛'], absent:['absent','确认缺席并移出名单'],
   change:['change','变更赛事安排'], reopen:['reopen','重开报名'], 'cancel-event':['cancel','取消赛事'],
   finish:['finish','结束赛事'], reconfirm:['confirm','确认继续参赛'], decline:['leave','无责退出'],
 };
@@ -44,7 +56,7 @@ Page({
   data: {
     eventPromotion,
     largeFont: false,
-    seasonName: '2026 春夏赛季',
+    seasonName: '',
     me: null,
     filters: [
       { key: 'all', label: '全部' },
@@ -107,7 +119,6 @@ Page({
     if (wx.getStorageSync('my-events')) {
       wx.removeStorageSync('my-events');
       this.invitedId=null;
-      this.historyLimit=historyPage;
       this.openPairings(null);
       this.setData({filter:'joined',search:'',showHistory:true,expandedEvent:null,editor:null});
     }
@@ -162,13 +173,18 @@ Page({
 
   switchFilter(e) {
     const filter = e.currentTarget.dataset.filter;
-    this.historyLimit=historyPage;
-    this.setData({ filter }, () => this.applyFilter());
+    this.setData({filter});
+    return this.filterLists();
   },
 
   searchEvents(e) {
-    this.historyLimit=historyPage;
-    this.setData({ search: e.detail.value }, () => this.applyFilter());
+    this.setData({search:e.detail.value});
+    return this.filterLists();
+  },
+
+  filterLists(){
+    this.applyFilter();
+    if(this.data.showHistory)return this.refresh({historyOnly:true});
   },
 
   applyFilter(keepHistory=false) {
@@ -188,8 +204,7 @@ Page({
     const patch={visibleEvents};
     if (!keepHistory) {
       const history=this.data.showHistory ? (this.allHistory || []).filter(includes) : [];
-      patch.history=history.slice(0,this.historyLimit || historyPage);
-      patch.historyMore=patch.history.length<history.length;
+      patch.history=history;
     }
     this.setData(patch,()=>{
       this.loadPosters(visibleEvents);
@@ -216,7 +231,7 @@ Page({
     if (this.data.busy) return;
     this.setData({busy:true,error:''});
     try {
-      const {tapIndex}=await wxCall(wx.showActionSheet,{itemList:['选择赛事封面','移除自定义封面']});
+      const {tapIndex}=await wxCall(wx.showActionSheet,{itemList:['选择赛事封面（公开展示）','移除自定义封面']});
       let poster=null;
       if (tapIndex===0) {
         const {tempFiles}=await wxCall(wx.chooseMedia,{count:1,mediaType:['image'],sizeType:['compressed']});
@@ -342,7 +357,6 @@ Page({
 
   toggleHistory() {
     if (this.data.loading) return;
-    this.historyLimit=historyPage;
     if (!this.data.showHistory) {
       this.setData({showHistory:true});
       return this.refresh();
@@ -353,8 +367,8 @@ Page({
   },
 
   moreHistory() {
-    this.historyLimit=(this.historyLimit || historyPage)+historyPage;
-    this.applyFilter();
+    if(this.data.loading||!this.data.historyMore)return;
+    return this.refresh({historyOnly:true,historyPage:this.historyPage+1});
   },
 
   togglePairings(e) {
@@ -436,18 +450,21 @@ Page({
     wx.pageScrollTo({ selector, offsetTop: -16, duration: 200 });
   },
 
-  async refresh({poll=false}={}) {
+  async refresh({poll=false,historyOnly=false,historyPage=1}={}) {
     const revision = (this.revision = (this.revision || 0) + 1);
     const {expandedEvent,showHistory,events:previous}=this.data;
     const needHistory=!poll && showHistory;
+    const {filter,search}=this.data;
+    const historyPath='events?view=history&page='+historyPage+
+      (filter==='all'?'':'&filter='+filter)+(search.trim()?'&q='+encodeURIComponent(search.trim()):'');
     const target=this.invitedId && this.invitedId!==this.focused ? this.invitedId : expandedEvent;
     const focus=target && !needHistory && (!poll || previous.some(c=>c.id===target)) ? '&focus='+target : '';
     this.setData({ loading: true });
     try {
       const [meRes, eventsRes, historyRes, metaRes] = await Promise.allSettled([
-        poll ? this.data.me : api('me'),
-        api('events?view=current'+focus),
-        needHistory ? api('events?view=history') : [],
+        poll||historyOnly ? this.data.me : api('me'),
+        historyOnly && this.currentRaw ? this.currentRaw : api('events?view=current'+focus),
+        needHistory ? api(historyPath) : null,
         this.data.loaded ? Promise.resolve(null) : api('meta'),
       ]);
       if (revision !== this.revision) return;
@@ -458,15 +475,18 @@ Page({
       const me = meRaw ? { ...meRaw, canPublish, levelShort: meRaw.level || '选手' } : null;
 
       const historyError=historyRes.status==='rejected' ? historyRes.reason.message || '往期赛事未加载' : '';
+      if(historyError&&historyOnly){this.setData({historyError,historyLoaded:historyPage>1});return;}
+      this.currentRaw=eventsRes.value;
       const currentIds=new Set(eventsRes.value.map(c=>c.id));
-      const eventsRaw=eventsRes.value.concat((historyRes.value || []).filter(c=>!currentIds.has(c.id)));
+      const historyRows=historyRes.value?.items || historyRes.value || [];
+      const eventsRaw=eventsRes.value.concat(historyRows.filter(c=>!currentIds.has(c.id)));
       const meta = metaRes.status === 'fulfilled' && metaRes.value ? metaRes.value : null;
       const seasonName = meta && meta.season ? meta.season.name : this.data.seasonName;
 
       const now = Date.now();
       const cards = eventsRaw.map(({active_matches,...ev}) => {
         const live = Boolean(ev.opened_at && !ev.ended_at);
-        const started = ev.draw_phase==='playing' || Date.parse(ev.starts_at) <= now;
+        const started = live || Date.parse(ev.starts_at) <= now;
         const closed = Boolean(ev.cancelled_at || ev.ended_at || ev.draw_phase==='playing' || (!live && Date.parse(ev.deadline) <= now));
         const held=Number(ev.held || 0);
         const full = Number(ev.enrolled)+held >= ev.capacity;
@@ -474,7 +494,7 @@ Page({
         const waitingMine=Boolean(standby && ev.on_waitlist);
         const pairingCount=Number(ev.pairing_count);
         const completed=Number(ev.completed_count);
-        const nonvoid=Number(ev.nonvoid_count);
+        const nonvoid=Number(ev.nonvoid_count)+Number(ev.exit_count||0);
         if ([ev.pairing_count,ev.completed_count,ev.nonvoid_count].some(n=>n==null || !Number.isSafeInteger(Number(n)) || n<0)
             || typeof ev.elapsed!=='boolean' || !Array.isArray(active_matches)) {
           throw new Error('赛事对阵未核清，请下拉刷新后再操作');
@@ -555,7 +575,7 @@ Page({
           canOpen: canChange && !ev.draw_phase && !ev.wait_confirm && ev.ready_count !== undefined && ev.format === 'singles' && !pairingCount && !ev.qp_awarded_count,
           canChange,
           canDraw:Boolean(ev.format==='singles' && !ev.cancelled_at && !ev.opened_at && (ev.draw_phase || (!ev.ended_at && !pairingCount))),
-          canWithdraw:!ev.cancelled_at && !ev.ended_at && ev.format==='singles' && ev.joined && ev.changed_at && !live && !started && !nonvoid,
+          canWithdraw:ev.draw_phase!=='playing' && !ev.cancelled_at && !ev.ended_at && ev.format==='singles' && ev.joined && ev.changed_at && !live && !started && !nonvoid,
           confirmWhen:ev.confirm_until?stamp(ev.confirm_until):'',
           progress:Math.min(100,Math.round((Number(ev.enrolled)+held)*100/ev.capacity)),
           waitingMine, offerWhen:ev.offer_until?stamp(ev.offer_until):'',
@@ -595,7 +615,13 @@ Page({
         priority(b) - priority(a) || (a.live || a.started ? -1 : 1) * (Date.parse(a.starts_at) - Date.parse(b.starts_at)));
       const history = cards.filter(c => c.elapsed).sort((a,b)=>Number(b.id===target)-Number(a.id===target));
       const previousHistory=poll ? (this.allHistory || []) : [];
-      this.allHistory=history.concat(previousHistory.filter(c=>!currentIds.has(c.id)));
+      if(historyPage>1){
+        const seen=new Set(this.allHistory.map(c=>c.id));
+        this.allHistory=this.allHistory.concat(history.filter(c=>!seen.has(c.id)));
+      }else{
+        this.allHistory=history.concat(previousHistory.filter(c=>!currentIds.has(c.id)));
+      }
+      if(!poll)this.historyPage=historyPage;
       const keepHistory=poll && !history.length && previousHistory.length===this.allHistory.length;
       const featured=events.find(c=>c.joined || c.offerWhen) || null;
       const managing=events.filter(c=>c.pending || c.canManage || c.desk);
@@ -604,7 +630,8 @@ Page({
         featured:featured && {id:featured.id,title:featured.title,info:featured.offerWhen?'候补确认至 '+featured.offerWhen:featured.confirmWhen?'重新确认至 '+featured.confirmWhen:featured.myInfo},
         managerCount:managing.reduce((n,c)=>n+c.pending,0), managedEventId:manage?manage.id:0,managedTitle:manage?manage.title:'',
         showHistory:showHistory||history.length>0,
-        ...(poll ? {} : {historyLoaded:needHistory&&!historyError,historyError,detailId:null,roster:[],accounts:[],receipts:[],waitlist:[]})
+        ...(poll ? {} : {historyLoaded:needHistory&&!historyError,historyMore:Boolean(historyRes.value?.more),historyError}),
+        ...(poll||historyPage>1 ? {} : {detailId:null,roster:[],accounts:[],receipts:[],waitlist:[]})
       }, () => {
         if (this.invitedId && this.invitedId!==this.focused && cards.some(c=>c.id===this.invitedId)) {
           this.focused=this.invitedId;
@@ -612,6 +639,7 @@ Page({
         }
       });
       this.applyFilter(keepHistory);
+      if(historyPage>1)return;
       const selected=this.data.expandedEvent;
       if (selected && !cards.some(c=>c.id===selected) && !(poll && this.allHistory.some(c=>c.id===selected))) {
         this.openPairings(null);
@@ -643,6 +671,9 @@ Page({
       ['editor.fields[' + i + '].optionIndex']: Number(e.detail.value),
       fieldError: null,
     };
+    if (action==='publish' && ['club_id','tier'].includes(fields[i].key)) {
+      updates['editor.warning']=publishWarning(fields,fields[i].key,opt.id);
+    }
     if (action === 'publish' && fields[i].key === 'club_id' && fields[i].value !== opt.id) {
       const values = { city: opt.city, venue: opt.address, fee_yuan: '' };
       fields.forEach((f, index) => {
@@ -754,7 +785,17 @@ Page({
     try {
       if (edits[action] && event) {
         path='event/'+id+'/'+edits[action][0];
-        if (action==='change') {
+        if (action==='close' || action==='start-now') {
+          fields=[{...field('reason','操作原因（将通知参赛者）'),max:160}];
+          summary=action==='close'
+            ? [event.team_mode?'立即停止报名，尚未转正的队伍将退出。开赛时间保持不变。':'立即停止报名，排队中的候补暂停顺延。开赛时间保持不变。','有保留名额或队伍正在补人时，请先等其处理完毕。']
+            : ['请确认全员已到场并同意现在开赛。提交后立即允许计分。','仅限同一天提前不超过两小时，所有参赛者须已签到或核对到场。'];
+        } else if (action==='absent') {
+          const who=this.data.roster.find(p=>p.id===Number(e.currentTarget.dataset.player));
+          if (!who || who.checked_in || who.verified || who.confirm_until) throw new Error('名单已变动，请重新核对');
+          fields=[{...field('reason','缺席原因（将通知本人）'),max:160}];
+          summary=[who.nickname+' · 参赛号 '+who.bib,'请先联系本人。移出后不计成绩，已收款项须线下核对退还。'];
+        } else if (action==='change') {
           fields=[
             ...schedule('start','新开赛',event.starts_at),
             ...(event.closed ? [] : schedule('end','新报名截止',event.deadline)),
@@ -785,21 +826,21 @@ Page({
       } else if (action === 'publish') {
         const [meta,clubs] = await Promise.all([api('meta'),api('clubs')]);
         const tierOpts = meta.eventTiers.map(t => ({
-          id: t.code, nickname: (friendlyTierMap[t.code] || t.label) + (t.minStar ? ' · 至少 ' + t.minStar + ' 星' : '') + (t.minStar>=3?' · 须认证':''),
+          id: t.code, minStar:t.minStar, nickname: (friendlyTierMap[t.code] || t.label) + (t.minStar ? ' · 至少 ' + t.minStar + ' 星' : '') + (t.minStar>=3?' · 须认证':''),
         }));
         const divOpts = meta.divisions.map(d => ({ id: d.name, nickname: d.friendlyName || d.name }));
-        const clubOpts = clubs.filter(c => me.isPlatformAdmin || (me.managedClubIds || []).includes(c.id))
-          .map(c => ({ id: c.id, nickname: c.name + (c.starLevel ? ' · ' + c.starLevel + ' 星' : '')+(c.verified?' · 已认证':''), city: c.city || '', address: c.address || '' }));
+        const clubOpts = clubs.filter(c => !c.closed_at && !c.suspended && (me.isPlatformAdmin || (me.managedClubIds || []).includes(c.id)))
+          .map(c => ({ id: c.id, starLevel:c.starLevel, verified:c.verified, nickname: c.name + (c.starLevel ? ' · ' + c.starLevel + ' 星' : '')+(c.verified?' · 已认证':''), city: c.city || '', address: c.address || '' }));
         const preferred=Number(e.currentTarget.dataset.clubId);
-        const host = preferred ? clubOpts.find(c=>c.id===preferred) : clubOpts.find(c => c.id === me.club_id) || clubOpts[0];
+        const host = preferred ? clubOpts.find(c=>c.id===preferred) : null;
         if (preferred && !host) throw new Error('该馆不可用或您已无办赛权限，请刷新后重试');
-        if (!host) throw new Error('请先创建主办俱乐部或刷新重试');
+        if (!clubOpts.length) throw new Error('暂无可办赛的主办方，请核对权限和停赛状态');
         const start = Date.now() + 86400000;
         path = 'events';
         summary=['固定赛制发布后进入赛制页完善分组。随到随打请在现场手动开启。费用仅作线下登记。'];
         fields = [
           field('title', '比赛名称'),
-          { ...select('club_id', '主办俱乐部', clubOpts), value: host.id, display: host.nickname },
+          { ...select('club_id', '主办俱乐部', clubOpts), value: host ? host.id : '', display: host ? host.nickname : '请选择主办俱乐部' },
           { ...select('tier', '比赛规格', tierOpts), value: 'T1', display: tierOpts.find(t => t.id === 'T1').nickname },
           { ...select('division', '参赛分组', divOpts), value: divOpts[0].id, display: divOpts[0].nickname },
           choice('format','参赛方式',[['singles','个人单打'],['team','团体赛（按队报名）']]),
@@ -808,8 +849,8 @@ Page({
           choice('drawMode','赛制',[['group','小组循环加淘汰'],['league','大循环'],['knockout','单淘汰'],['live','随到随打'],['manual','手动排赛']]),
           choice('offer_minutes','满员后个人候补确认时限',[[30,'30 分钟'],[60,'1 小时'],[120,'2 小时'],[360,'6 小时'],[0,'关闭候补']],120),
           choice('best_of','局数',[[3,'三局两胜'],[5,'五局三胜']]),
-          field('city', '比赛城市', 'text', host.city),
-          field('venue', '比赛地点', 'text', host.address),
+          field('city', '比赛城市', 'text', host ? host.city : ''),
+          field('venue', '比赛地点', 'text', host ? host.address : ''),
           ...schedule('start', '开赛', start),
           ...schedule('end', '截止', start - 3600000),
           field('capacity', '人数上限', 'number', '16'),
@@ -822,7 +863,9 @@ Page({
         const people = await api('events/' + id + '/roster');
         if (people.length < 2) throw new Error('至少需要两位已报名球友');
         path = 'events/' + id + '/pair';
-        fields = [select('a', '选手一', people.map(playerOption)), select('b', '选手二', people.map(playerOption))];
+        const options = people.map(p => ({id:p.id, nickname:playerOption(p).nickname +
+          (p.rating!=null ? ' · '+p.rating+' 分' : '') + (p.paired_count!=null ? ' · 已排 '+p.paired_count+' 场' : '')}));
+        fields = [select('a', '选手一', options), select('b', '选手二', options)];
       } else if (['join','leave','waitlist','drop-seat','accept-seat'].includes(action)) {
         path = 'events/' + id + '/' + action;
         if (action==='waitlist') summary=['候补不是报名成功。按排队顺序通知，有空位后请在 '+event.offer_minutes+' 分钟内确认，最晚到报名截止。'];
@@ -854,6 +897,8 @@ Page({
       for (const f of fields) if (f.options) f.optionIndex=Math.max(0,f.options.findIndex(o=>o.id===f.value));
       this.setData({
         editor: {
+          warning:action==='publish'?publishWarning(fields):'',
+          absentPlayer:action==='absent'?Number(e.currentTarget.dataset.player):null,
           publishKey:action==='publish'?Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+'-'+Math.random().toString(36).slice(2):'',
           title: edits[action] ? edits[action][1] : ({waitlist:'加入候补','accept-seat':'确认候补参赛','drop-seat':'放弃候补',leave:'确认退出报名','open-live':'开启随到随打',tables:'调整球台'})[action] || labels[action] || action,
           path,
@@ -897,6 +942,7 @@ Page({
       }
 
       if (action==='publish') {
+        if (this.data.editor.warning) throw new Error(this.data.editor.warning);
         data.publish_key=this.data.editor.publishKey;
         data.double_check=Boolean(Number(data.double_check));
         if (data.mode==='direct' && data.double_check) throw new Error('直接确认不能启用双人复核');
@@ -908,14 +954,18 @@ Page({
       }
       if (action==='pair') {
         const pairings=await api('matches?eventId='+event.id);
-        const same=pairings.some(m=>m.status!=='void' && ((m.a===data.a && m.b===data.b)||(m.a===data.b && m.b===data.a)));
+        const same=pairings.filter(m=>(m.status!=='void'||m.manual_exit) && ((m.a===data.a && m.b===data.b)||(m.a===data.b && m.b===data.a)));
         data.allow_rematch=false;
-        if (same) {
-          const {confirm}=await wxCall(wx.showModal,{title:'本场已有相同对阵',content:'确认要再安排这两位球友比赛吗？'});
+        if (same.length) {
+          const latest=same.reduce((last,m)=>m.id>last.id?m:last);
+          const {confirm}=await wxCall(wx.showModal,{title:'本场已有相同对阵',
+            content:'两人已排 '+same.length+' 场，最近一场为 #'+latest.id+'。确认再安排一场吗？',confirmText:'确认加赛'});
           if (!confirm) return;
           data.allow_rematch=true;
+          data.rematch_after=latest.id;
         }
       }
+      if (action==='absent') data.player_id=this.data.editor.absentPlayer;
       if (edits[action] || (['join','waitlist','accept-seat'].includes(action) && event.revision)) data.revision=event.revision || 0;
       if (expected!=null) data.expected=expected;
       if (action === 'join' && event.live) data.checkIn = true;
@@ -927,6 +977,7 @@ Page({
       }
 
       if (games) data.games = readScores(games);
+      if (action==='manual-exit') readExit(data);
 
       if (this.keyboardHeight > 0) wx.hideKeyboard();
       const result=await api(path, data);
@@ -952,7 +1003,7 @@ Page({
         wx.navigateTo({url:'/pages/draw/index?eventId='+result.id+'&mode='+data.drawMode});
         return;
       }
-      wx.showToast({ title: ['join','accept-seat'].includes(action) ? '报名成功' : action==='waitlist'?'已加入候补':'已保存', icon: 'none' });
+      wx.showToast({ title: result.message || (['join','accept-seat'].includes(action) ? '报名成功' : action==='waitlist'?'已加入候补':'已保存'), icon: 'none' });
     } catch (err) {
       this.setData({ error: err.message }, () => this.revealFormError('#editor-error'));
     } finally {

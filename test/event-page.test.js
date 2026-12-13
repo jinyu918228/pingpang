@@ -44,7 +44,7 @@ async function app({events=[sample],me=manager,matches=[],invited,answers={}}={}
     if (path.startsWith('events?view=')) {
       const params=new URLSearchParams(path.split('?')[1]);
       const current=params.get('view')==='current';
-      return events.map(ev=>{
+      const allEvents=events.map(ev=>{
         const all=matches.filter(m=>m.event_id===ev.id);
         const active=all.filter(m=>['scheduled','reported','disputed'].includes(m.status));
         const elapsed=Boolean(ev.ended_at||ev.cancelled_at||(!ev.opened_at && !active.length &&
@@ -52,13 +52,18 @@ async function app({events=[sample],me=manager,matches=[],invited,answers={}}={}
         return {elapsed,pairing_count:all.length,completed_count:all.filter(m=>m.status==='confirmed').length,
           nonvoid_count:all.filter(m=>m.status!=='void').length,active_matches:active,...ev};
       }).filter(ev=>current?(!ev.elapsed || ev.id===Number(params.get('focus'))):ev.elapsed);
+      if(current)return allEvents;
+      const offset=(Number(params.get('page'))-1)*12;
+      const rows=allEvents.filter(ev=>(!params.has('q')||[ev.title,ev.club_name,ev.city,ev.venue].join(' ').includes(params.get('q')))&&
+        (params.get('filter')!=='joined'||ev.joined));
+      return {items:rows.slice(offset,offset+12),more:rows.length>offset+12};
     }
     return {me,clubs:[{id:1,name:'甲',city:'徐州',address:'东门'},{id:2,name:'乙',city:'宿迁',address:'西门'},{id:3,name:'无权'}],
       meta:{eventTiers:[{code:'T1',minStar:1,label:'周赛'}],divisions:[{name:'公开组'}]}}[path];
   }
   let page;
   runInNewContext(source,{Page(def){page=def;},require:k=>k.endsWith('/utils')?utils.exports:k.endsWith('/api')?api:{},
-    wx:{showToast(){},pageScrollTo(){},nextTick:f=>f(),navigateTo:o=>dest.push(o.url),setStorageSync:(...args)=>dest.push(args)}});
+    wx:{showToast(){},showModal:answers.showModal,pageScrollTo(){},nextTick:f=>f(),navigateTo:o=>dest.push(o.url),setStorageSync:(...args)=>dest.push(args)}});
   page.setData=(patch,done)=>{
     for(const [path,v] of Object.entries(patch)){
       const keys=path.replace(/\[(\d+)\]/g,'.$1').split('.');
@@ -124,7 +129,13 @@ test('发赛只列授权球馆，切馆清费用，团体赛按队传参，直�
 test('发赛单打保存赛制，成功后进入对应配置页',async()=>{
   const {page,calls,field,dest,pick}=await app();
   await page.act(tap('publish'));
-  field('title').value='个人赛';field('fee_yuan').value='0';
+  field('title').value='个人赛';
+  assert.equal(field('club_id').value,'');
+  await page.submit();
+  assert.match(page.data.fieldError.message,/请选择主办俱乐部/);
+  assert.equal(calls.length,0);
+  pick('club_id',0);
+  field('fee_yuan').value='0';
   pick('drawMode',2);
   await page.submit();
   const [path,d]=calls.pop();
@@ -252,14 +263,15 @@ test('往期仅主动查看时取摘要，分页、检索覆盖末条，自动�
   const {page,reads}=await app({events:[{...sample,draw_phase:'playing'},...past],matches});
   assert.equal(page.data.history.length,0);
   await page.toggleHistory();
-  assert.ok(reads.includes('events?view=history'));
+  assert.ok(reads.includes('events?view=history&page=1'));
   assert.ok(!reads.some(path=>path.startsWith('matches')));
   assert.equal(page.data.history.length,12);
-  page.moreHistory();
-  page.moreHistory();
+  await page.moreHistory();
+  await page.moreHistory();
+  assert.deepEqual(reads.slice(-2),['events?view=history&page=2','events?view=history&page=3']);
   assert.equal(page.data.history.length,25);
   assert.equal(page.data.historyMore,false);
-  page.searchEvents({detail:{value:'往期24'}});
+  await page.searchEvents({detail:{value:'往期24'}});
   assert.equal(page.data.history[0].id,44);
   await page.togglePairings(tap('',44));
   assert.equal(page.data.history[0].totals[0].wins,65);
@@ -313,7 +325,7 @@ test('跨场切换时过期响应无法覆盖新对阵，单场失败后可原�
 });
 
 test('摘要缺失不能当成零场；往期查询失败仍可操作近期场次',async()=>{
-  const answers={'events?view=history':()=>{throw new Error('往期暂时不可用');}};
+  const answers={'events?view=history&page=1':()=>{throw new Error('往期暂时不可用');}};
   const {page}=await app({events:[{...sample,ready_count:0}],matches:[game],answers});
   await page.toggleHistory();
   assert.match(page.data.historyError,/不可用/);
@@ -323,6 +335,23 @@ test('摘要缺失不能当成零场；往期查询失败仍可操作近期场�
   await page.refresh();
   assert.match(page.data.loadError,/未核清/);
   assert.equal(page.data.events[0].canOpen,false);
+});
+
+test('同名手动排赛显示分值与场次，反向重复要明确确认最近有效场次',async()=>{
+  let confirm=false;
+  const answers={'events/12/roster':()=>[8,5].map(id=>({id,nickname:'球友',rating:1200,paired_count:2})),
+    showModal:({success,content})=>{assert.match(content,/已排 2 场.*#42/);success({confirm});},
+    'matches?eventId=12':()=>[42,34,48].map(id=>({id,a:5,b:8,status:id===48?'void':'confirmed'}))};
+  const {page,calls,field,pick}=await app({events:[{...sample,deadline:'2026-01-01'}],answers});
+  await page.act(tap('pair'));
+  assert.match(field('a').options[0].nickname,/QT-00000008.*1200 分.*已排 2 场/);
+  pick('a',0);
+  pick('b',1);
+  await page.submit();
+  assert.equal(calls.length,0);
+  confirm=true;
+  await page.submit();
+  assert.deepEqual(calls[0],['events/12/pair',{a:8,b:5,allow_rematch:true,rematch_after:42}]);
 });
 
 test('手动排赛先核对该场现有对阵，出错不能重复排赛',async()=>{
@@ -353,4 +382,54 @@ test('旧版手动团体与手动单打从同一赛事卡结赛，结赛后才�
   const wxml=await readFile('wechat/pages/events/index.wxml','utf8');
   assert.match(wxml,/item\.ended_at && item\.tier !== 'T0'.*\/pages\/awards\/index\?eventId=.*复核赛季分.*颁发赛季分/);
   assert.doesNotMatch(wxml,/data-action="awardQp"/);
+});
+
+test('发赛必须主动选馆，来自指定馆时保留选择；星级和认证不符即时提示',async()=>{
+  const {page,calls,field,pick}=await app({answers:{
+    clubs:()=>[{id:1,name:'甲',starLevel:1,city:'甲市',address:'甲馆'},{id:2,name:'乙',starLevel:3,city:'乙市',address:'乙馆'}],
+    meta:()=>({eventTiers:[{code:'T1',minStar:1},{code:'T3',minStar:3}],divisions:[{name:'公开组'}]})
+  }});
+  await page.act({currentTarget:{dataset:{action:'publish',clubId:2}}});
+  assert.equal(field('club_id').value,2);
+  assert.equal(field('venue').value,'乙馆');
+  pick('tier',1);
+  assert.match(page.data.editor.warning,/认证/);
+  pick('club_id',0);
+  assert.match(page.data.editor.warning,/1 星/);
+  field('title').value='试赛';field('fee_yuan').value='0';
+  await page.submit();
+  assert.match(page.data.error,/星/);
+  assert.equal(calls.length,0);
+  pick('tier',0);
+  assert.equal(page.data.editor.warning,'');
+});
+test('提前截止与开赛分两次办理，移出缺席者时核对参赛号、原因和赛事版本',async()=>{
+  const {page,calls,field}=await app({events:[{...sample,revision:7}]});
+  await page.act(tap('close'));
+  field('reason').value='名额已满';
+  await page.submit();
+  assert.deepEqual(calls.pop(),['event/12/close',{reason:'名额已满',revision:7}]);
+  page.data.roster=[{id:3,nickname:'甲',bib:'12-003'}];
+  await page.act({currentTarget:{dataset:{id:12,action:'absent',player:3}}});
+  assert.match(page.data.editor.summary[0],/12-003/);
+  field('reason').value='已核实';
+  await page.submit();
+  assert.deepEqual(calls.pop(),['event/12/absent',{player_id:3,reason:'已核实',revision:7}]);
+  await page.act(tap('start-now'));
+  field('reason').value='全员同意';
+  await page.submit();
+  assert.deepEqual(calls.pop(),['event/12/start-now',{reason:'全员同意',revision:7}]);
+});
+
+test('固定赛程在开赛前锁定后，保留提前开赛入口，不允许变更名单',async()=>{
+  const {page}=await app({events:[{...sample,draw_phase:'playing',joined:true,changed_at:new Date().toISOString(),
+    starts_at:new Date(Date.now()+1800000).toISOString(),deadline:new Date(Date.now()-60000).toISOString()}]});
+  const [event]=page.data.events;
+  assert.equal(event.closed,true);
+  assert.equal(event.started,false);
+  assert.equal(event.canManage,true);
+  assert.equal(event.canChange,false);
+  assert.equal(event.canWithdraw,false);
+  const wxml=await readFile('wechat/pages/events/index.wxml','utf8');
+  assert.match(wxml,/item\.closed && !item\.started.*data-action="start-now"/);
 });

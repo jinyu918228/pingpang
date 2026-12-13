@@ -6,8 +6,9 @@
     </view>
     <view class="brand-title">球台</view>
     <view class="sub-text">首次登录后填写参赛资料，保存即可报名</view>
+    <navigator class="recover-account" url="/pages/privacy/index">资料使用说明 ›</navigator>
     <button class="wx-btn full-btn" disabled="{{busy}}" bindtap="handleWechatLogin">{{me ? '已授权微信登录' : '微信一键登录'}}</button>
-    <navigator wx:if="{{!me || me.review_status==='incomplete'}}" url="/pages/identity/index" class="recover-account">以前在电脑端注册过？找回原账号 ›</navigator>
+    <navigator wx:if="{{!me || me.review_status==='incomplete'}}" url="/pages/identity/index" class="recover-account">以前在电脑端注册过？找回原账号{{!me ? "（需微信登录）" : ""}} ›</navigator>
     <view wx:if="{{me}}" class="authed-strip">已登录账号：{{me.nickname}}（{{reviewStatusText}}）</view>
   </view>
 
@@ -60,9 +61,9 @@
     </view>
 
     <view class="field">
-      <view class="field-label">常住地区（用于地区榜）</view>
+      <view class="field-label">常住地区（选填，用于地区榜）</view>
       <picker mode="region" value="{{region}}" bindchange="pickRegion">
-        <view class="control">{{regionText || city + ' · 点击选择省市区'}}</view>
+        <view class="control">{{regionText || (city ? city + ' · ' : '') + '点击选择省市区'}}</view>
       </picker>
     </view>
 

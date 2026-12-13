@@ -4,7 +4,10 @@
     <view wx:for="{{editor.summary}}" wx:key="*this" class="sub-text">{{item}}</view>
     <view wx:for="{{editor.fields}}" wx:key="key" class="field">
       <view class="field-label">{{item.label}}</view>
-      <input class="control" type="{{item.kind === 'number' ? 'number' : 'text'}}" placeholder="{{item.placeholder}}" placeholder-class="control-placeholder" value="{{item.value}}" data-index="{{index}}" bindinput="change"/>
+      <picker wx:if="{{item.options}}" range="{{item.options}}" range-key="nickname" value="{{item.optionIndex || 0}}" data-index="{{index}}" bindchange="pickExit">
+        <view class="control">{{item.display || '点击选择'}}</view>
+      </picker>
+      <input wx:else class="control" type="{{item.kind === 'number' ? 'number' : 'text'}}" placeholder="{{item.placeholder}}" placeholder-class="control-placeholder" value="{{item.value}}" data-index="{{index}}" bindinput="change"/>
     </view>
     <include src="../../score.wxml"/>
     <view wx:if="{{error}}" class="error">{{error}}</view>
@@ -12,9 +15,15 @@
       <button disabled="{{busy}}" bindtap="submitEditor">{{editor.title}}</button>
       <button disabled="{{busy}}" class="plain" bindtap="cancelEditor">取消</button>
     </view>
+    <view wx:for="{{editor.candidates}}" wx:key="number" class="field">
+      <view>{{item.nickname}} · {{item.number}}</view>
+      <view class="sub-text">{{item.city}} · {{item.duties}} · {{item.has_played?'已有正式计分':'尚无正式计分'}}</view>
+      <button class="plain sm" disabled="{{busy}}" bindtap="chooseReviewPlayer" data-index="{{index}}">核对并发起复核</button>
+    </view>
   </view>
 
   <block wx:else>
+    <navigator wx:if="{{!me}}" class="setting-row" url="/pages/privacy/index"><text>资料使用说明</text><text class="setting-val blue">查看 ›</text></navigator>
     <view wx:if="{{loadError}}" class="card">
       <view class="error">{{loadError}}</view>
       <button class="plain" bindtap="refresh">重新加载</button>
@@ -40,10 +49,11 @@
               <view class="heading" bindtap="openProfileEditor">{{me.nickname}} ›</view>
               <view class="sub-text">{{me.clubDisplay}}</view>
               <view class="sub-text">{{me.joinedDate}} 加入 · 第 {{me.days}} 天</view>
+              <view class="sub-text">头像和昵称公开展示</view>
             </view>
           </view>
           <view class="id-strip"><text bindtap="copyNumber">{{me.number}}　复制</text><text>{{me.masked}}</text></view>
-          <view wx:if="{{me.review_reason}}" class="warn-strip">退回说明　{{me.review_reason}}</view>
+          <view wx:if="{{me.review_reason}}" class="warn-strip">{{me.review_status==='rejected'?'退回说明':'复核说明'}}　{{me.review_reason}}</view>
         </view>
         <view class="card rating">
           <view class="prof-head"><text>我的水平分</text><text class="rating-value">{{me.rating}}</text></view>
@@ -82,6 +92,7 @@
             <text class="setting-label">计分与分组说明</text>
             <text class="setting-val">查看 ›</text>
           </navigator>
+          <navigator class="setting-row" url="/pages/privacy/index"><text class="setting-label">资料使用说明</text><text class="setting-val">查看 ›</text></navigator>
           <view class="setting-row last" bindtap="logout">
             <text class="setting-label danger">退出登录</text>
             <text class="setting-val">›</text>
@@ -113,11 +124,13 @@
             <view wx:if="{{item.detail}}" class="sub-text">{{item.detail}}</view>
             <view wx:if="{{item.reason}}" class="warn-strip">退回原因：{{item.reason}}</view>
             <view wx:if="{{section === 'review' && item.canReview}}" class="row admin-actions">
+              <button wx:if="{{me.isPlatformAdmin && item.kind==='create' && item.status==='pending' && item.canContact===true}}" class="plain sm" bindtap="checkContact" data-id="{{item.id}}">核实申请人</button>
               <button class="sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="approve">通过</button>
               <button class="plain sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="reject">退回</button>
             </view>
             <button wx:if="{{section === 'mine' && item.status === 'pending'}}" class="plain sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="cancel">撤回申请</button>
           </view>
+          <button wx:if="{{section==='mine' && hasMoreRequests}}" bindtap="moreRequests" disabled="{{loadingRequests}}" loading="{{loadingRequests}}" class="plain sm">更多已处理申请</button>
         </block>
         <view wx:if="{{section === 'members'}}" class="panel-list">
           <navigator wx:for="{{managedClubs}}" wx:key="id" class="setting-row" url="/pages/manage/index?club={{item.id}}">{{item.name}} ›</navigator>
@@ -127,10 +140,12 @@
             <input class="control" placeholder="搜索场馆、赛事、球员或对局编号" value="{{taskQuery}}" bindinput="taskSearch"/>
             <view class="row admin-actions">
               <button class="sm {{taskFilter==='pending'?'':'plain'}}" bindtap="taskToggle" data-key="pending">待处理</button>
+              <button class="sm {{taskFilter==='scheduled'?'':'plain'}}" bindtap="taskToggle" data-key="scheduled">待录分</button>
+              <button class="sm {{taskFilter==='reported'?'':'plain'}}" bindtap="taskToggle" data-key="reported">待确认</button>
               <button class="sm {{taskFilter==='done'?'':'plain'}}" bindtap="taskToggle" data-key="done">已确认 / 更正</button>
             </view>
           </view>
-          <view wx:if="{{!scoreRows.length}}" class="empty">没有符合条件的对阵</view>
+          <view wx:if="{{!loadingScores && !scoreError && !scoreRows.length}}" class="empty">没有符合条件的对阵</view>
           <view wx:for="{{scoreRows}}" wx:key="id" class="card">
             <view class="sub-text">{{item.clubName}} · {{item.event_title}} · #{{item.id}}</view>
             <view class="heading"><text wx:if="{{item.table_no}}">{{item.table_no}} 号台 · </text>{{item.a_name}} 对阵 {{item.b_name}}</view>
@@ -140,7 +155,8 @@
               <button wx:for="{{item.buttons}}" wx:for-item="btn" wx:key="key" class="plain sm" data-id="{{item.id}}" data-action="{{btn.key}}" bindtap="editScore">{{btn.label}}</button>
             </view>
           </view>
-          <button wx:if="{{taskTotal>scoreRows.length}}" class="plain sm" bindtap="moreTasks">加载更多</button>
+          <view wx:if="{{scoreError}}" class="error">{{scoreError}}</view>
+          <button wx:if="{{taskTotal>scoreRows.length || scoreError || loadingScores}}" class="plain sm" loading="{{loadingScores}}" disabled="{{loadingScores}}" bindtap="moreTasks">{{scoreError?'重新加载':'加载更多'}}</button>
         </block>
 
         <block wx:if="{{me.isPlatformAdmin}}">
@@ -149,7 +165,10 @@
           <view wx:if="{{!reviews.length}}" class="card sub-text">暂无待复核资料</view>
           <view wx:for="{{reviews}}" wx:key="id" class="card">
             <view class="heading">{{item.real_name}} · {{item.nickname}}</view>
+            <view class="sub-text">{{item.number}} · {{item.duties}}</view>
             <view class="sub-text">{{item.phone}} · 自评起步 {{item.initial_rating}} 分</view>
+            <view class="sub-text">{{item.has_played?'已有正式计分，不能校准起点分':'尚无正式计分'}}</view>
+            <view wx:if="{{item.review_reason}}" class="warn-strip">复核说明　{{item.review_reason}}</view>
             <view class="row admin-actions">
               <button class="sm" data-id="{{item.id}}" data-action="approve" bindtap="openReviewEditor">审核通过</button>
               <button class="plain sm" data-id="{{item.id}}" data-action="reject" bindtap="openReviewEditor">退回修改</button>
@@ -172,8 +191,9 @@
             <view class="rec-delta {{item.won ? 'pos' : 'neg'}}">{{item.deltaText}}</view>
           </view>
         </view>
+        <view wx:elif="{{recordsFailed}}" class="error">近期战绩未加载，请下拉刷新</view>
         <view wx:else class="empty">暂无已确认的比赛记录</view>
-        <button wx:if="{{hasMoreRecords}}" bindtap="moreRecords" class="plain sm">更多战绩</button>
+        <button wx:if="{{hasMoreRecords}}" bindtap="moreRecords" loading="{{loadingRecords}}" disabled="{{loadingRecords}}" class="plain sm">更多战绩</button>
       </block>
     </block>
   </block>

@@ -231,7 +231,9 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   // 5. Health waiver mandatory + peak rating sandbagging lock + concurrency race
   const createdEvent = (await api('events')).result.find(event => event.id === evSingles.id);
   assert.equal(createdEvent.insurance_yuan, 0);
-  await api(`events/${evSingles.id}/join`, {}, a.cookie, 400);
+  for (const waiver_agreed of [undefined, false, 'false', 'true', 1]) {
+    await api(`events/${evSingles.id}/join`, {waiver_agreed}, a.cookie, 400);
+  }
   await pool.execute('UPDATE players SET peak_rating_12m=1750, rating=1550 WHERE id=?', [sandbag.id]);
   await api(`events/${evSingles.id}/join`, { waiver_agreed: true }, sandbag.cookie, 409);
 
@@ -269,9 +271,19 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   assert.ok(aRank1.rd < 220);
 
   // 6. Test 30-day repeat opponent decay (4th match gets 0.5x) + score correction rollback/replay
-  await api(`events/${evSingles.id}/pair`, { a: a.id, b: joinedOpp.id, allow_rematch: true }, admin.cookie);
-  await api(`events/${evSingles.id}/pair`, { a: a.id, b: joinedOpp.id, allow_rematch: true }, admin.cookie);
-  await api(`events/${evSingles.id}/pair`, { a: a.id, b: joinedOpp.id, allow_rematch: true }, admin.cookie);
+  const pairPath=`events/${evSingles.id}/pair`;
+  const forward={a:a.id,b:joinedOpp.id}, reverse={a:joinedOpp.id,b:a.id};
+  await api(pairPath, reverse, admin.cookie,409);
+  await api(pairPath, {...forward,allow_rematch:true}, admin.cookie,409);
+  const rematch = last => ({...forward,allow_rematch:true,rematch_after:last});
+  const repeat=await Promise.all([1,2].map(()=>api(pairPath,rematch(m1.id),admin.cookie,null)));
+  assert.deepEqual(repeat.map(r=>r.response.status).sort(),[200,409]);
+  const secondPair=repeat.find(r=>r.response.ok).result;
+  await api(pairPath,{...rematch(m1.id),...reverse},admin.cookie,409);
+  const thirdPair=(await api(pairPath,rematch(secondPair.id),admin.cookie)).result;
+  await api(pairPath,rematch(thirdPair.id),admin.cookie);
+  const roster=(await api(`events/${evSingles.id}/roster`,undefined,admin.cookie)).result;
+  assert.deepEqual(roster.map(p=>Number(p.paired_count)),[4,4]);
 
   const extraMatches = (await api('matches')).result.filter(m => m.event_id === evSingles.id && m.id !== m1.id);
   for (const em of extraMatches) {
@@ -371,24 +383,15 @@ test('MySQL 8：双轨积分、俱乐部一赛双算、反作弊与合规全流�
   await api(`clubs/${club2.id}/members`,undefined,b.cookie,403);
   assert.equal((await api(`clubs/${club2.id}/members`,undefined,c.cookie)).result.members.length,3);
   await api(`events/${evSingles.id}/roster`,undefined,d.cookie,403);
-  const evTeam = (
-    await api(
-      'events',
-      {
-        title: '苏北俱乐部对抗联赛',
-        venue: '广盛中心',
-        tier: 'T2',
-        format: 'team',
-        division: '精英公开组 Open',
-        club_id: flagshipId,
-        capacity: 12,
-        team_rating_cap: 5500,
-        starts_at: futureStart,
-        deadline: futureDeadline,
-      },
-      admin.cookie
-    )
-  ).result;
+  const teamForm = {
+    title:'俱乐部对抗联赛', venue:'测试场地', tier:'T2', format:'team', division:'精英公开组 Open',
+    club_id:flagshipId, capacity:12, team_rating_cap:5500, starts_at:futureStart, deadline:futureDeadline,
+  };
+  await api('events',teamForm,admin.cookie,400);
+  const evTeam=(await api('events',{...teamForm,team_mode:true},admin.cookie)).result;
+  await api(`events/${evTeam.id}/join`,{waiver_agreed:true},a.cookie,409);
+  // Simulate a migrated event without team settings. Its published rules still apply.
+  await pool.execute('DELETE FROM team_settings WHERE event_id=?',[evTeam.id]);
 
   for (const p of [a, b, c, d, ePlayer]) {
     await api(`events/${evTeam.id}/join`, { waiver_agreed: true }, p.cookie);

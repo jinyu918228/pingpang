@@ -20,10 +20,12 @@ Page({
   data:{largeFont:false,loading:true,ready:false,busy:false,error:'',linked:false,number:'',eligible:false},
   onShow(){theme.apply(this);if(!this.data.ready)this.load();},
   onHide(){if(!this.data.busy)this.setData({ready:false,eligible:false});},
-  async load(){
+  login(){return this.load(true);},
+  async load(login=false){
     this.setData({loading:true,error:''});
     try{
       let me=await api('me');
+      if(!me && !login){this.setData({ready:false,eligible:false});return;}
       if(!me){await api.wechatLogin();me=await api('me');}
       if(!me)throw new Error('请先完成微信登录');
       this.setData({eligible:me.review_status==='incomplete',number:me.number,ready:true});

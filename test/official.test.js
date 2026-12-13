@@ -5,7 +5,20 @@ import {once} from 'node:events';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:net';
 import {createDatabasePool} from '../database.js';
-import {numberOf} from '../features/official.js';
+import {numberOf,manualExitActions} from '../features/official.js';
+
+test('手动单打裁定仅向未参赛的本场管理员开放，不能自己复核',()=>{
+  const game={a:1,b:2,status:'scheduled',event_format:'singles'};
+  const c={me:{id:3},manager:true};
+  assert.deepEqual(manualExitActions(game,c),['manual-exit']);
+  for (const patch of [{manager:false},{me:{id:1}},{early:true},{cancelled_at:1},{ended_at:1}])
+    assert.deepEqual(manualExitActions(game,{...c,...patch}),[]);
+  for (const patch of [{live_id:1},{draw_id:1},{team_match_id:2},{event_format:'team'},{status:'confirmed'},{status:'reported'}])
+    assert.deepEqual(manualExitActions({...game,...patch},c),[]);
+  const pending={...game,reporter:3,status:'disputed',dispute:'manual-exit'};
+  assert.deepEqual(manualExitActions(pending,c),['return-exit']);
+  assert.deepEqual(manualExitActions(pending,{...c,me:{id:4}}),['approve-exit','return-exit']);
+});
 
 const database=process.env.TEST_DATABASE_URL;
 test('MySQL 8 小程序记分、临时授权、双人复核及结赛后申诉', {skip:!database,timeout:60000}, async t=>{
@@ -77,6 +90,47 @@ test('MySQL 8 小程序记分、临时授权、双人复核及结赛后申诉', 
   const games=[[11,8],[11,7]];
   const report={games,expected:0};
   const confirm={expected:1};
+  await t.test('手动赛伤退保留真实局分，复核期间禁止结赛，生效后不计胜负或个人分',async()=>{
+    const e=await event(second),m=await pair(e);
+    await mode(e,'admin',true);
+    const decision={player:2,kind:'retired',expected:0,reason:'临时退出',partial:[[11,8],[3,5]]};
+    await act(4,m,'manual-exit',decision,403);
+    await act(3,m,'manual-exit',{...decision,kind:'absent'},400);
+    await act(3,m,'manual-exit',{...decision,partial:games},400);
+    await act(3,m,'manual-exit',decision);
+    assert.equal((await get(m)).status,'disputed');
+    await api(3,'event/'+e+'/finish',{},409);
+    await act(3,m,'approve-exit',confirm,409);
+    await act(8,m,'return-exit',{...confirm,reason:'重新核实退出方'});
+    await act(3,m,'manual-exit',decision,409);
+    await act(3,m,'void',{reason:'旧页操作',expected:0},409);
+    await act(3,m,'manual-exit',{...decision,expected:2});
+    const view=async who=>(await api(who,'matches?eventId='+e))[0];
+    assert.deepEqual((await view(8)).manual_exit.partial,decision.partial);
+    assert.equal((await view(6)).manual_exit,undefined);
+    assert.equal((await view(1)).manual_exit.reason,decision.reason);
+    await act(8,m,'approve-exit',confirm,409);
+    await act(8,m,'approve-exit',{expected:3});
+    await act(8,m,'approve-exit',{expected:3},409);
+    assert.equal((await get(m)).status,'void');
+    assert.equal((await get(m)).games,null);
+    assert.equal((await ledger(m)).length,0);
+    assert.deepEqual((await view(3)).actions,[]);
+    await api(3,'events/'+e+'/pair',{a:1,b:2},409);
+    await api(3,'event/'+e+'/finish',{});
+    await api(3,'events/'+e+'/award-qp',{player_id:1,placement:'champion'},409);
+  });
+  await t.test('手动赛赛前弃权不填假比分，临时记分员不可裁定，管理员本人回避',async()=>{
+    const e=await event(),m=await pair(e,3,1);
+    await grant(e,4,'score','match',m);
+    const decision={player:1,kind:'absent',expected:0,reason:'未到场'};
+    await act(3,m,'manual-exit',decision,403);
+    await act(4,m,'manual-exit',decision,403);
+    await act(7,m,'manual-exit',decision);
+    assert.equal((await get(m)).status,'void');
+    assert.equal((await ledger(m)).length,0);
+    assert.deepEqual((await api(3,'matches?eventId='+e))[0].manual_exit.partial,[]);
+  });
   await t.test('退回重录、授权撤销、跨赛事和旧页面禁止覆盖',async()=>{
     const e=await event(),m=await pair(e),other=await pair(await event());
     await mode(e,'admin',false);
@@ -295,5 +349,49 @@ test('MySQL 8 小程序记分、临时授权、双人复核及结赛后申诉', 
     }
     assert.equal(snapshots[0].length,2);
     assert.deepEqual(snapshots[1],snapshots[0]);assert.deepEqual(snapshots[2],snapshots[0]);
+  });
+  await t.test('俱乐部目录及我的申请按权限返回，已处理历史不挤占待办',async()=>{
+    await sql("INSERT INTO club_requests(applicant_id,kind,status,name,club_id) VALUES (1,'join','pending','测试球馆',?)",[club]);
+    const history=Array(32).fill("(1,'join','cancelled','测试球馆',?)");
+    await sql("INSERT INTO club_requests(applicant_id,kind,status,name,club_id) VALUES "+history.join(','),history.map(()=>club));
+    const profile=await api(1,'club-requests?view=profile&page=1');
+    assert.equal(profile.items.length,30);
+    assert.equal(profile.pending[0].mine,true);
+    assert.equal((await api(1,'club-requests?view=history&page=2')).items.length,2);
+    assert.equal((await api(3,'club-requests?view=profile&page=1')).pending[0].canReview,true);
+    assert.equal((await api(6,'club-requests?view=profile&page=1')).pending.length,0);
+    assert.equal((await api(3,'clubs?view=directory&page=1')).items[0].pending,1);
+    assert.equal((await api(1,'clubs?view=directory&page=1')).items.find(c=>c.id===club).applied,true);
+    assert.deepEqual((await api(3,'clubs?view=management')).map(c=>c.id),[club,second]);
+    assert.deepEqual(await api(6,'clubs?view=management'),[]);
+    assert.equal((await api(3,'clubs?clubId='+club)).length,1);
+  });
+  await t.test('历史对局超过 200 场时，首页仍有待办，战绩、复核与往期筛选可分批加载',async()=>{
+    const e=await event(), pending=await pair(e);
+    await grant(e,4,'score','match',pending);
+    const old=await event();
+    await sql("UPDATE events SET title='往期分页校验' WHERE id=?",[old]);
+    await sql("INSERT INTO event_control(event_id,ended_at) VALUES(?,NOW(3))",[old]);
+    const values=Array.from({length:201},(_,i)=>
+      "(?,1,2,NOW(3),'A馆','confirmed',JSON_ARRAY(JSON_ARRAY(11,8),JSON_ARRAY(11,7)),"+(900000+i)+",NOW(3))");
+    await sql("INSERT INTO matches(event_id,a,b,starts_at,venue,status,games,confirmed_order,confirmed_at) VALUES "+values.join(','),values.map(()=>old));
+    const staff=await api(4,'matches?view=profile&page=1');
+    assert.ok(staff.pending.some(m=>m.id===pending));
+    assert.ok(staff.pending.every(m=>m.actions.length && m.status!=='confirmed'));
+    assert.ok(!staff.items.some(m=>m.event_id===old));
+    const first=await api(1,'matches?view=profile&page=1&eventId='+old);
+    const last=await api(1,'matches?view=records&page=14&eventId='+old);
+    assert.equal(first.items.length,15);
+    assert.equal(first.more,true);
+    assert.equal(last.items.length,6);
+    assert.equal(last.more,false);
+    assert.ok(first.items.at(-1).id>last.items[0].id);
+    const corrected='matches?view=corrections&page=1&q='+encodeURIComponent('往期分页校验');
+    assert.equal((await api(3,corrected)).items.length,40);
+    assert.equal((await api(6,corrected)).items.length,0);
+    const history='events?view=history&page=1&filter=joined&q='+encodeURIComponent('往期分页校验');
+    assert.deepEqual((await api(1,history)).items.map(x=>x.id),[old]);
+    assert.deepEqual((await api(6,history)).items,[]);
+    await api(1,'matches?view=profile&page=0',undefined,400);
   });
 });

@@ -6,6 +6,65 @@ const img=(v,fail)=>{
   return v;
 };
 const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
+
+// Use the player's stable number for the final action. Search results contain
+// only the information needed to distinguish candidates, never their contacts.
+export async function reviewPlayers(ctx, query = null) {
+  const {isPlatformAdmin,me,pool,rows,fail,clean}=ctx;
+  if(!isPlatformAdmin(me)) fail(403,'需要平台管理员权限');
+  const pending=query===null;
+  const term=pending?'':clean(query,'完整球员编号或昵称',128);
+  const byNumber=/^QT-\d+$/i.test(term);
+  const selection=pending?"p.review_status='pending'":byNumber?'p.id=?':'p.nickname=?';
+  const found=await rows(pool,`SELECT p.id, ${publicName('p')} nickname, p.city, p.initial_rating,
+    ${pending?'p.real_name,p.phone,p.gender,p.club_id,c.name AS club_name,p.review_reason,':''}
+    EXISTS(SELECT 1 FROM clubs WHERE owner_id=p.id) AS owner,
+    EXISTS(SELECT 1 FROM club_admins WHERE player_id=p.id) AS delegated,
+    EXISTS(SELECT 1 FROM city_grants WHERE player_id=p.id AND expires_at>NOW(3)) AS city_manager,
+    EXISTS(SELECT 1 FROM rating_ledger WHERE player_id=p.id AND qr_weight>0) AS has_played
+    FROM players p LEFT JOIN clubs c ON c.id=p.club_id
+    WHERE ${selection} AND p.admin=0 AND p.role<>'platform_admin' AND p.id<>?
+    ${pending?'':"AND p.review_status='approved'"} ORDER BY p.id ${pending?'':'LIMIT 21'}`,
+    pending?[me.id]:[byNumber?playerNo(term,fail):term,me.id]);
+  if(!pending && found.length>20) fail(409,'同名球友较多，请用完整 QT 编号查询');
+  return found.map(p=>({...p,number:numberOf(p.id),has_played:Boolean(p.has_played),
+    duties:[p.owner&&'负责人',p.delegated&&'本馆管理员',p.city_manager&&'城市协办'].filter(Boolean).join('、')||'球友'}));
+}
+
+export async function flagReview(ctx,data) {
+  const {me,isPlatformAdmin,transaction,row,rows,fail,clean}=ctx;
+  if(!isPlatformAdmin(me)) fail(403,'需要平台管理员权限');
+  const byNumber=data.number!=null;
+  const reason=byNumber?clean(data.reason,'复核原因',300):'登记资料待核实';
+  return transaction(async db=>{
+    let target;
+    if(byNumber) {
+      target=await row(db,'SELECT id,admin,role,review_status FROM players WHERE id=? FOR UPDATE',[playerNo(data.number,fail)]);
+    } else {
+      // Existing clients used a nickname and phone. Do not pick between duplicates.
+      const nickname=clean(data.nickname,'球场昵称',30),phone=clean(data.phone,'手机号',11);
+      if(!/^1[3-9]\d{9}$/.test(phone)) fail(400,'请输入 11 位手机号');
+      const matches=await rows(db,'SELECT id,admin,role,review_status FROM players WHERE nickname=? AND phone=? LIMIT 2 FOR UPDATE',[nickname,phone]);
+      if(matches.length===1) target=matches[0];
+    }
+    if(!target) fail(409,'无法唯一匹配球友，请核对球员编号');
+    if(isPlatformAdmin(target)||target.id===me.id) fail(403,'不能对本人或平台管理员发起复核');
+    if(target.review_status!=='approved') fail(409,'请先查看球友当前的登记状态');
+    await db.execute("UPDATE players SET review_status='pending',review_reason=?,reviewed_by=?,reviewed_at=NOW(3) WHERE id=?",[reason,me.id,target.id]);
+    await db.execute("INSERT INTO operations(actor,action,target,detail) VALUES (?,'review-flag',?,?)",[me.id,target.id,JSON.stringify({role:target.role})]);
+    await db.execute("INSERT INTO notices(player_id,title,detail) VALUES (?,'登记资料复核中',?)",[target.id,reason]);
+    return {ok:true};
+  });
+}
+
+async function transferOwner(db,club,target) {
+  await db.execute('UPDATE clubs SET owner_id=? WHERE id=?',[target,club.id]);
+  await db.execute('DELETE FROM club_admins WHERE club_id=? AND player_id IN (?,?)',[club.id,target,club.owner_id]);
+  if(club.owner_id) await db.execute(`UPDATE players SET role='player' WHERE id=? AND role='club_admin'
+    AND NOT EXISTS(SELECT 1 FROM clubs WHERE owner_id=?) AND NOT EXISTS(SELECT 1 FROM club_admins WHERE player_id=?)`,
+    [club.owner_id,club.owner_id,club.owner_id]);
+}
+
 export async function communityApi(ctx) {
   const {path,me,data,method,pool,integer,clean,fail,transaction,row,rows,isPlatformAdmin,clubAuthority,removeDelegate,hasTeamLock}=ctx;
   if(!me) fail(401,'请先登录');
@@ -18,11 +77,11 @@ export async function communityApi(ctx) {
         IF(w.kind='certify',NULL,CAST(w.payload AS CHAR)) payload FROM casework w JOIN players p ON p.id=w.author LEFT JOIN clubs c ON c.id=w.object_id
         WHERE w.kind IN ('certify','handover','nominate','feedback','identity','move','close','reopen') AND
          (? OR w.author=? OR w.kind='handover' AND w.payload->>'$.target'=? OR w.kind='nominate' AND c.owner_id=?)
-         ORDER BY w.id DESC`,[admin,me.id,String(me.id),me.id]);
+         ORDER BY w.id DESC`,[admin,me.id,String(me.id),me.review_status==='approved'?me.id:null]);
       const grants=admin?await rows(pool,`SELECT g.*,${publicName('p')} nickname FROM city_grants g JOIN players p ON p.id=g.player_id WHERE g.expires_at>NOW(3)`):[];
       const admins=admin?await rows(pool,`SELECT id,${publicName('p')} nickname FROM players p WHERE admin=1 OR role='platform_admin'`):[];
       return {admins:admins.map(p=>({...p,number:numberOf(p.id)})),cases:cases.map(w=>{w.payload=w.payload?JSON.parse(w.payload):{};return ({...w,number:numberOf(w.author),canAct:w.status==='pending'&&w.author!==me.id&&
-        (w.kind==='handover'?w.payload.target===me.id:admin||w.kind==='nominate')})}),grants:grants.map(g=>({...g,number:numberOf(g.player_id)}))};
+        (w.kind==='handover'?w.payload.target===me.id&&me.review_status==='approved':admin||w.kind==='nominate')})}),grants:grants.map(g=>({...g,number:numberOf(g.player_id)}))};
     }
     if(action==='evidence') {
       const w=await row(pool,"SELECT author,payload FROM casework WHERE kind='certify' AND id=?",[integer(ctx.urlObj.searchParams.get('id'))]);
@@ -63,6 +122,8 @@ export async function communityApi(ctx) {
     }
     if(action==='feedback') return submit('feedback',me.id,data.detail);
     if(action==='identity') return submit('identity',me.id,data.detail);
+    if(!admin && me.review_status!=='approved' && !['region','avatar','resign','leave'].includes(action))
+      fail(403,'请先完成参赛登记或处理复核');
     if(['approve','reject'].includes(action)) {
       const w=await row(db,"SELECT * FROM casework WHERE id=? AND kind IN ('certify','handover','nominate','feedback','identity','move','close','reopen') FOR UPDATE",[integer(data.id)]);
       if(!w||w.status!=='pending') fail(409,'申请已处理');
@@ -95,18 +156,19 @@ export async function communityApi(ctx) {
       if(ok && w.kind==='identity') {
         const name=clean(data.real_name,'核验后的姓名',40), phone=clean(data.phone,'核验后的手机号',11);
         if(!/^1[3-9]\d{9}$/.test(phone)) fail(400,'手机号码格式不正确');
-        if(await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? FOR UPDATE',[phone,w.author])) fail(409,'已有其他账号使用该手机，请核实身份');
-        await db.execute('UPDATE players SET real_name=?,phone=? WHERE id=?',[name,phone,w.author]);
+        const player=await row(db,'SELECT phone,gender FROM players WHERE id=? FOR UPDATE',[w.author]);
+        const gender=data.gender??player.gender;
+        if(!['M','F'].includes(gender)) fail(400,'请核实登记性别');
+        if(player.phone!==phone&&await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? FOR UPDATE',[phone,w.author])) fail(409,'已有其他账号使用该手机，请核实身份');
+        await db.execute('UPDATE players SET real_name=?,phone=?,gender=? WHERE id=?',[name,phone,gender,w.author]);
       }
       if(ok && ['handover','nominate'].includes(w.kind)) {
         if(!await row(db,"SELECT 1 FROM club_members m JOIN players p ON p.id=m.player_id WHERE m.club_id=? AND m.player_id=? AND p.review_status='approved' FOR UPDATE",[clubId,target])) fail(409,'候选人已不在本馆');
         if(w.kind==='handover'){
           if(club.owner_id!==w.author) fail(409,'负责人已经变动');
-          await db.execute('UPDATE clubs SET owner_id=? WHERE id=?',[target,clubId]);
-          await db.execute('DELETE FROM club_admins WHERE club_id=? AND player_id IN (?,?)',[clubId,target,w.author]);
-          await db.execute("UPDATE players SET role='player' WHERE id=? AND role='club_admin' AND NOT EXISTS(SELECT 1 FROM clubs WHERE owner_id=?) AND NOT EXISTS(SELECT 1 FROM club_admins WHERE player_id=?)",[w.author,w.author,w.author]);
+          await transferOwner(db,club,target);
         } else {
-          if(!await row(db,'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=?',[clubId,w.author])) fail(409,'提名人已无管理权限');
+          if(!await row(db,"SELECT 1 FROM club_admins a JOIN players p ON p.id=a.player_id WHERE a.club_id=? AND a.player_id=? AND p.review_status='approved' FOR SHARE",[clubId,w.author])) fail(409,'提名人当前无管理权限');
           await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)',[clubId,target,me.id]);
         }
         await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player' AND admin=0",[target]);
@@ -119,7 +181,8 @@ export async function communityApi(ctx) {
     if(['authorize','revoke-city'].includes(action)){
       if(!admin) fail(403,'仅平台管理员可授权');
       const player=playerNo(data.number,fail);
-      if(!await row(db,"SELECT 1 FROM players WHERE id=? AND review_status='approved' FOR SHARE",[player])) fail(404,'请核实球员编号');
+      const target=await row(db,'SELECT review_status FROM players WHERE id=? FOR SHARE',[player]);
+      if(!target || (action==='authorize'&&target.review_status!=='approved')) fail(404,'请核实球员编号');
       const province=clean(data.province,'省份',30), city=clean(data.city,'城市',30);
       if(action==='authorize'){
         const days=integer(data.days);
@@ -150,7 +213,7 @@ export async function communityApi(ctx) {
     const auth=await clubAuthority(db,id,me,true);
     if(['primary','leave'].includes(action)){
       if(!await row(db,'SELECT 1 FROM club_members WHERE club_id=? AND player_id=? FOR UPDATE',[id,me.id])) fail(409,'请先入会');
-      if(action==='leave'&&auth.manager) fail(409,'请先完成管理交接或解除管理员身份');
+      if(action==='leave'&&auth.assigned) fail(409,'请先完成管理交接或解除管理员身份');
       if(action==='primary' && await row(db,'SELECT 1 FROM club_closures WHERE club_id=?',[id])) fail(409,'组织已停业');
       if(action==='primary' && player.club_id===id) return {ok:true};
       if(action==='primary'||player.club_id===id) {
@@ -180,7 +243,7 @@ export async function communityApi(ctx) {
     if(action==='remove'){
       if(!auth.canRevoke) fail(403,'仅负责人或平台可清退会员');
       const target=playerNo(data.number,fail);
-      if((await clubAuthority(db,id,{id:target},true)).manager) fail(409,'先解除管理权限');
+      if((await clubAuthority(db,id,{id:target},true)).assigned) fail(409,'先解除管理权限');
       const p=await row(db,'SELECT club_id FROM players WHERE id=? FOR UPDATE',[target]);
       if(p?.club_id===id) {
         if(await hasTeamLock(db,target)||await row(db,'SELECT 1 FROM player_details WHERE player_id=? AND team_lock_until>NOW(3)',[target])) fail(409,'球员仍在团体锁定期');
@@ -210,8 +273,9 @@ export async function communityApi(ctx) {
       if(action==='takeover'){
         if(!admin) fail(403,'仅平台核实后可接管');
         clean(data.reason,'核实说明',300);
-        await db.execute('UPDATE clubs SET owner_id=? WHERE id=?',[target,id]);
-        await db.execute('DELETE FROM club_admins WHERE club_id=? AND player_id=?',[id,target]);
+        await transferOwner(db,club,target);
+        await db.execute(`UPDATE casework SET status='rejected',handler=?,handled_at=NOW(3),reply='平台已核实并办理交接'
+          WHERE kind='handover' AND object_id=? AND status='pending'`,[me.id,id]);
         await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player'",[target]);
         if(club.owner_id) await tell(club.owner_id,'负责人已变更',club.name+' '+data.reason);
         await tell(target,'已接管俱乐部',club.name);

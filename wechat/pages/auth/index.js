@@ -14,7 +14,7 @@ Page({
     phone: '',
     wechatPhoneConfigured: false,
     gender: 'M',
-    city: '徐州市',
+    city: '',
     region: [],
     regionText: '',
     initial_rating: 1100,
@@ -57,7 +57,8 @@ Page({
         if (me.real_name) next.real_name = me.real_name;
         if (me.phone) next.phone = me.phone;
         if (me.gender) next.gender = me.gender;
-        if (me.city) next.city = me.city;
+        // Older provisional accounts received a placeholder city before choosing a region.
+        if (me.city && me.city !== '未填写' && (me.review_status !== 'incomplete' || me.district)) next.city = me.city;
         if (me.province && me.city && me.district) {
           next.region=[me.province,me.city,me.district];
           next.regionText=next.region.join(' · ');
@@ -153,7 +154,7 @@ Page({
     const nickname = this.data.nickname.trim();
     const realName = this.data.real_name.trim();
     const phone = this.data.phone.trim();
-    const city = this.data.city.trim() || '徐州市';
+    const city = this.data.city.trim() || '未填写';
 
     if (!realName) return this.setData({ error: '请填写您的真实姓名' });
     if (!/^1[3-9]\d{9}$/.test(phone)) return this.setData({ error: '请输入有效的 11 位手机号' });
@@ -163,7 +164,7 @@ Page({
       if (!this.data.me) {
         await this.ensureWechatSession();
       }
-      const result = await api('reapply', {
+      const entry = {
         nickname: nickname || undefined,
         real_name: realName,
         phone,
@@ -171,7 +172,17 @@ Page({
         city,
         initial_rating: Number(this.data.initial_rating) || 1100,
         club_id: this.data.club_id || undefined,
-      });
+      };
+      let result=await api('reapply',entry);
+      if(result.needsPhoneConfirmation){
+        const choice=await wx.showModal({
+          title:'请核对登记手机号',
+          content:'该号码已有登记。同号不会合并账号、战绩或权限。'+(this.data.me?.review_status==='incomplete'?'如需找回原电脑账号，请先返回并点「找回原账号」。':'')+'号码填错或无法找回时，请联系平台核实。',
+          cancelText:'返回核对',confirmText:'独立登记',
+        });
+        if(!choice.confirm)return;
+        result=await api('reapply',{...entry,confirm_separate:true});
+      }
       if (this.data.region.length===3) {
         try {await api('community/region',{region:this.data.region});}
         catch (err) {

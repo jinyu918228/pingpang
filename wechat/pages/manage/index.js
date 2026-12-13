@@ -14,8 +14,8 @@ const actions={
   feedback:['提交反馈',[note]],identity:['申请更正登记资料',[note],'请说明需要修改的内容及联系方式，平台核实归属后处理。请勿上传身份证件。'],
   approve:['确认通过',['reply']],reject:['退回申请',['reply']],answer:['答复申诉',['reply'],'若比分有误，请另外在记分页更正。'],
   escalate:['申请平台复核',[],'原有说明和证明将一起转给平台。'],
-  appeal:['成绩申诉',[note],'结赛后 72 小时内可提交。主办方答复后或超时 48 小时可申请平台复核。'],
-  edit:['编辑俱乐部资料',['intro','table_count']],
+  appeal:['成绩申诉',[note],'结赛后 72 小时内可提交。主办方答复后或超时 48 小时可申请平台复核。证明供本人及有权限的主办方和平台人员查看，请遮挡无关信息。'],
+  edit:['编辑俱乐部资料',['intro','table_count'],'简介和封面会公开展示，请勿附上私人信息。'],
   move:['更名或迁址',['name','province','city','district','address',note],'平台核准后更新。原赛事保留原主办馆信息，官方认证需重新申请。'],
   close:['申请停业',[note],'请先处理未结束的赛事。停业后不再接受新会员或发布赛事。'],
   reopen:['申请恢复营业',[note]],
@@ -25,7 +25,7 @@ const actions={
   nominate:['提名管理员',[num,note],'由负责人或平台核实，获准后可以处理会员和本馆赛事。'],
   resign:['辞去本馆管理员',[],'退出管理后保留会员身份。'],
   remove:['清退会员',[num,why],'将解除该会员与本馆的关系，保留历史战绩。'],
-  grant:['授权管理员',[],'可审批本馆入会、发布和管理本馆赛事、录分、提名管理员。'],
+  grant:['授权管理员',[],'请与本人核对球员编号。仅限本馆，可审批入会、维护馆资料、提名管理员、发布和管理赛事、录分、更正成绩及发放赛季分。任免管理员须负责人或平台办理。'],
   revoke:['撤销管理员',[],'立即撤销本馆管理权限，保留会员身份。'],
   penalize:['登记处罚',[why,'penalty_points','star_deduction','suspend_days'],'扣减活跃分或星级，停赛期间暂停发赛和新增授权。'],
   undo:['撤销本次处罚',[why],'撤销后按剩余有效处罚重新计算。'],
@@ -50,9 +50,9 @@ Page({
       this.setData({me,error:'',status:''});
       if(this.appeal){this.show('appeal',{id:this.appeal},'对局 #'+this.appeal,'official/'+this.appeal+'/appeal');this.appeal=null;return;}
       if(this.clubId){
-        const club=(await api('clubs')).find(c=>c.id===this.clubId);
+        const club=(await api('clubs?clubId='+this.clubId)).find(c=>c.id===this.clubId);
         if(!club)throw Error('找不到此俱乐部');
-        const [requests,roster,penalties]=await Promise.all([api('club-requests'),api('clubs/'+club.id+'/members'),api('clubs/'+club.id+'/penalties')]);
+        const [requests,roster,penalties]=await Promise.all([api('club-requests?status=pending&clubId='+club.id),api('clubs/'+club.id+'/members'),api('clubs/'+club.id+'/penalties')]);
         const owner=club.owner_id===me.id;
         const buttons=['edit',...(!club.verified?['certify']:[]),...(owner?['handover',...(club.closed_at?['reopen']:['move','close'])]:[]),...(roster.canRevoke?['remove']:['nominate','resign']),
           ...(me.isPlatformAdmin?['takeover','penalize',...(club.verified?['uncertify']:[])]:[])];
@@ -109,10 +109,11 @@ Page({
     const fields=keys.concat(info.identity?['real_name','phone']:[]).map(key=>({key,label:titles[key],kind:numeric.includes(key)?'number':'text',
       value:['move','edit'].includes(action)?String(club[key]==null?'':club[key]):action==='penalize'&&numeric.includes(key)?'0':''}));
     const proof=action==='certify'?proofNames[club.org_type]:'';
-    this.setData({error:'',form:{action,info,subject,url,title,fields,hint:proof?'按顺序选择图片，仅供平台审核。'+proof:hint||'',proofCount:proof?proof.split('、').length:1,files:[]}});
+    this.setData({error:'',form:{action,info,subject,url,title,fields,hint:proof?'仅本人和平台管理员可查，请遮挡无关信息，按顺序选择图片。'+proof:hint||'',proofCount:proof?proof.split('、').length:1,files:[]}});
     wx.pageScrollTo({scrollTop:0,duration:0});
   },
   input(e){this.setData({['form.fields['+e.currentTarget.dataset.index+'].value']:e.detail.value});},
+  gender(e){this.setData({'form.genderIndex':Number(e.detail.value)});},
   region(e){if(this.data.form.action==='move')this.setData({'form.fields[3].value':e.detail.value[2]});this.setData({'form.fields[1].value':e.detail.value[0],'form.fields[2].value':e.detail.value[1]});},
   async pictures(){
     try{
@@ -134,6 +135,7 @@ Page({
     if(this.data.busy)return;
     const f=this.data.form;
     const payload={...f.info};
+    if(f.info.identity&&f.genderIndex)payload.gender=f.genderIndex===1?'M':'F';
     for(const k of f.fields){
       if(!k.value.trim())return this.setData({error:'请填写'+k.label});
       payload[k.key]=k.key!=='phone'&&numeric.includes(k.key)?Number(k.value):k.value.trim();

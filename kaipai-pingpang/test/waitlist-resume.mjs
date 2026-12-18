@@ -61,8 +61,12 @@ test('候补确认、隐私操作和服务唤醒',async t=>{
   };
   const noticeCount=async(id,p,title='候补名额已到')=>
     (await first('SELECT COUNT(*) n FROM notices WHERE event_id=? AND player_id=? AND title=?',[id,p.id,title])).n;
-  const queued=async(title,holder)=>{
+  const queued=async(title,holder,membersOnly=false)=>{
     const id=await create(title);
+    if(membersOnly) {
+      await sql("INSERT INTO event_access(event_id,scope) VALUES (?,'members')",[id]);
+      for(const p of [a,b,holder,d]) await sql('INSERT IGNORE INTO club_members(club_id,player_id) VALUES (?,?)',[club,p.id]);
+    }
     for (const p of [a,b])await act(p,id,'join');
     for (const p of [holder,d])await act(p,id,'waitlist');
     await act(b,id,'leave');
@@ -179,6 +183,26 @@ test('候补确认、隐私操作和服务唤醒',async t=>{
     await start();
     assert.equal(await noticeCount(id,d),1);
   });
+  for (const stale of [false,true]) {
+    await t.test((stale?'重启清理历史退会记录':'已获候补名额后退会')+'只释放会员赛席位，公开赛保留',async()=>{
+      const p=await register();
+      const memberEvent=await queued('会员赛候补',p,true), openEvent=await queued('公开赛候补',p);
+      if(stale) {
+        await stop(server);
+        await sql('DELETE FROM club_members WHERE club_id=? AND player_id=?',[club,p.id]);
+        await start();
+      } else await p.api('community/leave',{club_id:club});
+      assert.equal(await noticeCount(memberEvent,p,'会员赛候补已取消'),1);
+      assert.equal(await noticeCount(memberEvent,d),1);
+      assert.equal(await noticeCount(openEvent,d),0);
+      assert.deepEqual(await sql('SELECT event_id FROM event_waitlist WHERE player_id=?',[p.id]),[{event_id:openEvent}]);
+      await assert.rejects(act(p,memberEvent,'accept-seat'),/会员/);
+      await act(d,memberEvent,'accept-seat');
+      await act(p,openEvent,'accept-seat');
+      await start();
+      assert.equal(await noticeCount(memberEvent,d),1);
+    });
+  }
   await t.test('团体保留席超时后，唤醒即通知下一队，不要求先进入团体页',async()=>{
     const id=await create('团体候补','team');
     await stop(server);
@@ -190,6 +214,31 @@ test('候补确认、隐私操作和服务唤醒',async t=>{
       assert.deepEqual((await sql('SELECT state FROM team_squads WHERE event_id=? ORDER BY queue_no',[id]))
         .map(r=>r.state),['out','offered']);
       assert.equal(await noticeCount(id,b,'候补有空位，请及时确认'),1);
+    }
+  });
+  await t.test('历史限分队伍超限，开放场次保留补人时间，截止场次保留队伍和原报名',async()=>{
+    await stop(server);
+    const open=await create('限分仍开放','team'),closed=await create('限分已截止','team');
+    for (const id of [open,closed]) {
+      await sql('UPDATE events SET team_rating_cap=4000 WHERE id=?',[id]);
+      await sql('INSERT INTO team_settings(event_id,minimum_players,per_club,fill_hours,offer_minutes) VALUES(?,3,1,2,30)',[id]);
+      const {insertId:squad}=await sql(`INSERT INTO team_squads(event_id,club_id,leader_id,name,state)
+        VALUES(?,?,?,'原参赛队','confirmed')`,[id,club,a.id]);
+      for (const p of [a,b,c]) {
+        await sql(`INSERT INTO team_invitations(squad_id,player_id,status,entry_rating) VALUES(?,?,'accepted',1600)`,[squad,p.id]);
+        await sql('INSERT INTO registrations(event_id,player_id,club_id,entry_rating) VALUES(?,?,?,1600)',[id,p.id,club]);
+      }
+    }
+    await sql('UPDATE events SET deadline=NOW(3)-INTERVAL 1 MINUTE WHERE id=?',[closed]);
+    for(let n=0;n<2;n++) {
+      await start();
+      const pending=(await a.api('team/'+open)).teams[0],prior=(await a.api('team/'+closed)).teams[0];
+      assert.equal(pending.state,'filling');
+      assert.ok(pending.overLimit && Date.parse(pending.until_at)>Date.now());
+      assert.equal(prior.state,'confirmed');
+      assert.ok(prior.overLimit && !prior.until_at);
+      assert.equal(await noticeCount(open,a,'三人阵容超限，请在期限内补人'),1);
+      assert.equal((await first('SELECT COUNT(*) n FROM registrations WHERE event_id IN (?,?)',[open,closed])).n,6);
     }
   });
   await t.test('修复旧数据中失去计时的空位，单场事务失败不丢后续场次，下次定时重试仅通知一次',async()=>{

@@ -36,9 +36,12 @@ const numeric=['days','phone','table_count','penalty_points','star_deduction','s
 const qt=id=>'QT-'+String(id).padStart(8,'0');
 function describe(w){
   const payload=w.payload||{};
+  const scores=games=>Array.isArray(games) && games.length && games.every(g=>Array.isArray(g)&&g.length===2)
+    ? games.map(g=>g.join(':')).join('  ') : '';
+  const previous=scores(payload.old), next=scores(payload.games);
   return {...w,when:stamp(w.created_at),label:w.kind==='award'?'赛季名次复核':names[w.kind],state:states[w.status],
     subject:w.kind==='award'?w.title+' · '+w.changes:w.title?w.title+' · '+w.an+' 对 '+w.bn:[w.name,w.nickname,w.number,payload.name,payload.province,payload.city,payload.district,payload.address,payload.target?('接任 '+qt(payload.target)):''].filter(Boolean).join(' · '),
-    comparison:w.kind==='correction'?payload.old.map(x=>x.join(':')).join('  ')+' → '+payload.games.map(x=>x.join(':')).join('  '):''};
+    comparison:w.kind==='correction'&&previous&&next?previous+' → '+next:''};
 }
 Page({
   data:{busy:false,form:null,club:null,me:null,tab:'cases',items:[],notices:[],error:'',status:'加载中…'},
@@ -143,9 +146,10 @@ Page({
       info.id=w.id;subject=w.label+' · '+w.subject;
       if(['appeal','correction'].includes(w.kind))url='official/'+w.id+'/'+action;
       if(w.kind==='award')url='awards/'+w.id+'/'+action;
-      if(w.kind==='correction'&&action==='approve'&&w.payload.drawDecision){
-        info.drawDecision=w.payload.drawDecision;
-        subject+=' · '+w.comparison+'。'+w.payload.drawImpact;
+      if(w.kind==='correction'&&action==='approve'){
+        if(w.payload?.drawDecision)info.drawDecision=w.payload.drawDecision;
+        const impact=w.payload?.drawImpact||w.payload?.awardImpact;
+        if(impact)subject+=' · '+w.comparison+'。'+impact;
       }
       if(w.kind==='identity'&&action==='approve')info.identity=true;
     }

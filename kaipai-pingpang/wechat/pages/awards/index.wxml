@@ -3,6 +3,7 @@
   <view wx:if="{{title}}" class="card">
     <view class="heading">{{title}}</view>
     <view class="sub-text">仅有确认赛果的参赛者可获分。互换冠亚军请同时选好两个人。误发时点原名次，选「撤销名次及本场赛季分」。</view>
+    <view class="sub-text">单打按完整名单核对，四强含冠亚军，八强含前四名，十六强含前八名。分批补发也计入总人数。</view>
     <view wx:for="{{people}}" wx:key="id" class="entry">
       <view>{{item.nickname}}<view class="sub-text">{{item.number}}</view><view wx:if="{{item.withdrawOnly}}" class="sub-text">缺有效参赛记录，仅可撤销</view></view>
       <picker range="{{item.labels}}" disabled="{{busy}}" value="{{item.index}}" data-index="{{index}}" bindchange="pick">

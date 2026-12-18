@@ -184,18 +184,30 @@ Page({
     wx.switchTab({url:'/pages/events/index'});
   },
   openJudge(e) {
-    const m=this.data.page.games[Number(e.currentTarget.dataset.index)];
-    const playerId=e.currentTarget.dataset.id;
-    const tie=this.data.page.stage==='tie';
-    const score=m.reported?m.reported.score:['',''];
+    const {page}=this.data;
+    const m=page.games[Number(e.currentTarget.dataset.index)];
+    const report=m.reported;
+    const playerId=report?.playerId??e.currentTarget.dataset.id;
+    const tie=page.stage==='tie';
+    const score=report?.score||['',''];
     this.setData({judge:{title:tie?m.pair:'确认 '+(m.a===playerId?m.an:m.bn)+' 弃权',tie,table:m.table_no,matchId:m.match,
-      a:score[0],b:score[1],pending:!!m.reported,playerId,reason:'',partial:''}});
+      rev:page.rev,a:score[0],b:score[1],pending:!!report,playerId,reason:report?.reason||'',
+      partial:(report?.partial||[]).map(pair=>pair.join(':')).join(' '),
+      own:!!report&&report.by===page.meId,conflict:!!report&&[m.a,m.b].includes(report.by)}});
   },
   judgeInput(e){this.setData({['judge.'+e.currentTarget.dataset.key]:e.detail.value});},
   cancelJudge(){this.setData({judge:null,error:''});},
+  returnJudge() {
+    const j=this.data.judge;
+    if(!j?.pending)return;
+    wx.showModal({title:'退回重录',content:'第 '+j.table+' 台的本次记录将撤回，重录后需重新复核。',success:r=>{
+      if(r.confirm)this.send('judge',{rev:j.rev,table:j.table,returnReport:true});
+    }});
+  },
   submitJudge() {
     const j=this.data.judge;
-    const payload={table:j.table,playerId:j.playerId,matchId:j.matchId};
+    if(!j||j.own||j.conflict)return;
+    const payload={rev:j.rev,table:j.table,playerId:j.playerId,matchId:j.matchId};
     if(j.tie) {
       if (j.a===''||j.b==='') return wx.showToast({title:'请填写双方比分',icon:'none'});
       payload.score=[Number(j.a),Number(j.b)];
@@ -203,7 +215,9 @@ Page({
       payload.reason=j.reason;
       if(j.partial.trim()) payload.partial=j.partial.trim().split(/[，,、\s]+/).map(x=>x.split(/[:：-]/).map(Number));
     }
-    wx.showModal({title:j.title,content:j.tie?'本次只判断并列名次，不发放水平分。':'循环赛中弃权者退出循环排名，淘汰赛中对手晋级，弃权局不计水平分。',success:r=>{
+    const message=j.tie?'本次只判断并列名次，不发放水平分。':'循环赛中弃权者退出循环排名，淘汰赛中对手晋级，弃权局不计水平分。';
+    const review=this.data.page.doubleCheck&&!j.pending?'提交后须由另一位未参赛的管理员复核。':'';
+    wx.showModal({title:j.title,content:message+review,success:r=>{
       if(r.confirm)this.send('judge',payload);
     }});
   },

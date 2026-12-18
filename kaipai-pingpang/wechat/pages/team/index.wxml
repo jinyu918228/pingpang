@@ -19,6 +19,7 @@
     <view wx:if="{{open}}" class="card">
       <view class="heading">由领队邀请，球员本人确认</view>
       <view class="sub-text">只能代表主战俱乐部，每人限一队。人数达标后按顺序分配名额。待补人和待领队确认的队伍暂时占位，超时释放。</view>
+      <view wx:if="{{event.team_rating_cap}}" class="sub-text">限分赛须至少有三位队员的报名核定分合计不超过 {{event.team_rating_cap}} 分，才可报名或候补。排阵时按实际出场人数核对总分。</view>
       <button wx:if="{{!meId}}" bindtap="login">登录查看邀请</button>
       <button wx:elif="{{clubs.length}}" bindtap="openPeople" data-action="create">建队并指定领队</button>
     </view>
@@ -67,6 +68,8 @@
       <view class="spread"><view class="heading">{{s.name}}</view><text class="tag {{s.state === 'confirmed' ? 'green' : 'amber'}}">{{s.caption}}</text></view>
       <view wx:if="{{!legacy}}" class="sub-text">{{s.club_name}} · 领队 {{s.leader}}</view>
       <view>已确认 {{s.count}} 人{{s.missing ? ' · 还差 ' + s.missing + ' 人' : ''}}</view>
+      <view wx:if="{{open && s.overLimit}}" class="deadline">三人阵容超限，请在截止前补充符合限分条件的队员。</view>
+      <view wx:if="{{closed && !stopped && s.overLimit && s.state==='confirmed'}}" class="deadline">报名已截止，原队伍保留。三人阵容超限，无法排阵，请联系主办方核对。</view>
       <view wx:if="{{open && s.until}}" class="deadline">{{s.state === 'offered' ? '领队确认' : '补人'}}截止 {{s.until}}</view>
       <view wx:if="{{open && s.state === 'waiting'}}" class="deadline">{{s.fullClub ? '本馆已达上限' : '赛场名额已满'}} · 候补序号 {{s.queue_no}}</view>
       <view wx:if="{{open && s.state === 'offered' && s.leaderAccess}}" class="row">

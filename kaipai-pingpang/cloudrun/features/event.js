@@ -3,7 +3,7 @@ import {eventPlayer} from './event-identity.js';
 import { eventTiers } from '../rules.js';
 import { publicName,photoRef,visible } from './public.js';
 import { playerNo,numberOf } from './official.js';
-import {settleTeamDeadline} from './team.js';
+import {settleTeamDeadline,teamResultSql} from './team.js';
 import {createHash} from 'node:crypto';
 
 const local = when => new Date(+when + 8 * 3600000).toISOString().slice(0,16).replace('T',' ');
@@ -14,6 +14,15 @@ const clock = (value, fail) => {
 };
 const display = e => [local(e.starts_at), e.city, e.venue, e.fee_yuan+'元', '截止 '+local(e.deadline)].join(' · ');
 const dutyTitle={publisher:'发布人',lead:'当班负责人',backup:'替班人',desk:'前台核对'};
+
+export function eventFee(value,fail,previous){
+  const fee=Number(value);
+  // Legacy events may retain an old price when only the schedule is edited.
+  if(!['number','string'].includes(typeof value) || !String(value).trim() ||
+      !Number.isSafeInteger(fee) || fee<0 || (fee>2000 && fee!==previous))
+    fail(400,'赛务费须为 0 至 2000 元的整数');
+  return fee;
+}
 
 export async function publication(db,actor,data,fail) {
   const key=data.publish_key;
@@ -75,6 +84,11 @@ export async function checkAccess(db,event,playerId,row,fail) {
     fail(403,'本场仅限受邀球友报名');
 }
 
+export async function checkHostOpen(db,clubId,row,fail) {
+  if (clubId && await row(db,'SELECT 1 FROM club_closures WHERE club_id=? FOR SHARE',[clubId]))
+    fail(409,'主办方已停业，暂停调整赛事和接受报名');
+}
+
 export function changePolicy(before, after, hours, now) {
   const major = day(before.starts_at) !== day(after.starts_at)
     || Math.abs(after.starts_at - before.starts_at) > 7200000
@@ -95,15 +109,25 @@ export async function releaseExpired(db, id) {
 
 // Called with the event row locked. Queued players do not count as entrants until they explicitly accept.
 export async function advanceWaitlist(db,id) {
-  const [[event]]=await db.execute(`SELECT e.capacity,e.title,e.deadline,r.offer_minutes,
+  const [[event]]=await db.execute(`SELECT e.capacity,e.title,e.deadline,r.offer_minutes,e.club_id,a.scope,
     e.deadline>NOW(3) AND c.cancelled_at IS NULL AND c.ended_at IS NULL AND l.event_id IS NULL
+    AND NOT EXISTS(SELECT 1 FROM club_closures cc WHERE cc.club_id=e.club_id)
     AND (de.phase IS NULL OR de.phase='open') AS accepting
     FROM events e JOIN event_wait_rules r ON r.event_id=e.id
+    LEFT JOIN event_access a ON a.event_id=e.id
     LEFT JOIN event_control c ON c.event_id=e.id LEFT JOIN live_sessions l ON l.event_id=e.id
     LEFT JOIN draw_events de ON de.event_id=e.id WHERE e.id=? AND e.format='singles'`,[id]);
   if (!event?.offer_minutes) return {enabled:false,held:0};
   await db.execute('DELETE FROM event_waitlist WHERE event_id=? AND offer_until<=NOW(3)',[id]);
   if (!event.accepting) return {enabled:false,held:0};
+  // A queue created before membership changes released offers may still have
+  // former members, including the current holder of the last seat.
+  if (event.scope==='members') {
+    const [invalid]=await db.execute(`SELECT w.player_id FROM event_waitlist w
+      LEFT JOIN club_members cm ON cm.club_id=? AND cm.player_id=w.player_id
+      WHERE w.event_id=? AND cm.player_id IS NULL FOR UPDATE OF w`,[event.club_id,id]);
+    for (const {player_id} of invalid) await removeMemberSeat(db,id,player_id,event.title);
+  }
   const [[{n}]]=await db.execute('SELECT COUNT(*) n FROM registrations WHERE event_id=?',[id]);
   const [queue]=await db.execute('SELECT seq,player_id,offer_until FROM event_waitlist WHERE event_id=? ORDER BY seq',[id]);
   let held=queue.filter(p=>p.offer_until).length;
@@ -120,13 +144,22 @@ export async function advanceWaitlist(db,id) {
   return {enabled:true,held};
 }
 
-// Account erasure and promotion commit together. Lock the events in a stable
-// order before changing their queues. No action is needed for a mere withdrawal of consent.
-export async function removeFromWaitlists(db,player) {
-  const [events]=await db.execute(`SELECT e.id FROM event_waitlist w JOIN events e ON e.id=w.event_id
-    WHERE w.player_id=? ORDER BY e.id FOR UPDATE OF e`,[player]);
-  for (const {id} of events) {
-    await db.execute('DELETE FROM event_waitlist WHERE event_id=? AND player_id=?',[id,player]);
+async function removeMemberSeat(db,id,player,title) {
+  const [removed]=await db.execute('DELETE FROM event_waitlist WHERE event_id=? AND player_id=?',[id,player]);
+  if (removed.affectedRows) await db.execute(`INSERT INTO notices(player_id,event_id,title,detail)
+    VALUES(?,?,'会员赛候补已取消',?)`,[player,id,title+' · 会员关系已解除，候补资格已失效。']);
+}
+
+// Account erasure releases every offer. Leaving a club releases only its
+// members-only offers, without changing public or invited registrations.
+export async function removeFromWaitlists(db,player,clubId=null) {
+  const [events]=await db.execute(`SELECT e.id,e.title FROM event_waitlist w JOIN events e ON e.id=w.event_id
+    WHERE w.player_id=? ${clubId===null?'':`AND e.club_id=? AND EXISTS(
+      SELECT 1 FROM event_access a WHERE a.event_id=e.id AND a.scope='members')`}
+    ORDER BY e.id FOR UPDATE OF e`,clubId===null?[player]:[player,clubId]);
+  for (const {id,title} of events) {
+    if (clubId===null) await db.execute('DELETE FROM event_waitlist WHERE event_id=? AND player_id=?',[id,player]);
+    else await removeMemberSeat(db,id,player,title);
     await releaseExpired(db,id);
     await advanceWaitlist(db,id);
   }
@@ -137,9 +170,12 @@ export async function removeFromWaitlists(db,player) {
 // recheck the full eligibility and capacity rules under the normal event lock.
 const abandonedOffers = `UNION SELECT e.id FROM events e JOIN event_wait_rules r ON r.event_id=e.id
   WHERE e.id>? AND e.deadline>NOW(3) AND e.format='singles' AND r.offer_minutes>0
-    AND EXISTS(SELECT 1 FROM event_waitlist w WHERE w.event_id=e.id AND w.offer_until IS NULL)
+    AND ((EXISTS(SELECT 1 FROM event_waitlist w WHERE w.event_id=e.id AND w.offer_until IS NULL)
     AND e.capacity>(SELECT COUNT(*) FROM registrations WHERE event_id=e.id)
-      +(SELECT COUNT(*) FROM event_waitlist WHERE event_id=e.id AND offer_until>NOW(3))`;
+      +(SELECT COUNT(*) FROM event_waitlist WHERE event_id=e.id AND offer_until>NOW(3)))
+    OR EXISTS(SELECT 1 FROM event_waitlist w JOIN event_access a ON a.event_id=w.event_id
+      WHERE w.event_id=e.id AND a.scope='members' AND NOT EXISTS(
+        SELECT 1 FROM club_members cm WHERE cm.club_id=e.club_id AND cm.player_id=w.player_id)))`;
 
 async function* pendingEvents(pool,catchUp) {
   let after=0;
@@ -219,9 +255,14 @@ async function roster(ctx, db, e) {
         OR EXISTS(SELECT 1 FROM team_invitations i JOIN team_squads t ON t.id=i.squad_id
           WHERE i.player_id=p.id AND t.event_id=r.event_id AND i.status='accepted' AND t.state='confirmed'))
     ORDER BY r.created_at,p.id`,[e.id,internal]);
-  const accounts = manager ? await rows(db,`SELECT p.id,${publicName('p')} nickname,${visible('p.id')} published,pay.status AS payment
-    FROM event_payments pay JOIN players p ON p.id=pay.player_id WHERE pay.event_id=? AND NOT EXISTS(
-      SELECT 1 FROM registrations r WHERE r.event_id=pay.event_id AND r.player_id=pay.player_id)`,[e.id]) : [];
+  // Cancelled teams can still have registrations in a non-confirmed state.
+  // Every payment must then be actionable exactly once, even off the roster.
+  const onRoster=new Set(people.map(p=>p.id));
+  const accounts = manager ? (await rows(db,`SELECT p.id,${publicName('p')} nickname,${visible('p.id')} published,pay.status AS payment
+    FROM event_payments pay JOIN players p ON p.id=pay.player_id WHERE pay.event_id=? AND
+      (EXISTS(SELECT 1 FROM event_control c WHERE c.event_id=pay.event_id AND c.cancelled_at IS NOT NULL)
+       OR NOT EXISTS(SELECT 1 FROM registrations r WHERE r.event_id=pay.event_id AND r.player_id=pay.player_id))`,
+    [e.id])).filter(p=>!onRoster.has(p.id)) : [];
   const receipts=manager ? await rows(db,`SELECT r.id,r.status,r.amount_yuan,r.due_yuan,r.created_at,
     r.player_id,${publicName('p')} nickname,${visible('p.id')} published,
     r.actor,${publicName('a')} handled_by,${visible('a.id')} actor_published
@@ -286,6 +327,7 @@ export async function eventApi(ctx) {
       return {ok:true};
     }
     if (controls.cancelled_at || controls.ended_at) fail(409,'本场已取消或已结束');
+    if (['change','reopen','confirm'].includes(op)) await checkHostOpen(db,e.club_id,row,fail);
     if (op==='duty') {
       const role=data.duty;
       if(!['lead','backup','desk'].includes(role)) fail(400,'请选择当班、替班或前台');
@@ -403,6 +445,8 @@ export async function eventApi(ctx) {
       await log({played:m.played});
       return {ok:true};
     }
+    if (e.format==='team' && await row(db,`SELECT 1 FROM events e WHERE e.id=? AND ${teamResultSql}`,[id]))
+      fail(409,'已有团体裁定或结算结果，不能取消或调整赛事');
     if (await row(db,"SELECT 1 FROM matches WHERE event_id=? AND (status<>'void' OR dispute='manual-exit') LIMIT 1",[id])) fail(409,'已有对阵，请先处理对阵');
     if (Number(data.revision)!==controls.revision) fail(409,'赛事信息已更新，请刷新后重试');
     if (mine) {
@@ -450,8 +494,7 @@ export async function eventApi(ctx) {
       updated.city=clean(data.city,'城市',40);
       updated.venue=clean(data.venue,'场地',100);
       updated.capacity=integer(data.capacity,'名额上限');
-      updated.fee_yuan=Number(data.fee_yuan);
-      if (!Number.isInteger(updated.fee_yuan) || updated.fee_yuan<0 || updated.fee_yuan>2000 || data.fee_yuan==='') fail(400,'请核对费用');
+      updated.fee_yuan=eventFee(data.fee_yuan,fail,e.fee_yuan);
       if (!locked) updated.deadline=clock(data.deadline,fail);
     }
     if (updated.starts_at<=now || updated.deadline>updated.starts_at || ((!locked || op==='reopen') && updated.deadline<=now))

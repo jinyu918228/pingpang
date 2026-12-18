@@ -4,18 +4,18 @@ import { validatePartial } from './team.js';
 import { publicName,visible as isPublic } from './public.js';
 import { eventAlias, anonymousName } from './event-identity.js';
 import { requireDraw as check, digest, settings, estimate, makeSheet, resolveGroups, correctionPlan,
-  nextStep, outcome, finalTable, suggestedGroups } from './draw-engine.js';
+  nextStep, outcome, finalTable, suggestedGroups, withRatingDeltas } from './draw-engine.js';
 
 const rows=async(db,sql,args=[]) => (await db.execute(sql,args))[0];
 const row=async(db,sql,args=[]) => (await rows(db,sql,args))[0];
 const json=JSON.stringify;
 const lookup=(list,id)=>list.find(x=>x.id===id);
-const contextHash=(event,draw,roster,results=[])=>digest([event.starts_at,event.deadline,event.season_id,
+const contextHash=(event,draw,roster,results,control)=>digest([event.starts_at,event.deadline,event.season_id,!!control?.double_check,
   event.best_of,draw.phase,draw.config,draw.sheet,roster.map(p=>[p.id,p.rating,p.club_id,p.checked]),results]);
 
 async function getResults(db,event,draw) {
   if (!draw.sheet) return [];
-  const matches=await rows(db,`SELECT m.id, m.a,m.b,m.status,m.games,m.reporter,d.wave_no,d.table_no,
+  const matches=await rows(db,`SELECT m.id, m.a,m.b,m.status,m.games,m.reporter,m.dispute,d.wave_no,d.table_no,
       d.stage,d.withdrawn_player,d.reason,d.partial,COALESCE(s.revision,0) revision,
       a.after_rating-a.before_rating AS a_delta, b.after_rating-b.before_rating AS b_delta
     FROM draw_matches d JOIN matches m ON m.id=d.match_id AND m.event_id=d.event_id
@@ -146,42 +146,81 @@ function preview(event,draw,roster,raw) {
     count:checked.length};
 }
 
+// Use the same match state as other pending rulings. Ordinary scoring cannot
+// race a pending exit or reuse a score form opened before a return.
+async function exitStatus(db,m,status) {
+  const [changed]=await db.execute('UPDATE matches SET status=?,dispute=? WHERE id=? AND status=?',
+    [status,status==='disputed'?'draw-exit':null,m.id,m.status]);
+  check(changed.affectedRows===1,'对局已变化，请刷新后重新核对');
+  await db.execute(`INSERT INTO score_state(match_id,revision) VALUES(?,1)
+    ON DUPLICATE KEY UPDATE revision=revision+1,a_ok=0,b_ok=0`,[m.id]);
+}
+
 async function adjudicate(db,event,draw,results,data,me,control) {
   check(event.starts_at<=new Date(),'尚未开赛，不能裁定');
   const {sheet}=draw, wave=sheet.waves[sheet.cursor];
   const game=wave.games[Number(data.table)-1];
   check(game && !game.skip,'请选择当前正在比赛的球台');
-  const id=Number(data.playerId);
-  if (wave.stage==='tie') {
-    check(!game.win,'加赛已裁定');
+  const tie=wave.stage==='tie', pending=game.reported;
+  const m=tie?null:lookup(results,game.match);
+  check(me.id!==game.a && me.id!==game.b,'请未参加该场的其他管理员处理裁定',403);
+  if (tie) check(!game.win,'加赛已裁定');
+  else check(pending ? m?.status==='disputed' && m.dispute==='draw-exit' : m?.status==='scheduled',
+    '仅可裁定尚未提交比分的对局');
+  if (data.returnReport===true) {
+    check(pending,'当前没有待复核的裁定');
+    if (!tie) await exitStatus(db,m,'scheduled');
+    // A second submission of the same score must invalidate the first review.
+    sheet.judgeRevision=(sheet.judgeRevision??0)+1;
+    delete game.reported;
+    await db.execute("INSERT INTO operations(actor,action,target,detail) VALUES (?,'draw-return',?,?)",
+      [me.id,event.id,json({wave:sheet.cursor+1,table:Number(data.table),by:pending.by})]);
+    return;
+  }
+  if (pending) {
+    check(me.id!==pending.by,'请另一位管理员复核或退回重录');
+    check(![game.a,game.b].includes(pending.by),'本场参赛者已录入，请退回后由其他管理员重新提交');
+  }
+  if (tie) {
     check(Array.isArray(data.score)&&data.score.length===2,'请填写双方加赛比分',400);
     const [a,b]=data.score;
     check([a,b].every(x=>Number.isSafeInteger(x)&& x>=0 && x<10000) &&
       ((Math.max(a,b)===11 && Math.min(a,b)<=9)||(Math.max(a,b)>11 && Math.abs(a-b)===2)), '请填写一局完整比分',400);
-    if (control?.double_check && !game.reported) {
+    if (control?.double_check && !pending) {
       game.reported={score:[a,b],by:me.id};
     } else {
-      if (game.reported) check(me.id!==game.reported.by && json([a,b])===json(game.reported.score),'加赛请另一位管理员核对已录比分');
-      check(me.id!==game.a && me.id!==game.b,'本人参赛的加赛请其他管理员裁定');
+      if (pending) {
+        check(json([a,b])===json(pending.score),'加赛比分不符，请退回重录');
+        game.reportedBy=pending.by;
+        delete game.reported;
+      }
       game.win=a>b?game.a:game.b;
       game.games=[[a,b]];
       game.judge=me.id;
     }
     return;
   }
+  const id=Number(data.playerId);
   check(data.matchId===game.match && [game.a,game.b].includes(id),'请核对本人所在的对局');
-  const m=lookup(results,game.match);
-  check(m?.status==='scheduled','仅可裁定尚未提交比分的对局');
-  check(me.id!==game.a && me.id!==game.b,'请未参加该场的其他管理员裁定弃权');
   const reason=String(data.reason??'').trim();
   check(reason && reason.length<=150,'请填写缺席或伤退原因（不超过 150 字）',400);
   const partial=data.partial??[];
   validatePartial(partial.length?'retired':'absent',partial,event.best_of);
+  if (pending) {
+    check(id===pending.playerId && reason===pending.reason && json(partial)===json(pending.partial),
+      '弃权方、原因或中断局分不符，请退回重录');
+    game.reportedBy=pending.by;
+    delete game.reported;
+  } else if (control?.double_check) {
+    game.reported={playerId:id,reason,partial,by:me.id};
+    await exitStatus(db,m,'disputed');
+    return;
+  }
   if (wave.stage==='group') {
     check(!results.some(r=>r.stage==='group' && r.status==='reported' && [r.a,r.b].includes(id)),'请先核对待确认比分');
     if (!sheet.withdrawn.includes(id)) sheet.withdrawn.push(id);
   }
-  await db.execute("UPDATE matches SET status='void' WHERE id=? AND status='scheduled'",[game.match]);
+  await exitStatus(db,m,'void');
   await db.execute('UPDATE draw_matches SET withdrawn_player=?,reason=?,judged_by=?,partial=? WHERE match_id=?',
     [id,reason,me.id,json(partial),game.match]);
 }
@@ -206,7 +245,7 @@ function view(event,draw,roster,results,manager,me,control,pendingRuling) {
     roster:entries,checked:roster.filter(p=>p.checked).length,
     cancelled:Boolean(control?.cancelled_at),ended:!!control?.ended_at,
     doubleCheck:Boolean(control?.double_check),pendingRuling};
-  if (manager) out.rev=contextHash(event,draw,roster,results);
+  if (manager) out.rev=contextHash(event,draw,roster,results,control);
   if (!sheet) return out;
   const ready=phase==='playing'&&!pendingRuling?progress(draw,results,event.tier):{};
   const wave=sheet.waves[sheet.cursor];
@@ -229,7 +268,7 @@ function view(event,draw,roster,results,manager,me,control,pendingRuling) {
   });
   const resolved=resolveGroups(sheet,results,config);
   const completeGroups=phase==='ended'||wave.stage!=='group'||(sheet.cursor===sheet.waves.length-1 && ready.action);
-  const standings=draw.standings??ready.standings;
+  const standings=draw.standings?withRatingDeltas(draw.standings,results):ready.standings;
   const lots=sheet.lots??ready.proposed?.lots??[];
   return {...out,groups:sheet.groups.map(group=>group.map(ref)),wave:sheet.cursor+1,stage:wave.stage,round:wave.round,games,
     rulings:privatePractice?[]:(sheet.rulings||[]).map(({matchId,summary})=>({matchId,summary})),
@@ -278,7 +317,7 @@ export async function drawApi(ctx) {
       ORDER BY r.created_at,r.player_id`,[id]);
     const results=await getResults(db,event,draw);
     if (!action) return view(event,draw,roster,results,manager,me,control,pendingRuling);
-    const rev=contextHash(event,draw,roster,results);
+    const rev=contextHash(event,draw,roster,results,control);
     if (action==='configure') {
       check(!draw.sheet,'开赛后不能改赛制');
       check(!await row(db,'SELECT 1 FROM matches WHERE event_id=? LIMIT 1',[id]) &&

@@ -36,7 +36,7 @@ async function erase(db,id,close,{row,fail}){
   if(await row(db,`SELECT 1 FROM events e LEFT JOIN event_control ec ON ec.event_id=e.id LEFT JOIN live_sessions ls ON ls.event_id=e.id
     WHERE ec.cancelled_at IS NULL AND COALESCE(ec.ended_at,ls.ended_at) IS NULL AND (
     EXISTS(SELECT 1 FROM registrations WHERE event_id=e.id AND player_id=?) OR
-    EXISTS(SELECT 1 FROM event_duty WHERE event_id=e.id AND player_id=?) OR
+    EXISTS(SELECT 1 FROM event_duty WHERE event_id=e.id AND player_id=? AND duty<>'publisher') OR
     EXISTS(SELECT 1 FROM officials WHERE event_id=e.id AND player_id=?) OR
     EXISTS(SELECT 1 FROM team_squads WHERE event_id=e.id AND leader_id=? AND state<>'out'))
     LIMIT 1 FOR UPDATE`,[id,id,id,id]))

@@ -2,6 +2,7 @@ import {numberOf,playerNo} from './official.js';
 import {publicName,playerCity,eligibleAdult,hasPlatformRole} from './public.js';
 import {lockPhoneSlot} from './identity.js';
 import {caseText,evidenceExpired,noticeDetail} from './retention.js';
+import {removeFromWaitlists} from './event.js';
 const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
 
 // Use the player's stable number for the final action. Search results contain
@@ -88,13 +89,14 @@ export async function communityApi(ctx) {
       const w=await row(pool,`SELECT w.author,w.payload FROM casework w WHERE w.kind='certify' AND w.id=?
         AND w.payload IS NOT NULL AND NOT ${evidenceExpired}`,[integer(ctx.urlObj.searchParams.get('id'))]);
       if(!w||(!admin&&w.author!==me.id)) fail(403,'无权查看材料');
-      return w.payload;
+      return {files:w.payload.files};
     }
     fail(404,'页面不存在');
   }
   return transaction(async db=>{
-    const record=async(target,detail={})=>db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',
-      [me.id,action,target,JSON.stringify(detail)]);
+    const record=async(target,detail={},operation=action)=>db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',
+      [me.id,operation,target,JSON.stringify(detail)]);
+    const venueVersion=club=>ctx.digest(JSON.stringify([club.name,club.province,club.city,club.district,club.address]));
     const tell=async(to,title,detail)=>db.execute('INSERT INTO notices(player_id,title,detail) VALUES (?,?,?)',[to,title,detail.slice(0,500)]);
     const submit=async(kind,id,detail,payload={})=>{
       if(kind!=='feedback' && await row(db,"SELECT 1 FROM casework WHERE kind=? AND object_id=? AND status='pending' FOR UPDATE",[kind,id])) fail(409,'已有申请，请先查看进度');
@@ -134,7 +136,7 @@ export async function communityApi(ctx) {
       fail(403,'请先完成参赛登记或处理复核');
     if(['approve','reject'].includes(action)) {
       const w=await row(db,"SELECT * FROM casework WHERE id=? AND kind IN ('certify','handover','nominate','feedback','identity','move','close','reopen') FOR UPDATE",[integer(data.id)]);
-      if(!w||w.status!=='pending') fail(409,'申请已处理');
+      if(!w||w.status!=='pending') fail(409,w?.kind==='certify'?'认证申请已处理，请刷新后核对是否需要重新申请':'申请已处理');
       const ok=action==='approve', clubId=w.object_id, target=w.payload?.target;
       const club=await row(db,'SELECT * FROM clubs WHERE id=? FOR UPDATE',[clubId]);
       const reply=clean(data.reply,'处理说明',500);
@@ -154,10 +156,26 @@ export async function communityApi(ctx) {
             const v=w.payload;
             await db.execute('UPDATE clubs SET name=?,province=?,city=?,district=?,address=?,verified=0 WHERE id=?',[v.name,v.province,v.city,v.district,v.address,clubId]);
             await db.execute('UPDATE club_details SET certified=0 WHERE club_id=?',[clubId]);
+            // Close the old request under the same club lock as the move.
+            // Keep its evidence on the normal post-decision retention clock.
+            const previous=await rows(db,`SELECT id,author FROM casework
+              WHERE kind='certify' AND object_id=? AND status='pending' FOR UPDATE`,[clubId]);
+            for (const cert of previous) {
+              const explanation='俱乐部已更名或迁址，请按最新资料重新申请认证';
+              await db.execute("UPDATE casework SET status='rejected',reply=?,handler=?,handled_at=NOW(3) WHERE id=?",
+                [explanation,me.id,cert.id]);
+              await tell(cert.author,'认证申请已退回',explanation);
+              await record(cert.id,{kind:'certify',status:'rejected',move:w.id},'reject');
+            }
           }
         }
       }
       if(ok && w.kind==='certify') {
+        // Older requests have no venue fingerprint. Check their move history.
+        const changed=w.payload?.venueVersion ? w.payload.venueVersion!==venueVersion(club) :
+          await row(db,`SELECT 1 FROM casework WHERE kind='move' AND object_id=? AND status='approved'
+            AND handled_at>=? LIMIT 1 FOR SHARE`,[clubId,w.created_at]);
+        if(changed)fail(409,'提交后俱乐部已更名或迁址，请退回并重新申请认证');
         await db.execute('UPDATE club_details SET certified=1 WHERE club_id=?',[clubId]);
         await db.execute('UPDATE clubs SET verified=1 WHERE id=?',[clubId]);
       }
@@ -236,7 +254,10 @@ export async function communityApi(ctx) {
         await db.execute('UPDATE players SET club_id=?,club_bound_at=NOW(3) WHERE id=?',[action==='primary'?id:null,me.id]);
         if(d.team_lock_until && action==='primary') await db.execute('UPDATE player_details SET team_lock_until=NOW(3)+INTERVAL 90 DAY WHERE player_id=?',[me.id]);
       }
-      if(action==='leave') await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,me.id]);
+      if(action==='leave') {
+        await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,me.id]);
+        await removeFromWaitlists(db,me.id,id);
+      }
       await record(id,{previous:player.club_id});return {ok:true};
     }
     if(action==='resign') {
@@ -264,6 +285,7 @@ export async function communityApi(ctx) {
       }
       const [deleted]=await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,target]);
       if(!deleted.affectedRows) fail(409,'该球员已不在本馆');
+      await removeFromWaitlists(db,target,id);
       await tell(target,'会员关系已解除',club.name+' · '+clean(data.reason,'清退说明',200));
     } else if(action==='edit') {
       if(club.org_type==='venue'&&!data.table_count)fail(400,'实体球馆请填写实际可用球台数');
@@ -274,7 +296,7 @@ export async function communityApi(ctx) {
       const files=data.files;
       const {kind}=await row(db,'SELECT kind FROM club_details WHERE club_id=?',[id]);
       if(!Array.isArray(files)||files.length!==(['company','association'].includes(kind)?2:3)||files.some(f=>!/^data:image\/(jpeg|png);base64,[\w+/=]{30,230000}$/.test(f))) fail(400,'请按组织类型提交压缩后的材料');
-      return submit('certify',id,data.detail,{files});
+      return submit('certify',id,data.detail,{files,venueVersion:venueVersion(club)});
     } else if(action==='uncertify'&&admin) {
       const reason=clean(data.reason,'原因',300);
       await db.execute('UPDATE club_details SET certified=0 WHERE club_id=?',[id]);

@@ -185,6 +185,9 @@ export async function applyScore(db,ctx,event,m,action,data) {
         await db.query('ROLLBACK TO SAVEPOINT assess_score');
     }
     if(review) {
+      if(!before&&event.format==='singles'&&event.tier!=='T0'&&changed){
+        impact.awardImpact='批准后，两人仅一场有效对局且冠亚军已发齐的，按新胜负更新名次和赛季分。其他手动单打撤回对局双方已发名次和赛季分，由主办方重新核对。旧名次申请将退回。';
+      }
       if (await one(db,"SELECT 1 FROM casework WHERE kind='correction' AND object_id=? AND status='pending'",[m.id])) fail(409,'更正已在审核中');
       await db.execute("INSERT INTO casework(author,kind,object_id,detail,payload) VALUES (?,'correction',?,?,?)",
         [me.id,m.id,reason,JSON.stringify({revision:m.revision,old:m.games,games:data.games,...impact})]);
@@ -233,6 +236,8 @@ export async function officialApi(ctx) {
       const mine=w.author===me.id;
       // A stable author ID would identify an otherwise anonymous participant.
       if(w.kind==='appeal')delete w.author;
+      // Older clients unconditionally render both score arrays, even for erased tickets.
+      if(w.kind==='correction' && !w.payload) w.payload={old:[],games:[]};
       const canAct=!mine && ![w.a,w.b].includes(me.id) &&
         ((w.kind==='appeal' && w.status==='pending') || (admin && (w.status==='escalated'||w.kind==='correction'&&w.status==='pending')));
       for(const side of ['a','b']){
@@ -301,7 +306,8 @@ export async function officialApi(ctx) {
           if(w.payload.drawDecision && data.drawDecision!==w.payload.drawDecision)fail(409,'请明确确认对后续赛程的处理');
           const decision=w.payload.drawDecision?{action:data.drawDecision,digest:w.payload.drawDigest,
             actor:me.id,caseId:id,matchId:m.id,reason:clean(data.reply,'处理说明',500)}:undefined;
-          await ctx.applyCorrection(db,event,m,w.payload.games,w.detail,me.id,decision);
+          const awardMessage=await ctx.applyCorrection(db,event,m,w.payload.games,w.detail,me.id,decision);
+          if(awardMessage)await notify(db,w.author,event.id,'改判后名次处理',event.title+' · '+awardMessage);
         }
         status=action==='approve'?'approved':'rejected';
       }

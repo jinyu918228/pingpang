@@ -18,10 +18,10 @@ function toggleFont(page) {
 function apply(page) {
   applyFont(page);
   wx.setNavigationBarColor({
-    frontColor: '#000000',
-    backgroundColor: '#FFFFFF',
+    frontColor: '#ffffff',
+    backgroundColor: '#2D528E',
   });
-  wx.setBackgroundColor({ backgroundColor: '#F5F6F8' });
+  wx.setBackgroundColor({ backgroundColor: '#F7F7F3' });
 }
 
 module.exports = { apply, toggleFont, applyFont };

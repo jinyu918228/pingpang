@@ -5,14 +5,23 @@
     "pages/clubs/index",
     "pages/profile/index",
     "pages/auth/index",
-    "pages/rules/index"
+    "pages/rules/index",
+    "pages/team/index",
+    "pages/draw/index",
+    "pages/official/index",
+    "pages/awards/index",
+    "pages/manage/index",
+    "pages/player/index",
+    "pages/identity/index",
+    "pages/privacy/index"
   ],
+  "usingComponents": { "public-photo": "/components/photo/index" },
   "window": {
     "navigationBarTitleText": "球台",
-    "navigationBarBackgroundColor": "#FFFFFF",
-    "navigationBarTextStyle": "black",
+    "navigationBarBackgroundColor": "#2D528E",
+    "navigationBarTextStyle": "white",
     "enablePullDownRefresh": true,
-    "backgroundColor": "#F5F6F8"
+    "backgroundColor": "#F7F7F3"
   },
   "tabBar": {
     "color": "#575B63",
@@ -28,7 +37,7 @@
       },
       {
         "pagePath": "pages/rankings/index",
-        "text": "排行",
+        "text": "排行榜",
         "iconPath": "assets/tabs/rankings.png",
         "selectedIconPath": "assets/tabs/rankings-active.png"
       },

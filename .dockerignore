@@ -1,8 +1,8 @@
 **
 !package.json
 !package-lock.json
-!public
-!public/**
+!features
+!features/**
 !scripts
 !scripts/**
 !rules.js

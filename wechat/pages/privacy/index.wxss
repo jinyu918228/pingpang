@@ -1,0 +1,8 @@
+.card { display: flex; flex-direction: column; gap: 16rpx; line-height: 1.75; }
+.heading { color: var(--accent); }
+.tabs {display:flex; gap:10rpx;}
+.tabs button {flex:1; min-width:0; padding:0 4rpx; font-size:var(--fs-sm);}
+.sample {padding:16rpx 0; border-top:1px solid var(--line); word-break:break-all;}
+.sample image {width:100%;}
+.danger {color:var(--danger);}
+navigator {color:var(--accent); padding:14rpx 0;}

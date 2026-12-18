@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS seasons (
 
 CREATE TABLE IF NOT EXISTS clubs (
   id INT AUTO_INCREMENT PRIMARY KEY,
-  name VARCHAR(255) NOT NULL UNIQUE,
+  name VARCHAR(255) NOT NULL,
   org_type VARCHAR(16) NOT NULL DEFAULT 'club' CHECK (org_type IN ('venue','club','partner')),
   province VARCHAR(64) NOT NULL DEFAULT '江苏省',
   city VARCHAR(64) NOT NULL DEFAULT '徐州市',
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS clubs (
   verified BOOLEAN NOT NULL DEFAULT TRUE,
   owner_id INT,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  UNIQUE KEY club_area_name(name,province,city,district),
   INDEX clubs_owner_idx (owner_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
@@ -221,9 +222,19 @@ INSERT INTO rating_state (id, confirmation_order)
 SELECT 1, COALESCE(MAX(confirmed_order), 0) FROM matches
 ON DUPLICATE KEY UPDATE confirmation_order = rating_state.confirmation_order;
 
+-- Season boundaries are China Standard Time, stored in UTC like event times.
+-- Correct only the original seed. Never move historical awards between seasons.
+UPDATE seasons SET starts_at='2025-12-31 16:00:00', ends_at='2026-12-31 15:59:59.999', name='2026 全国赛季'
+WHERE code='2026-S1' AND name='2026 春夏全国赛季'
+  AND starts_at='2026-01-01 00:00:00' AND ends_at='2026-12-31 23:59:59';
+
 INSERT INTO seasons (code, name, starts_at, ends_at, best_n, is_active)
-SELECT '2026-S1', '2026 春夏全国赛季', '2026-01-01 00:00:00', '2026-12-31 23:59:59', 8, TRUE
+SELECT '2026-S1', '2026 全国赛季', '2025-12-31 16:00:00', '2026-12-31 15:59:59.999', 8, TRUE
 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM seasons WHERE code = '2026-S1');
+
+INSERT INTO seasons (code, name, starts_at, ends_at, best_n, is_active)
+SELECT '2027-S1', '2027 全国赛季', '2026-12-31 16:00:00', '2027-12-31 15:59:59.999', 8, FALSE
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM seasons WHERE code = '2027-S1');
 
 INSERT INTO clubs (name, org_type, province, city, district, address, table_count, team_elo, base_star, star_level, verified)
 SELECT '广盛家具城 · 卡派球台旗舰馆', 'venue', '江苏省', '徐州市', '睢宁县', '广盛家具城乒乓球中心', 12, 1500, 3, 3, TRUE
@@ -258,3 +269,25 @@ CREATE TABLE IF NOT EXISTS club_admins (
   FOREIGN KEY (player_id) REFERENCES players(id),
   FOREIGN KEY (granted_by) REFERENCES players(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS live_sessions (
+  event_id INT PRIMARY KEY,
+  table_count INT NOT NULL DEFAULT 1 CHECK (table_count > 0),
+  opened_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  ended_at DATETIME(3),
+  FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS live_queue (
+  ticket INT AUTO_INCREMENT PRIMARY KEY,
+  event_id INT NOT NULL,
+  player_id INT NOT NULL,
+  UNIQUE KEY live_player (event_id, player_id),
+  FOREIGN KEY (event_id, player_id) REFERENCES registrations(event_id, player_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS live_tables (
+  match_id INT PRIMARY KEY,
+  table_no INT NOT NULL,
+  FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

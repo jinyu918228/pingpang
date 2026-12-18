@@ -1,0 +1,22 @@
+.banner { color: white; background: linear-gradient(125deg,#1c4478,#386bae); font-size: var(--fs-sm); line-height: 1.8; }
+.event-title { font-size: var(--fs-score); font-weight: 700; margin: 10rpx 0; }
+.numbers { display: flex; justify-content: space-around; text-align: center; background: rgba(255,255,255,.12); border-radius: 16rpx; margin: 20rpx 0; padding: 15rpx 0; }
+.numbers text { display: block; font-size: var(--fs-lg); font-weight: 700; }
+.spread, .search { display: flex; align-items: center; justify-content: space-between; gap: 12rpx; }
+.spread button, .spread .tag, .search button { flex: none; }
+.spread view, .spread text, .search input { min-width: 0; overflow-wrap: anywhere; }
+.sub-text { margin: 10rpx 0; }
+.row, .card > button, .sheet button, .sheet .control { margin-top: 16rpx; }
+.person, .rubber { border-top: 1px solid var(--line); padding-top: 18rpx; margin-top: 18rpx; }
+.rubber .heading { margin-top: 10rpx; }
+.rubber > button, .ruling { margin-top: 16rpx; }
+.ruling { border-left: 6rpx solid var(--amber); padding: 4rpx 0 4rpx 18rpx; overflow-wrap: anywhere; }
+.duel-title, .pair { display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); gap: 12rpx; align-items: center; text-align: center; font-weight: 600; }
+.pair { grid-template-columns: repeat(2,minmax(0,1fr)); margin-bottom: 18rpx; font-weight: 400; }
+.pair .control { margin: 0; font-size: var(--fs-sm); justify-content: center; }
+.duel-title text, .score { color: var(--accent); font-size: var(--fs-score); font-weight: 700; }
+.center { text-align: center; }
+.deadline { color: var(--amber); font-size: var(--fs-sm); margin-top: 8rpx; }
+.shade { position: fixed; top: 0; bottom: 0; left: 0; right: 0; z-index: 10; background: rgba(12,28,55,.5); display: flex; align-items: flex-end; }
+.sheet { box-sizing: border-box; max-height: 87vh; background: var(--surface); padding: 14rpx 28rpx calc(40rpx + env(safe-area-inset-bottom)); border-radius: 30rpx 30rpx 0 0; overflow-wrap: anywhere; }
+.sheet .spread { margin-bottom: 16rpx; }

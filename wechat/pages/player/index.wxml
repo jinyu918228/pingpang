@@ -1,0 +1,64 @@
+<view class="shell {{largeFont?'large-font':''}}">
+  <view wx:if="{{loading}}" class="empty">正在加载竞技档案…</view>
+  <view wx:elif="{{error}}" class="card"><view class="error">{{error}}</view><button class="plain" bindtap="refresh">重试</button></view>
+  <block wx:elif="{{card}}">
+    <view class="card hero">
+      <view class="identity">
+        <image wx:if="{{card.avatar}}" src="{{card.avatar}}" class="avatar" mode="aspectFill"/>
+        <view wx:else class="avatar initial">{{card.initial}}</view>
+        <view class="main">
+          <view class="name">{{card.name}}</view>
+          <view class="muted" bindtap="copyNumber">{{card.number}} · 复制编号</view>
+          <view class="muted">{{card.club}}</view>
+        </view>
+      </view>
+      <view class="score-line">
+        <view><view class="muted">{{card.level}} · 水平分</view><view class="score">{{card.rating}}</view><view>{{card.rankText}}</view></view>
+        <view><view class="muted">赛季分</view><view class="score">{{card.seasonQp}}</view><view>{{card.season}}</view></view>
+      </view>
+    </view>
+    <view class="card">
+      <view class="heading">正式积分赛 · {{card.events}} 站</view>
+      <view class="metrics">
+        <view><view class="strong">{{card.wins}} 胜 {{card.played-card.wins}} 负</view><view class="sub-text">累计战绩</view></view>
+        <view><view class="strong">{{card.winRate}}</view><view class="sub-text">胜率</view></view>
+        <view><view class="strong">{{card.streak}} 场</view><view class="sub-text">当前连胜</view></view>
+      </view>
+      <view class="sub-text">近 30 天最高 {{card.recent}} 连胜　·　生涯最高 {{card.best}} 连胜</view>
+    </view>
+    <view wx:if="{{graph}}" class="card">
+      <view class="row"><text class="heading">水平分走势</text><text class="sub-text">近 {{graph.count}} 场 · {{graph.first}} → {{graph.last}}</text></view>
+      <view id="rating-graph" class="chart">
+        <view wx:for="{{graph.segments}}" wx:key="index" class="segment" style="left:{{item.x}}%;top:{{item.y}}%;width:{{item.width}}px;transform:rotate({{item.angle}}deg)"></view>
+        <view wx:for="{{graph.points}}" wx:key="index" class="point" style="left:{{item.x}}%;top:{{item.y}}%;"></view>
+      </view>
+      <view class="sub-text">区间最高 {{graph.peak}} 分 · 最低 {{graph.low}} 分</view>
+    </view>
+    <view wx:if="{{card.awards.length}}" class="card">
+      <view class="heading">本赛季得分 · 取最好 8 站</view>
+      <view wx:for="{{card.awards}}" wx:key="event_id" class="line row">
+        <text class="main">{{item.tier}} · {{item.event_title}}</text><text class="tag {{index<8?'blue':''}}">{{item.points}} 分{{index>=8?' · 未计入':''}}</text>
+      </view>
+    </view>
+    <view class="card">
+      <view wx:if="{{card.own}}" class="tabs">
+        <view data-key="official" class="tab {{category==='official'?'selected':''}}" bindtap="switchCategory">正式积分赛</view>
+        <view data-key="practice" class="tab {{category==='practice'?'selected':''}}" bindtap="switchCategory">交流练习赛</view>
+      </view>
+      <view wx:else class="heading">正式参赛记录</view>
+      <view wx:if="{{category==='practice'}}" class="practice">仅自己可见 · {{card.practiceWins}} 胜 {{card.practiceCount-card.practiceWins}} 负，不影响积分、上榜或连胜。</view>
+      <view class="sub-text">比分左侧为{{card.own?'本人':card.name}}，按确认时间倒序</view>
+      <view wx:for="{{shown}}" wx:key="id" class="line">
+        <view class="sub-text">{{item.when}} · {{item.tier}} {{item.title}}</view>
+        <view class="row match">
+          <text class="tag {{item.won?'blue':''}}">{{item.won?'胜':'负'}}</text>
+          <text class="main opponent" data-id="{{item.opponentId}}" bindtap="openOpponent">对 {{item.opponent}} ›</text>
+          <text wx:if="{{item.delta}}" class="delta">{{item.delta}}</text>
+        </view>
+        <view>{{item.score}}</view>
+      </view>
+      <view wx:if="{{!count}}" class="empty">暂无已确认比赛</view>
+      <button wx:elif="{{shown.length<count}}" class="plain" bindtap="more">继续查看 · 共 {{count}} 场</button>
+    </view>
+  </block>
+</view>

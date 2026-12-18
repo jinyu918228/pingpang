@@ -1,66 +1,59 @@
-<view class="shell {{largeFont ? 'large-font' : ''}}">
+<view class="shell {{largeFont?'large-font':''}}">
   <view class="top-bar">
     <view class="seg">
-      <view class="seg-item {{rankMode === 'qr' ? 'active' : ''}}" data-mode="qr" bindtap="switchMode">实力榜</view>
-      <view class="seg-item {{rankMode === 'qp' ? 'active' : ''}}" data-mode="qp" bindtap="switchMode">赛季榜</view>
+      <view class="seg-item {{rankMode==='qr'?'active':''}}" data-mode="qr" bindtap="switchMode">实力榜</view>
+      <view class="seg-item {{rankMode==='qp'?'active':''}}" data-mode="qp" bindtap="switchMode">赛季榜</view>
     </view>
     <navigator url="/pages/rules/index" class="rule-btn">计分说明</navigator>
   </view>
-
-  <view class="chips">
-    <view wx:for="{{trackOptions}}" wx:key="key" class="chip {{rankTrack === item.key ? 'active' : ''}}" data-track="{{item.key}}" bindtap="switchTrack">{{item.label}}</view>
+  <view class="search-row">
+    <input placeholder="搜索公开昵称或完整 QT 编号" value="{{keyword}}" confirm-type="search" maxlength="80" bindinput="search"/>
+    <view wx:if="{{keyword}}" class="action" bindtap="clearSearch">清除</view>
   </view>
-
+  <view class="chips scope-row">
+    <block wx:for="{{scopes}}" wx:key="key">
+      <picker wx:if="{{!region.length && item.key!=='club' && item.key!=='national'}}" mode="region" data-key="{{item.key}}" bindchange="selectRegion"><view class="chip">{{item.label}}</view></picker>
+      <view wx:else class="chip {{scope===item.key?'active':''}}" data-key="{{item.key}}" bindtap="switchScope">{{item.label}}</view>
+    </block>
+  </view>
+  <view class="chips tracks">
+    <view wx:for="{{trackOptions}}" wx:key="key" class="chip {{rankTrack===item.key?'active':''}}" data-track="{{item.key}}" bindtap="switchTrack">{{rankMode==='qp' && item.key==='all' ? '跨组汇总' : item.label}}</view>
+  </view>
+  <view wx:if="{{rankMode==='qr'}}" class="sub-text">
+    实力榜按当前水平分筛选，公开组不限分。报名另看核定分和升组记录。
+    <view wx:if="{{entryNote}}">{{entryNote}}</view>
+  </view>
+  <view wx:else class="sub-text">{{rankTrack==='all' ? '跨组汇总 · 从所有组别合取' : '单组排名 · 只取该组'}}最好 {{bestN}} 站</view>
+  <view class="title-line">
+    <view class="heading">{{title}} · {{rankMode==='qr'?'实力榜':'赛季榜'}}</view>
+    <picker mode="region" value="{{region}}" bindchange="selectRegion"><view class="action">切换地区 ›</view></picker>
+  </view>
+  <picker wx:if="{{rankMode==='qp' && seasons.length}}" range="{{seasons}}" range-key="name" value="{{seasonIndex}}" bindchange="selectSeason"><view class="season">{{seasonName}} · 切换赛季　⌄</view></picker>
+  <view wx:if="{{needRegion}}" class="region-help sub-text" bindtap="fillRegion">完善常住地区后可加入本地排名　<text class="action">去完善 ›</text></view>
   <view wx:if="{{loadError}}" class="card">
-    <view class="error">{{loadError}}</view>
-    <button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="refresh">重新加载</button>
+    <view class="error">{{loadError}}</view><button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="initialize">重新加载</button>
   </view>
-  <view wx:elif="{{loading && !loaded}}" class="empty">正在加载排行榜…</view>
-
-  <block wx:if="{{loaded}}">
-    <view wx:if="{{rankMode === 'qr'}}">
-      <view wx:if="{{ranksQr.length}}" class="panel-list">
-        <view wx:for="{{ranksQr}}" wx:key="id" class="rank-row {{item.isMine ? 'mine' : ''}} {{index === ranksQr.length - 1 ? 'last' : ''}}">
-          <view class="rank-num {{item.rank <= 3 ? 'top' : ''}}">{{item.rank}}</view>
-          <view class="rank-mid">
-            <view class="rank-name-row">
-              <text class="rank-name">{{item.displayName}}</text>
-              <text class="tag">{{item.level}}</text>
-            </view>
-            <view class="sub-text">{{item.metaLine}}</view>
-          </view>
-          <view class="rank-score-box">
-            <text class="rank-score">{{item.rating}}</text>
-            <text class="sub-text">分</text>
-          </view>
+  <view wx:if="{{loaded && ownSummary}}" class="my-bar" bindtap="visitOwn">
+    <view class="my-bar-name">{{ownSummary.name}}</view>
+    <view class="my-bar-score"><text wx:if="{{ownSummary.points}}">{{ownSummary.points}} 分</text><view class="action">{{ownSummary.action}} ›</view></view>
+  </view>
+  <view wx:if="{{loaded && list.length}}" class="panel-list">
+    <view wx:for="{{list}}" wx:key="id" class="rank-row medal{{item.medal}} {{item.isMine?'mine':''}}" data-id="{{item.id}}" bindtap="visit">
+      <view class="rank-num">{{item.rank}}</view>
+      <public-photo wx:if="{{item.avatar}}" class="avatar" src="{{item.avatar}}" fallback="{{item.initial}}"/>
+      <view wx:else class="avatar initial tone{{item.id%4}}">{{item.initial}}</view>
+      <view class="rank-mid">
+        <view class="rank-name-row">
+          <text class="rank-name">{{item.name}}</text>
+          <text wx:if="{{item.badge}}" class="badge">{{item.badge}}</text>
         </view>
+        <view class="sub-text">{{item.meta}}</view>
+        <view class="sub-text secondary">{{item.club}} · {{item.number}}</view>
       </view>
-      <view wx:elif="{{!loadError}}" class="empty">暂无上榜球友</view>
+      <view class="rank-score-box"><text class="rank-score">{{item.points}}</text><text class="sub-text">分</text></view>
     </view>
-
-    <view wx:else>
-      <view wx:if="{{ranksQp.length}}" class="panel-list">
-        <view wx:for="{{ranksQp}}" wx:key="id" class="rank-row {{item.isMine ? 'mine' : ''}} {{index === ranksQp.length - 1 ? 'last' : ''}}">
-          <view class="rank-num {{item.rank <= 3 ? 'top' : ''}}">{{item.rank}}</view>
-          <view class="rank-mid">
-            <view class="rank-name-row">
-              <text class="rank-name">{{item.displayName}}</text>
-              <text wx:if="{{item.champions}}" class="tag amber">{{item.champions}} 冠</text>
-            </view>
-            <view class="sub-text">{{item.metaLine}}</view>
-          </view>
-          <view class="rank-score-box">
-            <text class="rank-score qp">{{item.seasonQp}}</text>
-            <text class="sub-text">分</text>
-          </view>
-        </view>
-      </view>
-      <view wx:elif="{{!loadError}}" class="empty">暂无赛季积分记录</view>
-    </view>
-
-    <view wx:if="{{ownSummary}}" class="my-bar">
-      <text class="my-bar-name">{{ownSummary.left}}</text>
-      <text class="my-bar-score">{{ownSummary.right}}</text>
-    </view>
-  </block>
+  </view>
+  <view wx:elif="{{loaded && !loadError}}" class="empty">{{keyword?'未找到匹配的上榜球友':rankMode==='qp'?'当前范围暂无赛季积分':'当前范围暂无上榜球友'}}</view>
+  <view wx:if="{{loading}}" class="empty">正在加载排行…</view>
+  <button wx:elif="{{loaded && list.length<count}}" class="plain" bindtap="more">查看更多 · 共 {{count}} 人</button>
 </view>

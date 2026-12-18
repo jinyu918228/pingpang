@@ -11,6 +11,10 @@ deploy/.env.*
 
 # Build / deployment archives
 deploy/*.zip
+/output/
+
+# Local production checks and support history
+/docs/正式发布核对.md
 
 # WeChat DevTools private config
 wechat/project.private.config.json

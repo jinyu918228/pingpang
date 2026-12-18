@@ -1,0 +1,26 @@
+.shell {background:#f7f7f3;}
+.hero {background:linear-gradient(125deg,#183d70,#3f6baa);color:#fff;font-size:var(--fs-sm);padding:30rpx;}
+.identity,.row,.metrics,.score-line,.tabs {display:flex;gap:16rpx;align-items:center;justify-content:space-between;}
+.main {flex:1;min-width:0;overflow-wrap:anywhere;}
+.avatar {width:112rpx;height:112rpx;border-radius:50%;border:4rpx solid #8caedf;flex-shrink:0;}
+.initial {font-size:var(--fs-score);font-weight:650;display:flex;align-items:center;justify-content:center;background:#e9f0fa;color:#234473;}
+.name {font-size:var(--fs-score);font-weight:700;}
+.muted {color:#e6efff;}
+.score-line {border-top:1px solid #7094c3;margin-top:28rpx;padding-top:22rpx;align-items:flex-start;}
+.score-line>view {flex:1;}
+.score {font-size:32px;font-weight:750;line-height:1.35;}
+.metrics {margin:22rpx 0;justify-content:space-around;text-align:center;}
+.strong {font-weight:700;color:#1c395f;font-size:var(--fs-lg);}
+.chart {position:relative;height:182rpx;background:linear-gradient(0deg,#f0f6fe,#fff);margin:26rpx 12rpx 16rpx;border-bottom:1px solid #cedaee;}
+.segment,.point {position:absolute;background:#2f5b97;}
+.segment {height:2px;margin-top:-1px;transform-origin:left center;}
+.point {width:6px;height:6px;border-radius:50%;margin:-3px;}
+.point:last-child {background:#e29b2b;box-shadow:0 0 0 3px #ffe3ae;}
+.line {border-top:1px solid var(--line);margin-top:20rpx;padding-top:18rpx;}
+.tabs {padding:6rpx;background:var(--surface-alt);border-radius:18rpx;margin-bottom:18rpx;}
+.tab {flex:1;text-align:center;border-radius:14rpx;min-height:44px;line-height:44px;}
+.selected {color:var(--accent);font-weight:650;background:#fff;}
+.match {margin:8rpx 0;}
+.practice {background:#eaf2fc;padding:18rpx;margin-bottom:14rpx;font-size:var(--fs-sm);border-radius:12rpx;}
+.opponent {font-weight:600;color:var(--accent);padding:6rpx 0;}
+.delta {white-space:nowrap;font-weight:650;}

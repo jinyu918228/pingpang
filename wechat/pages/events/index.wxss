@@ -97,6 +97,15 @@
 .publish-btn {
   margin-bottom: 18rpx;
 }
+.ev-search { margin-bottom: 14rpx; }
+.filters { flex-wrap: wrap; }
+.filters .filter-btn {
+  flex: 1 1 28%;
+  white-space: normal;
+  text-align: center;
+  box-sizing: border-box;
+}
+.ev-head .heading, .ev-venue, .ev-group { overflow-wrap: anywhere; }
 
 .ev-head {
   display: flex;
@@ -107,9 +116,8 @@
 .ev-when {
   margin-top: 12rpx;
   display: flex;
-  align-items: baseline;
+  flex-direction: column;
   gap: 8rpx;
-  flex-wrap: wrap;
 }
 .ev-time {
   font-size: var(--fs-lg);
@@ -138,6 +146,7 @@
   padding-top: 16rpx;
   border-top: 1px solid var(--line);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 14rpx;
@@ -239,4 +248,52 @@
 }
 .editor-actions {
   margin-top: 22rpx;
+}
+
+.live-board { margin-top: 20rpx; padding: 24rpx; background: var(--accent-soft); border-radius: 16rpx; }
+.live-top { display: flex; align-items: center; justify-content: space-between; gap: 12rpx; font-size: var(--fs-sm); }
+.live-top button { margin: 0; flex-shrink: 0; }
+.live-pair { padding-top: 14rpx; font-weight: 700; color: var(--accent); font-size: var(--fs-title); overflow-wrap: anywhere; }
+.live-open, .live-board .row { margin-top: 16rpx; }
+.live-board .row button { flex: 1; white-space: normal; }
+.live-game { padding: 10rpx 0 18rpx; border-bottom: 1px solid var(--accent-border); }
+
+.shell { --page:#f7f7f3; --accent:#2d528e; --text:#1e2535; --text-sub:#586578; }
+.ev-card { padding:26rpx; border:0; box-shadow:0 6rpx 24rpx rgba(28,49,76,.055); }
+.ev-hero { color:white; background:linear-gradient(112deg,#234878,#3f6fae); border:none; }
+.ev-kicker { color:#dae7fd; font-size:var(--fs-sm); }
+.ev-title { font-size:var(--fs-title); font-weight:700; margin:6rpx 0; }
+.ev-detail { display:flex; gap:16rpx; align-items:center; }
+.ev-cover { border-radius:14rpx; width:155rpx; height:180rpx; flex-shrink:0; }
+.ev-facts { flex:1; min-width:0; overflow-wrap:anywhere; }
+.ev-when { gap:4rpx; }
+.ev-time { font-size:var(--fs-base); }
+.ev-group { margin-top:4rpx; }
+.ev-change { margin-top:14rpx; background:var(--accent-soft); color:var(--accent); border-radius:10rpx; padding:10rpx 16rpx; font-size:var(--fs-sm); }
+.ev-receipt { margin-top:14rpx; color:var(--accent); font-size:var(--fs-sm); font-weight:600; }
+.ev-foot { border-top:0; margin-top:0; }
+.ev-foot button, .ev-links button, .ev-person button { margin:0; }
+.quota-line { margin:10rpx 0 6rpx; }
+.ev-links, .ev-people, .ev-person, .ev-link, .ev-avatar { display:flex; align-items:center; }
+.ev-links { justify-content:space-between; gap:8rpx; flex-wrap:wrap; }
+.ev-people { color:var(--accent); font-size:var(--fs-sm); min-height:44px; font-weight:600; }
+.ev-people text { padding-left:8rpx; }
+.ev-avatar { border:2px solid white; border-radius:50%; width:48rpx; height:48rpx; flex-shrink:0; overflow:hidden; background:var(--accent-soft); justify-content:center; color:var(--accent); }
+.ev-avatar:nth-child(even) { background:#e3efe7; color:#2b6455; }
+.ev-avatar image { width:100%; height:100%; }
+.ev-avatar text { padding:0; font-weight:600; }
+.ev-people .ev-avatar + .ev-avatar { margin-left:-10rpx; }
+.ev-person { gap:12rpx; padding:16rpx 0; border-bottom:1px solid var(--line); font-size:var(--fs-sm); }
+.ev-roster { padding:16rpx 0; }
+.ev-checks { display:flex; flex-direction:column; gap:8rpx; }
+.ev-ledger { border-top:1px solid var(--line); padding:12rpx 0; font-size:var(--fs-sm); }
+.ev-link { justify-content:center; min-height:44px; padding:0 18rpx; border-radius:14rpx; background:var(--accent-soft); color:var(--accent); font-size:var(--fs-sm); font-weight:600; }
+.ev-link.primary { background:var(--accent); color:white; }
+.admin-ops { margin-top:14rpx; }
+.admin-ops .ev-link { flex:1 1 auto; }
+.large-font .ev-detail { align-items:flex-start; }
+.large-font .ev-cover { width:112rpx; height:140rpx; margin-top:12rpx; }
+@media screen and (max-width:350px) {
+  .ev-detail { flex-direction:column; align-items:stretch; gap:2rpx; }
+  .ev-cover, .large-font .ev-cover { width:100%; height:240rpx; margin-top:14rpx; }
 }

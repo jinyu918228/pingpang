@@ -10,67 +10,12 @@
   justify-content: space-between;
   gap: 16rpx;
 }
-.prof-left {
-  display: flex;
-  align-items: center;
-  gap: 18rpx;
-  min-width: 0;
-}
-.avatar {
-  width: 88rpx;
-  height: 88rpx;
-  border-radius: 50%;
-  background: var(--accent-soft);
-  color: var(--accent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 19px;
-  font-weight: 700;
-  flex-shrink: 0;
-}
 .prof-title-col {
   display: flex;
   flex-direction: column;
   gap: 4rpx;
   min-width: 0;
 }
-.metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12rpx;
-  margin-top: 22rpx;
-  padding: 20rpx 12rpx;
-  border-radius: 16rpx;
-  background: var(--page);
-  text-align: center;
-}
-.metric-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4rpx;
-}
-.metric-val {
-  font-size: var(--fs-metric);
-  font-weight: 700;
-  color: var(--text);
-  line-height: 1.15;
-}
-.metric-val.blue {
-  color: var(--accent);
-}
-.metric-lbl {
-  font-size: 12px;
-  color: var(--text-sub);
-}
-.prof-meta {
-  margin-top: 18rpx;
-}
-.copy-btn {
-  margin-top: 20rpx;
-  width: 100%;
-}
-
 .setting-row {
   min-height: 48px;
   padding: 0 24rpx;
@@ -154,3 +99,15 @@
 .editor-actions {
   margin-top: 22rpx;
 }
+.identity {background:linear-gradient(125deg,#d9e6f6 0%,#fdfefe 83%);padding:30rpx}
+.identity .prof-head {justify-content:flex-start;gap:24rpx}
+.avatar {height:112rpx;width:112rpx;min-height:0;position:relative;border-radius:50%;flex-shrink:0;padding:0;background:#e0eee8;color:#276b51;font-size:var(--fs-metric);border:3rpx solid #3c68a7;overflow:visible}
+.avatar image {height:100%;width:100%;border-radius:50%}
+.avatar-edit {position:absolute;right:-8rpx;bottom:-4rpx;border:2px solid white;background:#e2eaf7;color:#2d528e;border-radius:32rpx;padding:6rpx 10rpx;font-size:12px}
+.id-strip {margin-top:20rpx;padding-top:16rpx;border-top:1px solid #cddced;display:flex;justify-content:space-between;color:var(--accent);font-size:var(--fs-sm);font-weight:600}
+.rating {background:linear-gradient(115deg,#456fa8,#2d528e);color:white;font-size:var(--fs-sm);display:flex;flex-direction:column;gap:12rpx;padding:24rpx 32rpx 28rpx}
+.rating .prof-head {font-size:var(--fs-base)}
+.rating-value {font-size:36px;font-weight:700;line-height:1.25}
+.level {display:inline-block;padding:3rpx 12rpx;border:1px solid #e8c68296;color:#ffe6af;border-radius:10rpx}
+.track {height:10rpx;border-radius:12rpx;background:#ffffff47;overflow:hidden}
+.progress {background:#ffd67c;height:100%;border-radius:12rpx}

@@ -167,10 +167,13 @@ export function checkDivisionEligibility(division, player, graduatedDivisions = 
   const div = typeof division === 'string' ? findDivision(division) : (division ?? divisions[0]);
   const entryRating = effectiveEntryRating(player);
   if (div.restricted && graduatedDivisions.includes(div.name)) {
+    const higher = divisions.find(d=>d.restricted && d.min>div.max &&
+      !graduatedDivisions.includes(d.name) && eligible(d,entryRating));
     return {
       eligible: false,
       entryRating,
-      reason: '已在该分段夺冠两次毕业，请参加更高组别',
+      reason: '已在该分段夺冠两次毕业，当前核定分 ' + entryRating + '，可报' +
+        (higher ? higher.name + '或公开组' : '公开组'),
     };
   }
   const ok = eligible(div, entryRating);
@@ -193,7 +196,7 @@ export const eventTiers = {
   },
   T1: {
     code: 'T1',
-    label: 'T1 认证俱乐部周赛',
+    label: 'T1 俱乐部周赛',
     qrWeight: 0.8,
     minStar: 1,
     requireWaiver: true,
@@ -202,7 +205,7 @@ export const eventTiers = {
   },
   T2: {
     code: 'T2',
-    label: 'T2 认证月赛/公开赛',
+    label: 'T2 月赛/公开赛',
     qrWeight: 1.0,
     minStar: 2,
     requireWaiver: true,
@@ -268,8 +271,8 @@ export function seasonQpTotal(awards, bestN = BEST_N_EVENTS) {
     .reduce((sum, n) => sum + n, 0);
 }
 
-export function computeSquadQr(members) {
-  if (!Array.isArray(members) || members.length === 0) return 1200;
+function selectSquad(members) {
+  if (!Array.isArray(members) || members.length === 0) return [];
   const byRatingDesc = (a, b) => (b.rating ?? 1200) - (a.rating ?? 1200);
   const high = members.filter(m => (m.rating ?? 1200) >= 1600).sort(byRatingDesc).slice(0, 2);
   const mid = members.filter(m => {
@@ -282,8 +285,12 @@ export function computeSquadQr(members) {
     .sort(byRatingDesc)
     .slice(0, 2);
   const selected = [...high, ...mid, ...baseOrWomen];
-  const pool = selected.length > 0 ? selected : [...members].sort(byRatingDesc).slice(0, 6);
-  return Math.round(pool.reduce((s, m) => s + (m.rating ?? 1200), 0) / pool.length);
+  return selected.length > 0 ? selected : [...members].sort(byRatingDesc).slice(0, 6);
+}
+
+const squadAverage = pool => pool.length ? Math.round(pool.reduce((s,m)=>s+(m.rating ?? 1200),0)/pool.length) : 1200;
+export function computeSquadQr(members) {
+  return squadAverage(selectSquad(members));
 }
 
 export function starFromInfluence(influenceScore, baseStar = 1, starDeduction = 0) {
@@ -306,7 +313,8 @@ export function computeClubScores({
   baseStar = 1,
   starDeduction = 0,
 }) {
-  const squadQr = computeSquadQr(members);
+  const squad = selectSquad(members);
+  const squadQr = squadAverage(squad);
   const clubPower = Math.round(0.6 * teamElo + 0.4 * squadQr);
   const influenceScore = Math.max(
     0,
@@ -317,7 +325,7 @@ export function computeClubScores({
       Math.max(0, Number(penaltyPoints) || 0)
   );
   const starLevel = starFromInfluence(influenceScore, baseStar, starDeduction);
-  return { teamElo: Math.round(teamElo), squadQr, clubPower, influenceScore, starLevel };
+  return { teamElo: Math.round(teamElo), squadQr, squadCount:squad.length, clubPower, influenceScore, starLevel };
 }
 
 export function clubTeamEloDelta(winnerElo, loserElo) {
@@ -359,36 +367,55 @@ export const ratingGuide = [
     title: '一、水平分怎么算',
     lines: [
       '分值区间 400–3000 分。刚注册打满前 5 场调分较快，定稳后同水平对局每场约 ±12 分，赢强手多加、输了少扣。',
-      '超过 90 天没打比赛不会直接扣分，只是暂不进活跃榜，复出打完 1 站就恢复上榜。',
+      '成人单独授权后才公开个人榜单。完成 5 场正式积分对局进入实力榜。超过 90 天未打正式赛时暂隐，水平分保留，再确认 1 场正式对局即可恢复。T0 练习单独统计，不计入正式战绩。',
     ],
   },
   {
     title: '二、分组与防压分',
     lines: [
-      '报名看近一年最高分减 60 分与当前分取高者（防高手降组打低分）。',
-      '同一限分组拿过 2 次月赛及以上冠军后，会自动升到更高组别。',
-      '30 天内同一对球友交手第 4 场起，加减分幅度逐场减半至归零，防熟人刷分。',
+      '实力榜按当前水平分筛选组别，公开组不限分。报名还要看核定分和升组记录。',
+      '报名核定分取当前分、近 12 个月正式赛峰值减 60 分、保底分三者中的最高值。',
+      '同一限分组拿过 2 次月赛及以上冠军后，不能再报原组。核定分未达更高组门槛时可报公开组。',
+      '同一对球友 30 天内正式赛第 4 场计一半，第 5 场计四分之一，之后不调整水平分。交流赛不占次数。',
     ],
   },
   {
     title: '三、赛季总分怎么算',
     lines: [
-      '赛季总分只加不减，取本赛季成绩最好的 8 站比赛相加；周赛冠军 40 分、月赛冠军 100 分、城市赛冠军 250 分、省赛冠军 600 分，完赛均有保底分。',
-      '新秀、进阶、高手、公开四个组别独立排名。',
+      '按北京时间开赛所在自然年归属赛季，取成绩最好的 8 站。周赛冠军 40 分、月赛冠军 100 分、城市赛冠军 250 分、省赛冠军 600 分。成绩更正时重新核算。',
+      '各组单独排名，每组取本组最好 8 站。「跨组汇总」从各组所有成绩中合取最好 8 站，不相加各组总分。',
     ],
   },
   {
     title: '四、俱乐部与团体赛',
     lines: [
-      '球馆、单位工会、民间球队均可入驻。每位球友同时绑定 1 家主战俱乐部，换队需满 90 天。',
-      '打团体对抗赛时，每盘单打胜负会同时计算个人水平分和俱乐部团体战力分。',
+      '可加入多家俱乐部，只能选一家主战。没有团体报名限制时，首次代表出场前可自由改选，此后每 90 天可更换一次。',
+      '正式团体赛每盘计个人水平分，整场对抗分出胜负后计一次团体战力。同馆对抗不改变馆际战力。T3 以上含 T3，主办方还须通过官方认证。',
     ],
   },
   {
     title: '五、奖励与参赛安全',
     lines: [
-      '周赛、月赛和城市赛不设现金奖池，奖励以奖牌、用球、器材、练球券和省赛门票为主；省赛与总决赛设赞助奖金。',
+      '周赛、月赛和城市赛不设现金奖池，奖励以奖牌、用球、器材、练球券和省赛门票为主；省赛与总决赛可由商业赞助方提供奖金。',
       '参加周赛及以上正式比赛，报名时需确认健康安全声明。',
     ],
   },
 ];
+
+// Queue order breaks ties between players with the same number of games.
+export function nextLivePair(queue, matches) {
+  const played = new Map(queue.map(id => [id, new Set()]));
+  const busy = new Set();
+  for (const {a, b, status} of matches) {
+    if (status === 'void') continue;
+    if (status !== 'confirmed') { busy.add(a); busy.add(b); continue; }
+    played.get(a)?.add(b);
+    played.get(b)?.add(a);
+  }
+  const order = queue.filter(id => !busy.has(id)).sort((a,b) => played.get(a).size - played.get(b).size);
+  for (const a of order) {
+    const b = order.find(id => id !== a && !played.get(a).has(id));
+    if (b !== undefined) return [a,b];
+  }
+  return null;
+}

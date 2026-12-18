@@ -1,7 +1,9 @@
 <view class="shell {{largeFont ? 'large-font' : ''}}">
   <view wx:if="{{creating}}" class="card">
-    <view class="heading">申请入驻俱乐部 / 球队</view>
-    <view class="sub-text">由平台管理员审核。通过后你将成为创建人，可增设管理员。</view>
+    <view class="heading">申请开通俱乐部</view>
+    <view class="sub-text">审核通过后可管理会员，主战馆不会自动更换。要代表新馆参加团体赛，须另行设为主战。其他入会申请可在「我的 → 我的申请」撤回。</view>
+    <view wx:if="{{lockUntil}}" class="warn-strip">主战锁定至 {{lockUntil}}，入驻后仍须等锁定期结束。</view>
+    <picker mode="region" value="{{region}}" bindchange="region"><view class="control">{{region.length ? region[0]+region[1]+region[2] : '选择组织所在省市区'}} ›</view></picker>
     <view wx:for="{{fields}}" wx:key="key" class="field">
       <view class="field-label">{{item.label}}</view>
       <picker wx:if="{{item.options}}" range="{{item.options}}" range-key="nickname" data-index="{{index}}" bindchange="pick">
@@ -9,54 +11,66 @@
       </picker>
       <input wx:else class="control" type="{{item.kind === 'number' ? 'number' : 'text'}}" placeholder="{{item.placeholder}}" placeholder-class="control-placeholder" value="{{item.value}}" data-index="{{index}}" bindinput="change"/>
     </view>
+    <checkbox-group class="field" bindchange="changeContactConsent">
+      <label><checkbox value="contact" checked="{{shareContact}}" disabled="{{busy}}"/>允许平台审核人员在本次入驻待审期间核对我的登记姓名和手机号（选填）</label>
+      <view class="sub-text">不勾选也可提交。撤回申请或审核结束后，本次授权失效。</view>
+    </checkbox-group>
     <view wx:if="{{error}}" class="error">{{error}}</view>
+    <view wx:if="{{loadError}}" class="error" bindtap="refresh">{{loadError}} · 点此重试</view>
     <view class="row editor-actions">
-      <button disabled="{{busy}}" bindtap="submitCreate">提交入驻申请</button>
+      <button disabled="{{busy || loading || loadError || !canCreate}}" bindtap="submitCreate">提交入驻申请</button>
       <button disabled="{{busy}}" class="plain" bindtap="cancelCreate">取消</button>
     </view>
   </view>
 
   <block wx:else>
-    <button wx:if="{{canCreate}}" class="plain create-btn" bindtap="openCreate">+ 申请入驻俱乐部 / 球队</button>
-
+    <view class="card row-head">
+      <view><view class="heading">开通我的俱乐部</view><view class="sub-text">发布赛事 · 管理会员 · 邀请球友</view></view>
+      <button class="sm" disabled="{{applications.length>0}}" bindtap="openCreate">{{applications.length?'入驻待审核':canCreate?'申请开通':'登记入驻'}}</button>
+    </view>
+    <view class="card row-head" wx:for="{{applications}}" wx:key="id">
+      <view><view class="heading">{{item.name}} · 入驻待审核</view><view class="sub-text">{{item.region}}</view></view>
+      <button class="sm plain" data-id="{{item.id}}" disabled="{{busy}}" bindtap="cancelApplication">撤回申请</button>
+    </view>
+    <view wx:if="{{lockUntil}}" class="card sub-text">主战锁定至 {{lockUntil}}。已报名团体赛时，还需先退队或等待结赛。</view>
+    <input class="search" placeholder="搜索俱乐部、城市或场地" value="{{query}}" bindinput="search"/>
     <view class="filters">
       <view wx:for="{{filters}}" wx:key="key" class="filter-btn {{filter === item.key ? 'active' : ''}}" data-filter="{{item.key}}" bindtap="switchFilter">{{item.label}}</view>
     </view>
-
-    <view wx:if="{{loadError}}" class="card">
-      <view class="error">{{loadError}}</view>
-      <button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="refresh">重新加载</button>
-    </view>
-    <view wx:elif="{{loading && !loaded}}" class="empty">正在加载俱乐部…</view>
-
-    <block wx:if="{{loaded}}">
+    <view wx:if="{{loadError}}" class="error" bindtap="refresh">{{loadError}} · 点此重试</view>
+    <view wx:elif="{{loading}}" class="empty">正在加载俱乐部…</view>
+    <block wx:else>
+      <view class="section-label">{{total}} 家俱乐部</view>
       <view wx:for="{{visibleClubs}}" wx:key="id" class="card">
-        <view class="club-head">
-          <view class="club-title-col">
-            <view class="heading">{{item.name}}</view>
-            <view class="sub-text">{{item.metaLine}}</view>
+        <view class="club-summary" data-id="{{item.id}}" bindtap="expand">
+          <public-photo wx:if="{{item.cover}}" class="club-cover" src="{{item.cover}}" fallback="{{item.initials}}"/>
+          <view wx:else class="club-cover tone-{{index%3}}"><view>{{item.initials}}</view><view class="mark">{{item.starLevel}} 星</view></view>
+          <view class="club-content">
+            <view class="heading">{{item.name}}{{item.closed_at?' · 已停业':''}}</view>
+            <view class="sub-text two-lines">{{item.intro||item.orgLabel}} {{item.verified?'· 官方认证':''}}</view>
+            <view class="sub-text">{{item.city}} · {{item.district}} {{item.address}}</view>
+            <view><text class="count">{{item.memberCount}}</text> 名会员　<text class="count">{{item.eventCount}}</text> 场赛事</view>
           </view>
-          <text class="tag {{item.isMine ? 'green' : ''}}">{{item.isMine ? '主战' : '第 ' + item.rank + ' 名'}}</text>
+          <text class="sub-text">{{expanded===item.id?'⌄':'›'}}</text>
         </view>
-
-        <view class="club-split">
-          <view class="split-tile">
-            <text class="split-label">战力分</text>
-            <text class="split-val">{{item.clubPower}}</text>
-          </view>
-          <view class="split-tile">
-            <text class="split-label">活跃分</text>
-            <text class="split-val blue">{{item.influenceScore}}</text>
-          </view>
+        <view wx:if="{{expanded===item.id}}" class="more">
+          <view>{{item.orgLabel}} · {{item.starLevel}} 星 · {{item.table_count}} 张球台</view>
+          <view class="sub-text">战力 {{item.clubPower}} {{item.squadCount?'（计入 '+item.squadCount+' 人）':'（暂估）'}} · 活跃分 {{item.influenceScore}}</view>
+          <view class="sub-text">近一年达标完赛 {{item.hostedEvents}} 场 · 待办赛事 {{item.upcomingCount || 0}} 场</view>
+          <view class="sub-text" wx:if="{{item.suspended}}">暂停发赛至 {{item.until}}</view>
         </view>
-
-        <view class="club-foot">
-          <view class="sub-text">{{item.noteLine}}</view>
-          <button wx:if="{{canBind && !item.isMine}}" class="plain sm club-action-btn" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="bindClub">申请加入</button>
-          <button wx:elif="{{item.isMine}}" class="plain sm club-action-btn" disabled="{{true}}">当前主战</button>
+        <view class="ctrl">
+          <text wx:if="{{item.primary}}" class="tag blue">主战</text>
+          <text wx:elif="{{item.joined}}" class="tag green">已加入</text>
+          <navigator wx:if="{{item.manage}}" class="manage" url="/pages/manage/index?club={{item.id}}">本馆管理 {{item.pending ? '· '+item.pending+' 条待审核':''}} ›</navigator>
+          <button wx:if="{{item.joined && !item.primary && !item.closed_at && registered}}" class="sm plain" disabled="{{!!lockUntil}}" data-action="primary" data-id="{{item.id}}" bindtap="act">设为主战</button>
+          <button wx:if="{{item.joined && expanded===item.id}}" class="sm plain" data-action="leave" data-id="{{item.id}}" bindtap="act">退会</button>
+          <button wx:if="{{!item.joined && registered && !item.closed_at}}" class="sm plain" disabled="{{item.applied}}" data-action="join" data-id="{{item.id}}" bindtap="act">{{item.applied?'待审核':'申请加入'}}</button>
+          <button wx:if="{{!registered && expanded===item.id}}" class="plain sm" bindtap="login">登记后入会</button>
         </view>
       </view>
-      <view wx:if="{{!visibleClubs.length && !loadError}}" class="empty">{{filter === 'all' ? '暂无俱乐部' : '这个分类暂无俱乐部，可切换到全部查看'}}</view>
+      <button wx:if="{{hasMore}}" class="plain sm" loading="{{loadingMore}}" disabled="{{loadingMore}}" bindtap="moreClubs">加载更多俱乐部</button>
+      <view wx:if="{{!visibleClubs.length}}" class="empty">没有符合条件的俱乐部</view>
     </block>
   </block>
 </view>

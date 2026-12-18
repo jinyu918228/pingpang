@@ -1,12 +1,12 @@
 .shell {
-  --page: #F5F6F8;
+  --page: #F7F7F3;
   --surface: #FFFFFF;
   --surface-alt: #F1F3F6;
-  --text: #191919;
+  --text: #19263C;
   --text-sub: #575B63;
   --line: #EAECEF;
   --line-strong: #DCE1E8;
-  --accent: #1D4E89;
+  --accent: #2D528E;
   --accent-soft: #EBF2FA;
   --accent-border: #B8CEE8;
   --wx-green: #057A3D;

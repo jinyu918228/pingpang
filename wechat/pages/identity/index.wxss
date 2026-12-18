@@ -1,0 +1,7 @@
+.top {background:linear-gradient(125deg,#1d4379,#406ba8);color:#fff;padding:32rpx;}
+.top .heading {color:#fff;font-size:var(--fs-score);}
+.intro {margin-top:12rpx;color:#e4efff;}
+.label {font-size:var(--fs-sm);font-weight:600;margin:24rpx 0 10rpx;}
+.note {margin:14rpx 0 22rpx;}
+button.full {width:100%;margin:32rpx 0 4rpx;}
+.footer {padding:10rpx 18rpx;line-height:1.75;}

@@ -43,3 +43,48 @@ for (const configured of [false, true]) {
     assert.equal(destination, '/pages/events/index');
   });
 }
+
+test('首次登录保留已填写的性别、城市、自评和俱乐部',async()=>{
+  let page,submitted;
+  async function api(path,data) {
+    if (path==='me') return {review_status:'incomplete',gender:'M',city:'徐州市',initial_rating:1100};
+    if (path==='meta') return {};
+    if (path==='clubs') return [];
+    if (path==='reapply') {submitted=data; return {review_status:'approved'};}
+  }
+  api.wechatLogin=async()=>({needsProfile:true});
+  runInNewContext(source,{
+    Page(def){page=def;},require:path=>path.endsWith('/api')?api:{reviewLabels:{}},
+    wx:{showToast(){},switchTab(){}}
+  });
+  page.setData=patch=>Object.assign(page.data,patch);
+  const draft={gender:'F',city:'杭州市',initial_rating:1600,club_id:7};
+  page.setData({...draft,real_name:'球友',phone:'13900000003'});
+  await page.submitProfile();
+  for(const [key,value] of Object.entries(draft)) assert.equal(submitted[key],value);
+});
+
+test('微信登记重号时先确认独立登记，返回核对不自动保存、不丢草稿',async()=>{
+  const calls=[];
+  let page,confirm=false,done=false;
+  const api=async(path,data)=>{
+    assert.equal(path,'reapply');
+    calls.push(data);
+    return data.confirm_separate?{review_status:'approved'}:{needsPhoneConfirmation:true};
+  };
+  runInNewContext(source,{
+    Page(def){page=def;},require:path=>path.endsWith('/api')?api:{reviewLabels:{}},
+    wx:{showToast(){},async showModal(){return {confirm};},switchTab(){done=true;}}
+  });
+  page.setData=patch=>Object.assign(page.data,patch);
+  page.setData({me:{review_status:'incomplete'},phone:'13900000000',real_name:'登记测试'});
+  await page.submitProfile();
+  assert.equal(calls.length,1);
+  assert.equal(done,false);
+  assert.equal(page.data.real_name,'登记测试');
+  confirm=true;
+  await page.submitProfile();
+  assert.equal(calls.length,3);
+  assert.equal(calls.at(-1).confirm_separate,true);
+  assert.equal(done,true);
+});

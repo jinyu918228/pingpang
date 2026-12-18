@@ -1,0 +1,163 @@
+<view class="shell {{largeFont ? 'large-font' : ''}}">
+  <view wx:if="{{error}}" class="error" bindtap="refresh">{{error}} · 点击刷新</view>
+  <view wx:if="{{!event && loading}}" class="empty">正在核对报名信息…</view>
+  <block wx:if="{{event}}">
+    <view class="card banner">
+      <view class="spread"><text>{{event.tier}} · {{event.division}}</text><text>{{event.cancelled_at ? '已取消' : event.ended_at ? '已结束' : open ? '组队中' : '已截止'}}</text></view>
+      <view class="event-title">{{event.title}}</view>
+      <view>{{start}} · {{event.venue}}</view>
+      <view wx:if="{{legacy}}">沿用原个人报名规则 · 已报名 {{occupied}} / {{event.capacity}} 人</view>
+      <view wx:else class="numbers">
+        <view><text>{{occupied}} / {{event.capacity}}</text>已占名额（队）</view>
+        <view><text>{{event.minimum_players}}</text>每队最少人数</view>
+        <view><text>{{event.per_club}}</text>每馆最多队数</view>
+      </view>
+      <view>报名截止 {{deadline}}</view>
+      <view wx:if="{{!legacy}}">补人 {{event.fill_hours}} 小时 · 候补确认 {{event.offer_minutes}} 分钟</view>
+      <view>每盘{{event.best_of === 5 ? '五局三胜' : '三局两胜'}} · {{event.team_rating_cap ? '阵容限 ' + event.team_rating_cap + ' 分' : '阵容不限总分'}}</view>
+    </view>
+    <view wx:if="{{open}}" class="card">
+      <view class="heading">由领队邀请，球员本人确认</view>
+      <view class="sub-text">只能代表主战俱乐部，每人限一队。人数达标后按顺序分配名额。待补人和待领队确认的队伍暂时占位，超时释放。</view>
+      <button wx:if="{{!meId}}" bindtap="login">登录查看邀请</button>
+      <button wx:elif="{{clubs.length}}" bindtap="openPeople" data-action="create">建队并指定领队</button>
+    </view>
+    <view wx:if="{{event.resumed && !stopped}}" class="card">
+      <view class="heading">改判后补赛</view>
+      <view class="sub-text">请完成恢复的原定盘次。原临时授权已失效，如需分工请重新授权。已发赛季分请在补赛后核对。</view>
+    </view>
+    <view wx:if="{{canManage}}" class="card">
+      <view class="heading">赛务管理</view>
+      <view wx:if="{{legacy}}" class="sub-text">本场按主战馆分队，同人可出场多盘。请先确认全部已打比分，再结赛停打余盘。</view>
+      <view wx:else class="sub-text">同馆不同队可交手，每人每次对抗限一盘，先胜多数即结束。</view>
+      <view wx:if="{{!canSchedule && !event.resumed}}" class="sub-text">至少需要两支参赛队伍才能安排对抗。</view>
+      <view class="row"><button wx:if="{{canSchedule}}" bindtap="lineup">安排对抗</button>
+        <button wx:if="{{duels.length}}" class="plain" data-action="finish" bindtap="act">结束赛事</button></view>
+    </view>
+    <view wx:if="{{duels.length}}" class="section-label">团体对抗 · {{duels.length}} 场</view>
+    <view wx:for="{{duels}}" wx:key="id" wx:for-item="duel" class="card">
+      <view class="duel-title">
+        <view>{{duel.a_name}}</view><text>{{duel.club_a_wins}} : {{duel.club_b_wins}}</text><view>{{duel.b_name}}</view>
+      </view>
+      <view class="sub-text center">{{duel.winner ? duel.winner + ' 获胜' : duel.total_rubbers === 3 ? '三盘两胜' : '五盘三胜'}}{{duel.internal ? ' · 同馆对抗不计馆际战力' : ''}}</view>
+      <view wx:for="{{duel.rubbers}}" wx:key="id" wx:for-item="rubber" class="rubber">
+        <view class="spread"><text>第 {{rubber.rubber_no}} 盘</text><text class="tag {{rubber.status === 'confirmed' ? 'green' : ''}}">{{rubber.judgment ? (rubber.judgment.pending ? '裁定待复核' : '已裁定') : rubber.status === 'void' ? '胜负已定 · 停打' : rubber.state}}</text></view>
+        <view class="heading">{{rubber.a_name}}　对　{{rubber.b_name}}</view>
+        <view wx:if="{{rubber.score}}" class="score">{{rubber.score}}</view>
+        <view wx:if="{{rubber.actions.length}}" class="row">
+          <button wx:for="{{rubber.actions}}" wx:key="*this" wx:for-item="op" class="sm {{op === 'correct' || op === 'return-score' ? 'plain' : 'outline-blue'}}" bindtap="score" data-action="{{op}}" data-id="{{rubber.id}}">{{labels[op]}}</button>
+        </view>
+        <button wx:if="{{rubber.canJudge}}" class="plain sm" data-id="{{rubber.id}}" data-action="judge" bindtap="adjudicate">弃权或伤退</button>
+        <view wx:if="{{rubber.judgment}}" class="ruling">
+          <view>{{rubber.judgment.caption}} · {{rubber.judgment.pending ? '拟判' : ''}}{{rubber.judgment.winner}} 所在队获胜</view>
+          <view wx:if="{{rubber.judgment.partialText}}">实际局分　{{rubber.judgment.partialText}}</view>
+          <view wx:if="{{rubber.judgment.reason}}">{{rubber.judgment.reason}}</view>
+          <view class="sub-text">{{rubber.judgment.pending ? '待另一位未参加本盘的赛事管理员复核。' : '本盘不计个人成绩。'}}</view>
+          <view wx:if="{{rubber.judgment.canReturn}}" class="row">
+            <button wx:if="{{rubber.judgment.canApprove}}" class="sm" data-id="{{rubber.id}}" data-action="approve-judgment" bindtap="adjudicate">复核裁定</button>
+            <button class="plain sm" data-id="{{rubber.id}}" data-action="return-judgment" bindtap="adjudicate">退回裁定</button>
+          </view>
+        </view>
+      </view>
+      <button wx:if="{{canSchedule && duel.amend}}" class="plain" bindtap="lineup" data-duel="{{duel.id}}">调整未录分盘次的阵容</button>
+    </view>
+    <view class="section-label">参赛队伍 · {{teams.length}} 支</view>
+    <view class="empty" wx:if="{{!teams.length}}">暂时没有队伍</view>
+    <view wx:for="{{teams}}" wx:for-item="s" wx:key="id" class="card">
+      <view class="spread"><view class="heading">{{s.name}}</view><text class="tag {{s.state === 'confirmed' ? 'green' : 'amber'}}">{{s.caption}}</text></view>
+      <view wx:if="{{!legacy}}" class="sub-text">{{s.club_name}} · 领队 {{s.leader}}</view>
+      <view>已确认 {{s.count}} 人{{s.missing ? ' · 还差 ' + s.missing + ' 人' : ''}}</view>
+      <view wx:if="{{open && s.until}}" class="deadline">{{s.state === 'offered' ? '领队确认' : '补人'}}截止 {{s.until}}</view>
+      <view wx:if="{{open && s.state === 'waiting'}}" class="deadline">{{s.fullClub ? '本馆已达上限' : '赛场名额已满'}} · 候补序号 {{s.queue_no}}</view>
+      <view wx:if="{{open && s.state === 'offered' && s.leaderAccess}}" class="row">
+        <button data-squad="{{s.id}}" data-action="take" bindtap="act">确认候补</button>
+        <button class="plain" data-squad="{{s.id}}" data-action="pass" bindtap="act">放弃候补</button>
+      </view>
+      <view wx:if="{{open && s.mine === 'pending'}}" class="row">
+        <button data-squad="{{s.id}}" data-action="accept" bindtap="act">确认加入</button>
+        <button class="plain" data-squad="{{s.id}}" data-action="decline" bindtap="act">拒绝邀请</button>
+      </view>
+      <view wx:for="{{s.members}}" wx:key="player_id" wx:for-item="p" class="spread person">
+        <text>{{p.nickname}}{{p.player_id === meId ? '（我）' : ''}} · {{p.entry_rating}} 分</text>
+        <button wx:if="{{open && (s.leaderAccess || p.player_id === meId)}}" class="plain sm" data-player="{{p.player_id}}" data-squad="{{s.id}}" data-action="{{p.player_id === meId ? 'leave' : 'remove'}}" bindtap="act">{{p.player_id === meId ? '退队' : '移出'}}</button>
+      </view>
+      <view wx:if="{{open && s.leaderAccess}}">
+        <view wx:for="{{s.pending}}" wx:key="player_id" wx:for-item="p" class="spread person">
+          <view><view>{{p.label}}</view><text class="sub-text">待本人确认</text></view>
+          <button class="plain sm" data-player="{{p.player_id}}" data-squad="{{s.id}}" data-action="remove" bindtap="act">撤回邀请</button>
+        </view>
+        <button bindtap="openPeople" data-action="invite" data-squad="{{s.id}}">邀请主战球员</button>
+      </view>
+      <view wx:if="{{open && (s.admin || s.leaderAccess)}}" class="row">
+        <button wx:if="{{s.admin}}" class="sm plain" data-action="leader" bindtap="openPeople" data-squad="{{s.id}}">更换领队</button>
+        <button class="sm plain" data-action="withdraw" bindtap="act" data-squad="{{s.id}}">整队退出</button>
+      </view>
+    </view>
+  </block>
+
+  <view class="shade" wx:if="{{editor}}">
+    <scroll-view class="sheet" scroll-y>
+      <view class="spread"><view class="heading">{{editor.title}}</view><button class="plain sm" bindtap="close">取消</button></view>
+      <block wx:if="{{editor.type === 'people'}}">
+        <block wx:if="{{editor.action === 'create'}}">
+          <picker range="{{clubs}}" range-key="name" bindchange="setClub"><view class="control">{{editor.club.name}} ›</view></picker>
+          <input class="control" placeholder="队伍名称" maxlength="60" value="{{editor.name}}" data-key="name" bindinput="setField"/>
+        </block>
+        <view class="sub-text">{{editor.action === 'invite' ? '邀请本馆主战球员，可邀请自己。' : '领队须是本馆已登记的会员。'}}每次最多显示 50 人。</view>
+        <view class="search">
+          <input class="control" placeholder="昵称或完整 QT 编号" confirm-type="search" bindconfirm="search" data-key="q" value="{{editor.q}}" bindinput="setField"/>
+          <button class="plain sm" bindtap="search">搜索</button>
+        </view>
+        <picker wx:if="{{editor.options.length}}" range="{{editor.options}}" range-key="label" bindchange="choose"><view class="control">{{editor.selected ? editor.selected.label : '点击选择球友 ›'}}</view></picker>
+        <view wx:else class="empty">{{editor.searching ? '正在查找…' : '暂无符合条件的球友'}}</view>
+        <button disabled="{{busy || !editor.selected}}" bindtap="savePeople">{{editor.action === 'invite' ? '发送邀请' : '保存领队'}}</button>
+      </block>
+      <block wx:elif="{{editor.type === 'lineup'}}">
+        <view wx:if="{{!editor.duel}}" class="row">
+          <button data-n="3" class="{{editor.count === 3 ? '' : 'plain'}}" bindtap="setCount">三盘两胜</button>
+          <button data-n="5" class="{{editor.count === 5 ? '' : 'plain'}}" bindtap="setCount">五盘三胜</button>
+        </view>
+        <view class="sub-text">左右为双方队伍。点击球员可换人。{{legacy ? '同一球员只计一次总分。' : '已在其他盘出场会互换盘次。'}}{{event.team_rating_cap ? '每队总分上限 ' + event.team_rating_cap : ''}}</view>
+        <view class="pair">
+          <picker range="{{available}}" range-key="label" data-side="left" disabled="{{editor.duel}}" bindchange="setTeam"><view class="control">{{editor.left.label}}</view></picker>
+          <picker range="{{available}}" range-key="label" data-side="right" disabled="{{editor.duel}}" bindchange="setTeam"><view class="control">{{editor.right.label}}</view></picker>
+        </view>
+        <view class="duel-title"><text>{{editor.sumA}}</text>总分<text>{{editor.sumB}}</text></view>
+        <block wx:for="{{editor.pairs}}" wx:key="idx" wx:for-item="pair">
+          <view class="sub-text center">第 {{pair.idx + 1}} 盘 {{pair.locked ? '· 已锁定' : ''}}</view>
+          <view class="pair">
+            <picker range="{{editor.left.members}}" range-key="label" data-side="a" data-idx="{{pair.idx}}" disabled="{{pair.locked}}" bindchange="setPlayer"><view class="control">{{pair.aText}}</view></picker>
+            <picker range="{{editor.right.members}}" range-key="label" data-side="b" data-idx="{{pair.idx}}" disabled="{{pair.locked}}" bindchange="setPlayer"><view class="control">{{pair.bText}}</view></picker>
+          </view>
+        </block>
+        <view class="error" wx:if="{{editor.invalid}}">{{editor.invalid}}</view>
+        <button disabled="{{busy || editor.invalid}}" bindtap="saveLineup">确认并公布阵容</button>
+      </block>
+      <block wx:elif="{{editor.type === 'judgment'}}">
+        <block wx:if="{{editor.action === 'judge'}}">
+          <view class="sub-text">{{editor.candidates[0].label}}　对　{{editor.candidates[1].label}}</view>
+          <picker range="{{editor.candidates}}" range-key="label" bindchange="selectWithdrawn">
+            <view class="control">{{editor.selected ? '退出方　' + editor.selected.label : '请选择退出球员 ›'}}</view>
+          </picker>
+          <view class="row">
+            <button class="sm {{editor.kind === 'absent' ? '' : 'plain'}}" data-kind="absent" bindtap="selectKind">赛前弃权</button>
+            <button class="sm {{editor.kind === 'retired' ? '' : 'plain'}}" data-kind="retired" bindtap="selectKind">比赛中伤退</button>
+          </view>
+          <block wx:if="{{editor.kind === 'retired'}}">
+            <view class="sub-text">按上方左右顺序填到中止时为止，局间用空格分开。最后一局可未打完。双方按实际出场锁定主战。</view>
+            <input class="control" placeholder="例如 11:8 3:5" value="{{editor.partial}}" data-key="partial" bindinput="setField"/>
+          </block>
+          <view class="sub-text">退出方的对手获本盘胜利，不计个人成绩。请勿填写具体病情和联系方式。</view>
+        </block>
+        <input class="control" maxlength="150" placeholder="填写原因（必填）" value="{{editor.reason}}" data-key="reason" bindinput="setField"/>
+        <button disabled="{{busy}}" bindtap="saveJudgment">{{editor.action === 'judge' ? '核对裁定' : '确认退回'}}</button>
+      </block>
+      <block wx:elif="{{editor.type === 'score'}}">
+        <view wx:for="{{editor.summary}}" wx:key="*this" class="sub-text">{{item}}</view>
+        <include src="../../score.wxml"/>
+        <input wx:if="{{editor.action === 'correct' || editor.action === 'return-score'}}" class="control" placeholder="请输入原因" maxlength="500" data-key="reason" bindinput="setField"/>
+        <button disabled="{{busy}}" bindtap="saveScore">{{editor.title}}</button>
+      </block>
+    </scroll-view>
+  </view>
+</view>

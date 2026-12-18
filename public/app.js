@@ -167,20 +167,27 @@ async function refresh() {
 
 function eventCard(event) {
   const { me } = state;
-  const open = Date.parse(event.deadline) > Date.now();
+  const live = event.opened_at && !event.ended_at;
+  const open = live || (!event.ended_at && Date.parse(event.deadline) > Date.now());
   const full = event.enrolled >= event.capacity;
   const canManage = me && (me.isPlatformAdmin || me.role === 'city_partner' || (me.managedClubIds || []).includes(event.club_id));
 
   let playerAction = '';
-  if (open && event.joined) playerAction = button('已报名 · 退赛', 'leave', event.id, '', 'secondary btn-block');
+  if (live && event.joined) {
+    playerAction = event.checked_in ? button('暂停排队','pause',event.id) : button('到场签到','check-in',event.id);
+  } else if (open && event.joined) playerAction = button('已报名 · 退赛', 'leave', event.id, '', 'secondary btn-block');
   else if (open && !full && me && me.review_status !== 'approved') playerAction = button(reviewLabels[me.review_status], 'go-profile', '', '', 'secondary btn-block');
   else if (open && !full) {
     if (me && event.eligible === false) playerAction = '<button type="button" class="secondary btn-block" disabled>核定分不符该组别</button>';
-    else playerAction = button('报名参赛', 'join', event.id, '', 'btn-block');
+    else playerAction = button(live ? '报名并签到' : '报名参赛', 'join', event.id, '', 'btn-block');
   }
 
   let adminDrawer = '';
-  if (!open && canManage) {
+  if (live && canManage) {
+    adminDrawer = '<p>在小程序赛事页调整球台、处理缺席或结束比赛。</p>';
+  } else if (event.ended_at && canManage && event.tier !== 'T0') {
+    adminDrawer = button('颁发赛季分','award-qp',event.id);
+  } else if (!event.ended_at && !open && canManage) {
     const adminBtns = event.format === 'team'
       ? [button('安排团体对抗', 'team-match', event.id, '', 'sm'), button('颁发赛季分', 'award-qp', event.id, '', 'secondary sm')]
       : [button('智能排赛', 'auto-pair', event.id, '', 'sm'), button('手动排赛', 'pair', event.id, '', 'secondary sm'), button('颁发赛季分', 'award-qp', event.id, '', 'secondary sm')];
@@ -190,7 +197,7 @@ function eventCard(event) {
   const tierText = friendlyTierMap[event.tier] || event.tier;
   const divText = friendlyDivMap[event.division] || event.division;
   const ratio = event.capacity ? event.enrolled / event.capacity : 0;
-  const statusTag = event.joined ? '已报名' : open ? (full ? '名额已满' : '可报名') : '已截止';
+  const statusTag = live ? '随到随打' : event.ended_at ? '已结束' : event.joined ? '已报名' : open ? (full ? '名额已满' : '可报名') : '已截止';
   const tagCls = event.joined ? 'green' : open ? (full ? 'amber' : 'blue') : '';
 
   return `<article class="card">
@@ -198,12 +205,12 @@ function eventCard(event) {
       <h3>${escape(event.title)}</h3>
       <span class="badge ${tagCls}">${statusTag}</span>
     </div>
-    <p class="ev-when">${time(event.starts_at)} · ${escape(event.venue)}</p>
+    <p class="ev-when">${time(event.opened_at || event.starts_at)} · ${escape(event.venue)}</p>
     <p>${escape(tierText)} · ${escape(divText)}${event.team_rating_cap ? `（团队上限 ${event.team_rating_cap}）` : ''}</p>
     <p>赛务费 ¥${event.fee_yuan} · ${escape(rewardLabels[event.reward_type] || '用球与练球券')}</p>
     ${me && event.eligible === false && !event.joined ? `<div class="warn-note">${escape(event.ineligibleReason || '当前核定分不符合本组别')}</div>` : ''}
     <div class="progress"><span class="${widthClass(ratio)}"></span></div>
-    <p>已报 <strong>${event.enrolled}/${event.capacity}</strong> 人 · 截止 ${time(event.deadline)}</p>
+    <p>已报 <strong>${event.enrolled}/${event.capacity}</strong> 人 · ${live ? event.table_count + ' 台 · 已签到 ' + event.ready_count + ' 人' : event.ended_at ? '已结束' : '截止 ' + time(event.deadline)}</p>
     ${playerAction ? `<div class="actions">${playerAction}</div>` : ''}
     ${adminDrawer}
   </article>`;
@@ -222,7 +229,7 @@ function matchCard(match, profileId) {
   const games = match.games?.map(([a, b]) => `${a}:${b}`).join(' ');
   return `<article class="card">
     <div class="card-head">
-      <h3>${playerLink(match.a, match.a_name)} 对阵 ${playerLink(match.b, match.b_name)}</h3>
+      <h3>${match.table_no ? match.table_no + ' 号台 · ' : ''}${playerLink(match.a, match.a_name)} 对阵 ${playerLink(match.b, match.b_name)}</h3>
       <span class="badge">${matchStatuses[match.status] || match.status}</span>
     </div>
     <p>${escape(friendlyTierMap[match.event_tier] || '认证赛')} · ${time(match.starts_at)} · ${escape(match.venue)}</p>
@@ -294,9 +301,9 @@ function renderEventsPage() {
   </div>
   ${filteredEvents.length ? `<div class="grid">${filteredEvents.map(eventCard).join('')}</div>` : empty('暂无符合条件的赛事')}
 
-  ${teamMatches.length ? `${heading('团体对抗赛')}<div class="grid">${teamMatches.slice(0, 4).map(teamMatchCard).join('')}</div>` : ''}
+  ${teamMatches.length ? `${heading('团体对抗赛')}<div class="grid">${teamMatches.map(teamMatchCard).join('')}</div>` : ''}
   ${heading('近期对阵与比分')}
-  ${matches.length ? `<div class="grid">${matches.slice(0, 9).map(m => matchCard(m, me?.id)).join('')}</div>` : empty('暂无对阵记录')}`;
+  ${matches.length ? `<div class="grid">${matches.map(m => matchCard(m, me?.id)).join('')}</div>` : empty('暂无对阵记录')}`;
 }
 
 function renderRankingsPage() {
@@ -720,23 +727,27 @@ async function handle(action, id, extra) {
       if (!hosts.length) return notify('请先创建主办俱乐部或刷新重试');
       const tiers = meta?.eventTiers || [];
       const divs = meta?.divisions || [];
-      const defaultStart = new Date(Date.now() + 86400000).toISOString().slice(0, 16);
-      const defaultDeadline = new Date(Date.now() + 72000000).toISOString().slice(0, 16);
-      return openForm(
+      const host = hosts.find(c => c.id === me.club_id) || hosts[0];
+      const now = Date.now();
+      // datetime-local 接收无时区的本地时间；提交时才转换为 UTC。
+      const localInput = at => new Date(at - new Date(at).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      const defaultStart = localInput(now + 86400000);
+      const defaultDeadline = localInput(now + 72000000);
+      openForm(
         '发布新比赛',
         inputField('比赛名称', 'title', 'text', '', 'required maxlength="100"') +
-          selectField('主办俱乐部', 'club_id', hosts.map(c => ({ value: c.id, label: c.name })), hosts.find(c => c.id === me.club_id)?.id || hosts[0].id) +
+          selectField('主办俱乐部', 'club_id', hosts.map(c => ({ value: c.id, label: c.name })), host.id) +
           selectField('比赛规格', 'tier', tiers.map(t => ({ value: t.code, label: `${friendlyTierMap[t.code] || t.label} (需${t.minStar}星)` })), 'T1') +
           selectField('赛制', 'format', [{ value: 'singles', label: '单打' }, { value: 'team', label: '团体' }], 'singles') +
           selectField('局制', 'best_of', [{ value: 3, label: '三局两胜' }, { value: 5, label: '五局三胜' }], 3) +
           selectField('分组', 'division', divs.map(d => ({ value: d.name, label: d.friendlyName || d.name })), divs[0]?.name || '') +
-          inputField('地点', 'venue', 'text', '广盛家具城球馆', 'required maxlength="100"') +
-          inputField('城市', 'city', 'text', me.city || '徐州市', 'required maxlength="40"') +
+          inputField('地点', 'venue', 'text', host.address || '', 'required maxlength="100"') +
+          inputField('城市', 'city', 'text', host.city || '', 'required maxlength="40"') +
           inputField('开赛时间', 'starts_at', 'datetime-local', defaultStart, 'required') +
           inputField('截止时间', 'deadline', 'datetime-local', defaultDeadline, 'required') +
           inputField('人数上限', 'capacity', 'number', '16', 'required min="2" max="512"') +
           inputField('团体总分上限（团体赛选填）', 'team_rating_cap', 'number', '', 'min="1000" max="20000"') +
-          inputField('赛务费（元）', 'fee_yuan', 'number', '30', 'required min="0" max="2000"') +
+          inputField('赛务费（元，免费填 0）', 'fee_yuan', 'number', '', 'required min="0" max="2000"') +
           selectField('奖励形式', 'reward_type', [
             { value: 'supplies', label: '用球与练球券' },
             { value: 'honor', label: '荣誉奖牌' },
@@ -745,13 +756,31 @@ async function handle(action, id, extra) {
           ], 'supplies') +
           inputField('赞助商名称（现金奖必填）', 'sponsor_name', 'text', '', 'maxlength="80"') +
           inputField('赞助奖金总额', 'cash_pool_yuan', 'number', '0', 'min="0" max="1000000"'),
-        data => api('events', { ...data, starts_at: new Date(data.starts_at).toISOString(), deadline: new Date(data.deadline).toISOString() }),
+        data => {
+          const start = new Date(data.starts_at);
+          const deadline = new Date(data.deadline);
+          if (deadline <= new Date() || deadline > start) {
+            throw new Error(`报名截止 ${time(deadline)} 须晚于当前时间，且不晚于开赛 ${time(start)}。请调整日期或时间。`);
+          }
+          return api('events', { ...data, starts_at: start.toISOString(), deadline: deadline.toISOString() });
+        },
         '发布比赛'
       );
+      form.elements.club_id.addEventListener('change', () => {
+        const selected = hosts.find(c => String(c.id) === form.elements.club_id.value);
+        form.elements.city.value = selected?.city || '';
+        form.elements.venue.value = selected?.address || '';
+        form.elements.fee_yuan.value = '';
+      });
+      return;
     }
 
+    case 'check-in':
+    case 'pause':
+      return openForm(action === 'pause' ? '暂停排队' : '到场签到','<p>签到后自动排赛，暂停保留报名和战绩。</p>',()=>api(`events/${id}/${action}`,{}),'确定');
     case 'join': {
       const ev = events.find(e => e.id === id);
+      const checkIn = Boolean(ev?.opened_at && !ev.ended_at);
       const needWaiver = ev?.tierMeta?.requireWaiver !== false;
       return openForm(
         `报名 · ${ev?.title || ''}`,
@@ -759,8 +788,8 @@ async function handle(action, id, extra) {
           (needWaiver
             ? `<label class="check-row"><input type="checkbox" name="waiver_agreed" value="1" required><span>确认近期身体健康、适宜打球，并同意安全声明。</span></label>`
             : '<p class="muted">确认后即可完成报名。</p>'),
-        data => api(`events/${id}/join`, { waiver_agreed: Boolean(data.waiver_agreed) }),
-        '确认报名'
+        data => api(`events/${id}/join`, { checkIn, waiver_agreed: Boolean(data.waiver_agreed) }),
+        checkIn ? '报名并签到' : '确认报名'
       );
     }
 

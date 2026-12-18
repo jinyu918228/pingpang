@@ -1,0 +1,136 @@
+diff --git a/wechat/pages/auth/index.js b/wechat/pages/auth/index.js
+--- a/wechat/pages/auth/index.js
++++ b/wechat/pages/auth/index.js
+@@ -1,6 +1,14 @@
+ const api = require('../../api');
+ const theme = require('../../theme');
+ const { reviewLabels } = require('../../utils');
++
++function blankRegistration() {
++  return {
++    nickname: '', real_name: '', phone: '', gender: 'M',
++    city: '', region: [], regionText: '', initial_rating: 1100,
++    club_id: '', clubDisplay: '', reviewStatusText: '',
++  };
++}
+ 
+ Page({
+   data: {
+@@ -9,19 +17,9 @@
+     loading: true,
+     loadError: '',
+     me: null,
+-    reviewStatusText: '',
+     error: '',
+-    nickname: '',
+-    real_name: '',
+-    phone: '',
++    ...blankRegistration(),
+     wechatPhoneConfigured: false,
+-    gender: 'M',
+-    city: '',
+-    region: [],
+-    regionText: '',
+-    initial_rating: 1100,
+-    club_id: '',
+-    clubDisplay: '',
+     levels: [],
+     clubs: [],
+   },
+@@ -43,13 +41,18 @@
+   },
+ 
+   async loadInit() {
+-    this.setData({ loading: true, loadError: '', error: '', me: null });
++    const owner = this.data.me?.id;
++    const form = {};
++    this.form = form;
++    const reset = !owner || owner !== api.currentPlayerId();
++    this.setData({ ...(reset ? blankRegistration() : {}), loading: true, loadError: '', error: '', me: null });
+     try {
+       const [me, meta, clubsRaw] = await Promise.all([
+         api('me'),
+         api('meta'),
+         api('clubs').catch(() => []),
+       ]);
++      if (form !== this.form) return;
+       if ((me?.id || null) !== api.currentPlayerId()) throw Error('账号状态已变化，请重新加载');
+       const levels = (meta.startingLevels || []).map(l => ({
+         points: l.points,
+@@ -57,10 +60,13 @@
+       }));
+       const clubs = (clubsRaw || []).map(c => ({ id: c.id, displayName: c.name + ' (' + c.city + ')' }));
+       if (clubs.length) clubs.unshift({ id: '', displayName: '暂不申请' });
+-      const next = { levels, clubs, wechatPhoneConfigured: Boolean(meta.wechatPhoneConfigured) };
++      const clear = !me?.privacyReady || owner !== me.id;
++      const next = { ...(clear ? blankRegistration() : {}), levels, clubs, wechatPhoneConfigured: Boolean(meta.wechatPhoneConfigured) };
+       if (me) {
+         next.me = me;
+         next.reviewStatusText = reviewLabels[me.review_status] || '';
++      }
++      if (me?.privacyReady) {
+         if (me.nickname && me.nickname!==me.real_name && !String(me.nickname).startsWith('微信球友')) next.nickname = me.nickname;
+         if (me.real_name) next.real_name = me.real_name;
+         if (me.phone) next.phone = me.phone;
+@@ -80,10 +86,14 @@
+       }
+       this.setData(next);
+     } catch (err) {
+-      this.setData({ loadError: err.message || '登录状态加载失败' });
+-    } finally {
+-      this.setData({ loading: false });
+-    }
++      if (form === this.form) this.setData({ loadError: err.message || '登录状态加载失败' });
++    } finally {
++      if (form === this.form) this.setData({ loading: false });
++    }
++  },
++
++  onUnload() {
++    this.form = null;
+   },
+ 
+   onInput(e) {
+@@ -152,6 +162,7 @@
+ 
+   async onGetPhoneNumber(e) {
+     if (!this.canEditProfile()) return;
++    const form = this.form, owner = this.data.me.id, previous = this.data.phone;
+     const code = e && e.detail && e.detail.code;
+     if (!code) {
+       wx.showToast({ title: '请直接输入 11 位手机号', icon: 'none' });
+@@ -160,6 +171,7 @@
+     this.setData({ busy: true, error: '' });
+     try {
+       const res = await api('auth/wechat-phone', { code });
++      if (form !== this.form || owner !== api.currentPlayerId() || previous !== this.data.phone) return;
+       if (res && res.phone) {
+         this.setData({ phone: res.phone });
+         wx.showToast({ title: '已获取微信手机号', icon: 'none' });
+@@ -173,6 +185,8 @@
+ 
+   async submitProfile() {
+     if (!this.canEditProfile()) return;
++    const form = this.form, owner = this.data.me.id;
++    const current = () => form === this.form && owner === api.currentPlayerId() && this.data.me?.privacyReady;
+     const nickname = this.data.nickname.trim();
+     const realName = this.data.real_name.trim();
+     const phone = this.data.phone.trim();
+@@ -193,14 +207,16 @@
+         club_id: this.data.club_id || undefined,
+       };
+       let result=await api('reapply',entry);
++      if (!current()) return;
+       if(result.needsPhoneConfirmation){
+         const choice=await wx.showModal({
+           title:'请核对登记手机号',
+           content:'该号码已有登记。同号不会合并账号、战绩或权限。'+(this.data.me?.review_status==='incomplete'?'如需找回原电脑账号，请先返回并点「找回原账号」。':'')+'号码填错或无法找回时，请联系平台核实。',
+           cancelText:'返回核对',confirmText:'独立登记',
+         });
+-        if(!choice.confirm)return;
++        if(!choice.confirm || !current())return;
+         result=await api('reapply',{...entry,confirm_separate:true});
++        if (!current()) return;
+       }
+       if (this.data.region.length===3) {
+         try {await api('community/region',{region:this.data.region});}

@@ -1,0 +1,60 @@
+diff --git a/wechat/pages/events/index.js b/wechat/pages/events/index.js
+--- a/wechat/pages/events/index.js
++++ b/wechat/pages/events/index.js
+@@ -649,6 +649,9 @@
+         } else if (ev.joined) {
+           statusText = '已报名';
+           tagClass = 'green';
++        } else if (restricted) {
++          statusText = ev.scope==='members'?'仅限会员':'仅限受邀';
++          tagClass = '';
+         } else if (full) {
+           statusText = standby?'可候补':'名额已满';
+           tagClass = 'amber';
+@@ -933,13 +936,14 @@
+           ];
+           summary=event.format==='team' ? ['已有队伍的团体赛请保留原安排，或取消后重新发布。'] :
+             ['跨日、开赛时间变动超过两小时、换场地或涨价时，原球员需重新确认，超时释放名额。',
+-              event.closed?'报名保持关闭。原球员最晚开赛前确认，全部处理后可重开剩余名额。':'确认时长最晚到新报名截止时间。'];
++              event.closed?'改期后报名仍关闭。原球员最晚在开赛前确认。待确认人数为 0 且有空位时，请回赛事卡片点「重开报名」。':'确认时长最晚到新报名截止时间。'];
+         } else if (action==='cancel-event') {
+           fields=[{...field('reason','取消原因（将通知参赛者）'),max:160}];
+           summary=['取消不可撤销，名单及收款记录保留。请主办方线下核对退费。'];
+         } else if (action==='reopen') {
+           fields=schedule('end','新报名截止',event.starts_at);
+-          summary=['保留已确认名额，仅开放空余名额。',event.waiting?'原有 '+event.waiting+' 人仍在候补，重开后按原排队顺序优先通知。':'暂无排队候补，重开后可公开补位。'];
++          const scopeText=event.scope==='invited'?'仅限受邀球友报名':event.scope==='members'?'仅限会员报名':event.scope==='public'?'公开报名':'沿用原报名范围';
++          summary=['保留已确认名额，'+scopeText+'。',event.waiting?'原有 '+event.waiting+' 人仍在候补，重开后按原排队顺序优先通知。':'暂无排队候补，仅开放空余名额。'];
+         } else if (action==='decline') summary=['退出后将立即释放名额。已缴费请联系主办方线下核对退费。'];
+         else if (action==='reconfirm') summary=[event.change_reason,'我已核对新安排，确认继续参赛。'];
+         else summary=['本场将移入往期，保留成绩，无法再排赛。'];
+@@ -1140,7 +1144,10 @@
+       }
+       wx.showToast({ title: result.message || (['join','accept-seat'].includes(action) ? '报名成功' : action==='waitlist'?'已加入候补':'已保存'), icon: 'none' });
+     } catch (err) {
+-      if (this.current(owner) && editor===this.data.editor) this.setData({ error: err.message }, () => this.revealFormError('#editor-error'));
++      if (!this.current(owner) || editor!==this.data.editor) return;
++      const error=action==='publish' && err.statusCode===423
++        ? '内容已送人工审核，尚未建赛。请保留本页。通过后核对报名范围，再点下方「发布比赛」。' : err.message;
++      this.setData({ error }, () => this.revealFormError('#editor-error'));
+     } finally {
+       if (this.current(owner)) this.setData({ busy: false });
+     }
+diff --git a/wechat/pages/events/index.wxml b/wechat/pages/events/index.wxml
+--- a/wechat/pages/events/index.wxml
++++ b/wechat/pages/events/index.wxml
+@@ -209,6 +209,14 @@
+       </view>
+     </view>
+ 
++    <block wx:if="{{editor.action === 'publish'}}">
++      <block wx:for="{{editor.fields}}" wx:key="key">
++        <view wx:if="{{item.key === 'scope' && !item.hidden}}" class="editor-summary">
++          <view>单打报名范围 · {{item.display}}</view>
++          <view wx:if="{{item.value === 'public'}}">如需邀请赛，请在上方选择「限指定球员编号」并填写编号。</view>
++        </view>
++      </block>
++    </block>
+     <include src="../../score.wxml"/>
+     <view wx:if="{{error}}" id="editor-error" class="error">{{error}}</view>
+     <view wx:if="{{loadError}}" class="error" bindtap="refresh">{{loadError}} · 点此重试</view>

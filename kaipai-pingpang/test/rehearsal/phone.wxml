@@ -1,0 +1,65 @@
+<view class="shell">
+  <view class="safe"><text class="badge">本机演练</text><text>虚拟账号 · 不公开 · 不写入云端</text></view>
+  <view class="steps">
+    <text class="{{events.length ? 'ok' : 'now'}}">{{events.length ? '✓' : '1'}} 发布</text><text>›</text>
+    <text class="{{completed || events[0].joined ? 'ok' : events.length ? 'now' : ''}}">{{completed || events[0].joined ? '✓' : '2'}} 报名</text><text>›</text>
+    <text class="{{completed ? 'ok' : events[0].joined ? 'now' : ''}}">{{completed ? '✓' : '3'}} 退出</text>
+  </view>
+  <view wx:if="{{loadError}}" class="error">{{loadError}}</view>
+  <view wx:elif="{{!loaded}}" class="empty">正在准备本机演练…</view>
+  <view wx:elif="{{editor}}" class="card">
+    <view class="heading">{{editor.title}}</view>
+    <block wx:if="{{editor.action==='publish'}}">
+      <view class="intro">已预填免费个人单打，采用手动排赛。</view>
+      <view wx:for="{{preview}}" wx:key="label" class="kv"><text>{{item.label}}</text><text>{{item.value}}</text></view>
+    </block>
+    <block wx:else>
+      <view class="intro">{{editor.event.title}} · 免费</view>
+      <view wx:if="{{editor.action==='join'}}">
+        <view class="note">本场只演练报名。勾选仅用于测试，不产生真实报名或承诺。</view>
+        <!-- waiver -->
+      </view>
+      <view wx:else>确定退出本场演练报名吗？退出后会释放名额。</view>
+    </block>
+    <view class="error" id="editor-error" wx:if="{{error || fieldError}}">{{error || fieldError.message}}</view>
+    <view class="row actions">
+      <button class="plain back" disabled="{{busy}}" bindtap="cancel">取消</button>
+      <button class="confirm" disabled="{{busy || loading || editor.warning}}" bindtap="submit">{{editor.action==='join' ? '确认并报名' : editor.title}}</button>
+    </view>
+  </view>
+  <view wx:elif="{{!events.length}}" class="card">
+    <view class="heading">首场邀请赛</view>
+    <view class="intro">用虚拟球友完整体验一次发赛、报名和退出。</view>
+    <view class="kv"><text>演练身份</text><text>{{me.nickname}} · 管理员</text></view>
+    <view class="kv"><text>球员编号</text><text>{{me.number}}</text></view>
+    <view class="kv"><text>模拟场馆</text><text>球台网演练馆</text></view>
+    <button class="publish-btn" wx:if="{{me.canPublish}}" data-action="publish" data-club-id="1" bindtap="act">＋ 发布新比赛</button>
+  </view>
+  <block wx:else>
+    <view class="card done" wx:if="{{completed}}">
+      <view class="heading">✓ 演练完成，名额已释放</view>
+      <view>报名人数　0 → 1 → {{events[0].enrolled}}</view>
+      <view>球员编号　{{me.number}} · 保持不变</view>
+    </view>
+    <view wx:for="{{events}}" wx:key="id" id="match-event-{{item.id}}" class="card">
+      <view class="ev-head"><text class="heading">{{item.title}}</text><text class="tag {{item.tagClass}}">{{item.statusText}}</text></view>
+      <view class="intro">{{item.groupFeeText}}</view>
+      <view class="kv"><text>场馆</text><text>{{item.club_name}}</text></view>
+      <view class="kv"><text>开赛</text><text>{{item.when}}</text></view>
+      <view class="kv"><text>报名截止</text><text>{{item.deadlineText}}</text></view>
+      <view class="ev-receipt" wx:if="{{item.bib}}">我的报名 · 参赛号 {{item.bib}}</view>
+      <view class="ev-foot">
+        <text class="quota">{{item.quotaText}}</text>
+        <button wx:if="{{item.action && !completed}}" class="sm ev-action-btn" data-id="{{item.id}}" data-action="{{item.action}}" bindtap="act" disabled="{{busy}}">{{item.joined ? '退出报名' : '报名'}}</button>
+      </view>
+      <button class="plain roster" data-id="{{item.id}}" bindtap="showRoster">{{detailId ? '收起名单' : '查看模拟报名名单'}}</button>
+      <view wx:if="{{detailId}}" class="note">
+        <view wx:if="{{!roster.length}}">暂无报名</view>
+        <view wx:for="{{roster}}" wx:key="bib">匿名参赛号　{{item.bib}}</view>
+      </view>
+    </view>
+    <button class="plain reset" wx:if="{{completed}}" bindtap="restart">重新演练</button>
+  </block>
+  <view class="error" wx:if="{{error && !editor}}">{{error}}</view>
+  <view class="foot">仅在本次运行中保存 · 不记录积分</view>
+</view>

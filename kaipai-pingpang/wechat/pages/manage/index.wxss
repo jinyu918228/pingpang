@@ -1,0 +1,5 @@
+.stack {display:flex;flex-direction:column;gap:18rpx}
+.ops {display:flex;flex-wrap:wrap;gap:12rpx}
+.ops button {flex:auto}
+.line {padding:20rpx;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);gap:18rpx}
+.line button {flex-shrink:0}

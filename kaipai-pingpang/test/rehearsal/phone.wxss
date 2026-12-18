@@ -1,0 +1,19 @@
+.safe,.kv,.steps { display:flex; align-items:center; justify-content:space-between; gap:10rpx }
+.safe { color:#284f7f; font-size:13px; background:#e6effa; border-radius:16rpx; padding:18rpx 20rpx }
+.badge { border-radius:10rpx; padding:5rpx 12rpx; background:#284f7f; color:white; font-weight:600 }
+.steps { margin:26rpx 22rpx; font-size:15px; font-weight:600; color:#697482 }
+.now { color:#204c88; border-bottom:4rpx solid #204c88 }
+.ok,.done .heading { color:#08774a }
+.intro,.note,.foot { color:#536478; font-size:14px; margin:16rpx 0; line-height:1.55 }
+.foot { text-align:center; font-size:12px; }
+.kv { font-size:14px; padding:16rpx 0; border-bottom:1px solid var(--line); }
+.kv text:first-child { color:#566374; flex-shrink:0; }
+.kv text:last-child { font-weight:600; text-align:right; }
+.done { background:#e7f6ee; font-size:14px; line-height:1.85; color:#165537; }
+.done .heading { margin-bottom:12rpx; }
+.actions,.publish-btn,.roster,.ev-foot { margin:24rpx 0 0; }
+.actions .confirm { flex:1.6 }
+.ev-foot .ev-action-btn { min-width:180rpx; }
+.check-box { display:flex; gap:18rpx; align-items:center; margin:18rpx 0; background:#eef4fa; padding:20rpx; border-radius:16rpx; font-size:14px; }
+.check-indicator { flex:none; width:36rpx; height:36rpx; border:1px solid #4774a7; border-radius:8rpx; display:flex; justify-content:center; align-items:center; color:white; }
+.check-indicator.checked { background:#204c88; }

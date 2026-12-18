@@ -1,0 +1,406 @@
+diff --git a/cloudrun/features/draw-engine.js b/cloudrun/features/draw-engine.js
+index 1a3f501..a29058d 100644
+--- a/cloudrun/features/draw-engine.js
++++ b/cloudrun/features/draw-engine.js
+@@ -1,8 +1,9 @@
+ import { createHash } from 'node:crypto';
+ import { winner, qpForPlacement } from '../rules.js';
++import { fail } from './errors.js';
+ 
+ export function requireDraw(condition, message, status = 409) {
+-  if (!condition) throw Object.assign(new Error(message), {status});
++  if (!condition) fail(status, message);
+ }
+ 
+ export const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+diff --git a/cloudrun/features/draw.js b/cloudrun/features/draw.js
+index 14afbca..fa94dbf 100644
+--- a/cloudrun/features/draw.js
++++ b/cloudrun/features/draw.js
+@@ -1,3 +1,4 @@
++import { BusinessError } from './errors.js';
+ import { randomBytes } from 'node:crypto';
+ import { validatePartial } from './team.js';
+ import { publicName,visible as isPublic } from './public.js';
+@@ -91,8 +92,8 @@ export async function refreshDrawResults(db,eventId,decision) {
+   const results=await getResults(db,event,draw);
+   const {sheet,plan}=correctionPlan(draw,results);
+   if (plan && !decision) {
+-    throw Object.assign(new Error(plan.impact+' 需平台复核，原比分未修改。'),{
+-      status:409,drawDecision:plan.action,drawDigest:plan.digest,drawImpact:plan.impact,
++    throw Object.assign(new BusinessError(409, plan.impact+' 需平台复核，原比分未修改。'),{
++      drawDecision:plan.action,drawDigest:plan.digest,drawImpact:plan.impact,
+     });
+   }
+   if (decision) {
+diff --git a/cloudrun/features/errors.js b/cloudrun/features/errors.js
+new file mode 100644
+index 0000000..8c85f6b
+--- /dev/null
++++ b/cloudrun/features/errors.js
+@@ -0,0 +1,30 @@
++import { writeSync } from 'node:fs';
++
++// Only messages deliberately authored by this service may cross the HTTP boundary.
++// A library error may also carry a status, URL, SQL, stack or a nested cause.
++export class BusinessError extends Error {
++  constructor(status, message) {
++    super(message);
++    this.status = status;
++  }
++}
++
++export function fail(status, message) {
++  throw new BusinessError(status, message);
++}
++
++export function publicError(error) {
++  if (error instanceof BusinessError) return {status: error.status, message: error.message};
++  if (error?.code === 'ER_DUP_ENTRY') return {status: 409, message: '记录已存在或重复操作'};
++  console.error('处理请求失败');
++  return {status: 500, message: '服务器暂时无法处理请求'};
++}
++
++// Last resort for detached errors (e.g. a driver event without a callback).
++// Exit immediately instead of resuming in an unknown state or dumping the error.
++export function installFatalGuard() {
++  process.on('uncaughtException', () => {
++    try { writeSync(2, '进程发生未处理的异常，已停止运行。\n'); }
++    finally { process.exit(1); }
++  });
++}
+diff --git a/cloudrun/features/team.js b/cloudrun/features/team.js
+index 4c5c31f..5328b27 100644
+--- a/cloudrun/features/team.js
++++ b/cloudrun/features/team.js
+@@ -1,4 +1,5 @@
+ import { checkDivisionEligibility, eventTiers, winner, clubTeamEloDelta } from '../rules.js';
++import { fail } from './errors.js';
+ import { rollingPeak } from './club-scores.js';
+ import { publicName,visible } from './public.js';
+ import { eventAlias, anonymousName } from './event-identity.js';
+@@ -6,7 +7,7 @@ import { eventAlias, anonymousName } from './event-identity.js';
+ const result = async (db, sql, params = []) => (await db.execute(sql, params))[0];
+ const one = async (db, sql, params) => (await result(db, sql, params))[0];
+ const demand = (condition, message, status = 409) => {
+-  if (!condition) throw Object.assign(new Error(message), { status });
++  if (!condition) fail(status, message);
+ };
+ 
+ // Legacy matches used club identity as team identity. Only remove that exact
+diff --git a/cloudrun/scripts/grant-admin.js b/cloudrun/scripts/grant-admin.js
+index 27422a2..ad89c62 100644
+--- a/cloudrun/scripts/grant-admin.js
++++ b/cloudrun/scripts/grant-admin.js
+@@ -1,34 +1,49 @@
+ import { createDatabasePool } from '../database.js';
+ import { playerNo } from '../features/official.js';
++import { installFatalGuard } from '../features/errors.js';
+ 
+-const identifier=process.argv[2]?.trim();
+-const local=process.env.NODE_ENV!=='production'&&!!process.env.DATABASE_URL&&
+-  ['127.0.0.1','localhost','[::1]'].includes(new URL(process.env.DATABASE_URL).hostname);
+-const byEmail=local&&identifier?.includes('@');
+-if(!identifier||(!byEmail&&!/^QT-\d{8,}$/.test(identifier))) {
+-  console.error('首次开通请提供登记后的球员编号，如 QT-00000001。后续由平台管理员在小程序内授权。');
+-  process.exit(1);
++class GrantError extends Error {}
++
++async function grant() {
++  const identifier = process.argv[2]?.trim();
++  const local = process.env.NODE_ENV !== 'production' && !!process.env.DATABASE_URL &&
++    ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(process.env.DATABASE_URL).hostname);
++  const byEmail = local && identifier?.includes('@');
++  if (!identifier || (!byEmail && !/^QT-\d{8,}$/.test(identifier))) {
++    throw new GrantError('首次开通请提供登记后的球员编号，如 QT-00000001。后续由平台管理员在小程序内授权。');
++  }
++  const pool = createDatabasePool();
++  try {
++    const db = await pool.getConnection();
++    try {
++      await db.beginTransaction();
++      await db.execute('SELECT id FROM rating_state WHERE id=1 FOR UPDATE');
++      const [current] = await db.execute("SELECT id FROM players WHERE admin OR role='platform_admin' LIMIT 1 FOR UPDATE");
++      if (current.length) throw new GrantError('已有平台管理员，请使用小程序内的平台授权。');
++      const [matches] = await db.execute("SELECT id FROM players WHERE review_status='approved' AND " +
++        (byEmail ? 'email=LOWER(?)' : 'id=? AND wechat_openid IS NOT NULL') + ' FOR UPDATE',
++        [byEmail ? identifier : playerNo(identifier, () => { throw new GrantError('编号格式错误'); })]);
++      if (matches.length !== 1) throw new GrantError('请核对已完成登记的微信球员编号。');
++      const id = matches[0].id;
++      await db.execute("UPDATE players SET admin=true,role='platform_admin' WHERE id=?", [id]);
++      await db.execute("INSERT INTO operations(actor,action,target) VALUES (?,'bootstrap-admin',?)", [id, id]);
++      await db.commit();
++    } catch (error) {
++      await db.rollback();
++      throw error;
++    } finally {
++      db.release();
++    }
++  } finally {
++    await pool.end();
++  }
+ }
+-const pool=createDatabasePool();
++
++installFatalGuard();
+ try {
+-  const db=await pool.getConnection();
+-  try {
+-    await db.beginTransaction();
+-    await db.execute('SELECT id FROM rating_state WHERE id=1 FOR UPDATE');
+-    const [current]=await db.execute("SELECT id FROM players WHERE admin OR role='platform_admin' LIMIT 1 FOR UPDATE");
+-    if(current.length) throw Error('已有平台管理员，请使用小程序内的平台授权。');
+-    const [matches]=await db.execute("SELECT id FROM players WHERE review_status='approved' AND "+
+-      (byEmail?'email=LOWER(?)':'id=? AND wechat_openid IS NOT NULL')+' FOR UPDATE',
+-      [byEmail?identifier:playerNo(identifier,()=>{throw Error('编号格式错误');})]);
+-    if(matches.length!==1) throw Error('请核对已完成登记的微信球员编号。');
+-    const id=matches[0].id;
+-    await db.execute("UPDATE players SET admin=true,role='platform_admin' WHERE id=?",[id]);
+-    await db.execute("INSERT INTO operations(actor,action,target) VALUES (?,'bootstrap-admin',?)",[id,id]);
+-    await db.commit();
+-    console.log('首位平台管理员已开通。');
+-  } catch(e) {
+-    await db.rollback();
+-    console.error(e.message);
+-    process.exitCode=1;
+-  } finally {db.release();}
+-} finally {await pool.end();}
++  await grant();
++  console.log('首位平台管理员已开通。');
++} catch (error) {
++  console.error(error instanceof GrantError ? error.message : '管理员开通流程异常，请先核对当前授权状态。');
++  process.exitCode = 1;
++}
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+index 5fc7b9e..68fa25e 100644
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -50,13 +50,12 @@ import {
+ } from './rules.js';
+ 
+ import {checkServer, checkGateway} from './guard.js';
+-checkServer(process.env);
+-const pool = createDatabasePool();
++import { fail, publicError, installFatalGuard } from './features/errors.js';
++let pool;
+ const derive = promisify(scrypt);
+ const digest = value => createHash('sha256').update(value).digest('hex');
+ const sessionAge = 7 * 86400;
+ const secure = process.env.COOKIE_SECURE === 'true' ? '; Secure' : '';
+-const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+ const rows = async (db, sql, args = []) => (await db.execute(sql, args))[0];
+ const row = async (db, sql, args = []) => (await rows(db, sql, args))[0];
+ 
+@@ -1357,7 +1356,7 @@ async function api(req, res, path, urlObj) {
+         const wxRes = await fetch(`https://api.weixin.qq.com/sns/jscode2session?${qs}`);
+         const wxData = await wxRes.json();
+         if (!wxRes.ok || wxData.errcode || !wxData.openid) {
+-          fail(401, wxData?.errmsg ? `微信登录失败：${wxData.errmsg}` : '微信授权登录失败');
++          fail(401, '微信授权登录失败');
+         }
+         openid = wxData.openid;
+         unionid = unionid || optionalClean(wxData.unionid, 128);
+@@ -2065,70 +2064,56 @@ async function applyCorrection(db,event,match,games,reason,actor,decision) {
+ 
+ // MySQL DDL commits independently. Idempotent statements plus a per-database lock allow
+ // a restarted deployment to finish initialization without racing another container.
+-const schema = (await Promise.all(['schema.sql','features/core.sql','features/team.sql','features/draw.sql','features/event.sql','features/identity.sql','features/privacy.sql']
+-  .map(file => readFile(new URL(file,import.meta.url),'utf8')))).join('\n');
+-const migration = await pool.getConnection();
+-try {
+-  const { version, db_name } = await row(migration, 'SELECT VERSION() AS version, DATABASE() AS db_name');
+-  const [major, minor, patch] = version.split(/[.-]/).slice(0, 3).map(Number);
+-  if (/mariadb/i.test(version) || !(major > 8 || (major === 8 && (minor > 0 || patch >= 16)))) {
+-    throw new Error(`当前数据库版本为 ${version}，请在微信云托管选择 MySQL 8.0.16 或以上版本`);
+-  }
+-  const lock = 'qiutai:' + digest(db_name).slice(0, 48);
+-  const result = await row(migration, 'SELECT GET_LOCK(?, 60) AS acquired', [lock]);
+-  if (!result.acquired) throw new Error('等待初始化数据库超时');
++async function migrate() {
++  const schema = (await Promise.all(['schema.sql','features/core.sql','features/team.sql','features/draw.sql','features/event.sql','features/identity.sql','features/privacy.sql']
++    .map(file => readFile(new URL(file,import.meta.url),'utf8')))).join('\n');
++  const migration = await pool.getConnection();
+   try {
+-    const before = await beginUpgrade(migration, process.env.PINGPANG_VERIFY_UPGRADE === '1').catch(() => {
+-      throw new Error('升级前核对失败，请核实原业务库和已有核对记录。已停止启动。');
+-    });
+-    for (const sql of schema.split(';').map(part => part.trim()).filter(Boolean)) {
+-      await migration.query(sql);
++    const { version, db_name } = await row(migration, 'SELECT VERSION() AS version, DATABASE() AS db_name');
++    const [major, minor, patch] = version.split(/[.-]/).slice(0, 3).map(Number);
++    if (/mariadb/i.test(version) || !(major > 8 || (major === 8 && (minor > 0 || patch >= 16)))) {
++      throw new Error(`当前数据库版本为 ${version}，请在微信云托管选择 MySQL 8.0.16 或以上版本`);
+     }
+-    await initializeEventIdentity(migration);
+-    const clubIndexes=await rows(migration,'SHOW INDEX FROM clubs');
+-    if(!clubIndexes.some(i=>i.Key_name==='club_area_name')) {
+-      await migration.query('ALTER TABLE clubs ADD UNIQUE INDEX club_area_name(name,province,city,district)');
++    const lock = 'qiutai:' + digest(db_name).slice(0, 48);
++    const result = await row(migration, 'SELECT GET_LOCK(?, 60) AS acquired', [lock]);
++    if (!result.acquired) throw new Error('等待初始化数据库超时');
++    try {
++      const before = await beginUpgrade(migration, process.env.PINGPANG_VERIFY_UPGRADE === '1').catch(() => {
++        throw new Error('升级前核对失败，请核实原业务库和已有核对记录。已停止启动。');
++      });
++      for (const sql of schema.split(';').map(part => part.trim()).filter(Boolean)) {
++        await migration.query(sql);
++      }
++      await initializeEventIdentity(migration);
++      const clubIndexes=await rows(migration,'SHOW INDEX FROM clubs');
++      if(!clubIndexes.some(i=>i.Key_name==='club_area_name')) {
++        await migration.query('ALTER TABLE clubs ADD UNIQUE INDEX club_area_name(name,province,city,district)');
++      }
++      if(clubIndexes.some(i=>i.Key_name==='name' && !i.Non_unique)) await migration.query('ALTER TABLE clubs DROP INDEX name');
++      await enableSameClubDuels(migration);
++      // Legacy first submissions have no reviewer. Never reopen flagged or returned profiles.
++      const levels = startingLevels.map(level => level.points);
++      await migration.execute(
++        `UPDATE players SET review_status=CASE
++           WHEN CHAR_LENGTH(TRIM(real_name)) BETWEEN 1 AND 40
++            AND CHAR_LENGTH(phone)=11 AND phone REGEXP '^1[3-9][0-9]{9}$'
++            AND initial_rating IN (${levels.map(() => '?').join(',')})
++           THEN 'approved' ELSE 'incomplete' END
++         WHERE review_status='pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND review_reason IS NULL`,
++        levels
++      );
++      if (before) await finishUpgrade(migration, before).catch(() => {
++        throw new Error('升级后核对失败，请保留备份并检查核对记录。已停止启动。');
++      });
++    } finally {
++      await migration.execute('SELECT RELEASE_LOCK(?)', [lock]);
+     }
+-    if(clubIndexes.some(i=>i.Key_name==='name' && !i.Non_unique)) await migration.query('ALTER TABLE clubs DROP INDEX name');
+-    await enableSameClubDuels(migration);
+-    // Legacy first submissions have no reviewer. Never reopen flagged or returned profiles.
+-    const levels = startingLevels.map(level => level.points);
+-    await migration.execute(
+-      `UPDATE players SET review_status=CASE
+-         WHEN CHAR_LENGTH(TRIM(real_name)) BETWEEN 1 AND 40
+-          AND CHAR_LENGTH(phone)=11 AND phone REGEXP '^1[3-9][0-9]{9}$'
+-          AND initial_rating IN (${levels.map(() => '?').join(',')})
+-         THEN 'approved' ELSE 'incomplete' END
+-       WHERE review_status='pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND review_reason IS NULL`,
+-      levels
+-    );
+-    if (before) await finishUpgrade(migration, before).catch(() => {
+-      throw new Error('升级后核对失败，请保留备份并检查核对记录。已停止启动。');
+-    });
+   } finally {
+-    await migration.execute('SELECT RELEASE_LOCK(?)', [lock]);
++    migration.release();
+   }
+-} finally {
+-  migration.release();
+-}
+-
+-const purgeReviews=()=>pool.execute('DELETE FROM content_checks WHERE created_at<=NOW()-INTERVAL 7 DAY').catch(()=>console.error('内容审核到期清理失败'));
+-await purgeReviews();
+-setInterval(purgeReviews,3600000).unref();
+-let cleaningEvidence=false;
+-async function cleanEvidence(){
+-  if(cleaningEvidence)return;
+-  cleaningEvidence=true;
+-  try{await purgeExpiredEvidence(pool);}
+-  catch{console.error('认证及申诉材料到期清理失败');}
+-  finally{cleaningEvidence=false;}
+ }
+-await cleanEvidence();
+-setInterval(cleanEvidence,3600000).unref();
+-setInterval(() => sweepTeamTimers(pool, transaction).catch(error => console.error('团体报名定时检查失败', error.message)), 30000).unref();
+-setInterval(() => eventReminders(pool).catch(error => console.error('报名确认时限检查失败', error.message)), 60000).unref();
+ 
+-createServer(async (req, res) => {
++async function handleRequest(req, res) {
+   res.setHeader('X-Content-Type-Options', 'nosniff');
+   res.setHeader(
+     'Content-Security-Policy',
+@@ -2146,14 +2131,79 @@ createServer(async (req, res) => {
+     res.end(JSON.stringify(await api(req, res, path, urlObj)));
+   } catch (error) {
+     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+-    res.statusCode = error.status ?? (error.code === 'ER_DUP_ENTRY' ? 409 : 500);
+-    if (res.statusCode === 500) console.error(error);
+-    res.end(
+-      JSON.stringify({
+-        error: error.status ? error.message : res.statusCode === 409 ? '记录已存在或重复操作' : '服务器暂时无法处理请求',
+-      })
+-    );
++    const {status, message} = publicError(error);
++    res.statusCode = status;
++    res.end(JSON.stringify({error: message}));
++  }
++}
++
++const timers = [];
++let server;
++let stopping = false;
++
++async function shutdown() {
++  if (stopping) return;
++  stopping = true;
++  for (const timer of timers) clearInterval(timer);
++  try {
++    if (server?.listening) {
++      await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
++    }
++  } catch {
++    console.error('服务停止监听失败');
++    process.exitCode = 1;
+   }
+-}).listen(Number(process.env.PORT || 3000), process.env.HOST || '0.0.0.0', () => {
+-  console.log(`球台网 V2 全国积分竞技系统已启动，端口 ${process.env.PORT || 3000}`);
+-});
++  try {
++    await pool?.end();
++  } catch {
++    console.error('数据库连接池关闭失败');
++    process.exitCode = 1;
++  }
++}
++
++function schedule(interval, task, failure) {
++  const run = async () => {
++    try { await task(); }
++    catch { console.error(failure); }
++  };
++  timers.push(setInterval(run, interval).unref());
++  return run;
++}
++
++let cleaningEvidence = false;
++async function cleanEvidence() {
++  if (cleaningEvidence) return;
++  cleaningEvidence = true;
++  try { await purgeExpiredEvidence(pool); }
++  finally { cleaningEvidence = false; }
++}
++
++installFatalGuard();
++try {
++  checkServer(process.env);
++  pool = createDatabasePool();
++  await migrate();
++  const purgeReviews = schedule(3600000,
++    () => pool.execute('DELETE FROM content_checks WHERE created_at<=NOW()-INTERVAL 7 DAY'), '内容审核到期清理失败');
++  const purgeEvidence = schedule(3600000, cleanEvidence, '认证及申诉材料到期清理失败');
++  await purgeReviews();
++  await purgeEvidence();
++  schedule(30000, () => sweepTeamTimers(pool, transaction), '团体报名定时检查失败');
++  schedule(60000, () => eventReminders(pool), '报名确认时限检查失败');
++  server = createServer(handleRequest);
++  server.on('error', () => {
++    console.error('服务监听异常');
++    process.exitCode = 1;
++    void shutdown();
++  });
++  process.once('SIGTERM', shutdown);
++  process.once('SIGINT', shutdown);
++  const port = Number(process.env.PORT || 3000);
++  server.listen(port, process.env.HOST || '0.0.0.0', () => {
++    console.log(`球台网 V2 全国积分竞技系统已启动，端口 ${port}`);
++  });
++} catch {
++  console.error('服务启动失败，请核对配置、数据库连接和迁移状态。');
++  process.exitCode = 1;
++  await shutdown();
++}

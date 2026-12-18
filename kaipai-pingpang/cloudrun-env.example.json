@@ -1,0 +1,11 @@
+{
+  "NODE_ENV": "production",
+  "HOST": "0.0.0.0",
+  "PORT": "3000",
+  "WECHAT_APPID": "wxbeb5aa45e6b25ae6",
+  "COOKIE_SECURE": "true",
+  "DEV_WECHAT_LOGIN": "false",
+  "WECHAT_TRUST_CLOUD_IDENTITY": "true",
+  "MYSQL_DATABASE": "kaipai_pingpang",
+  "MYSQL_USERNAME": "kaipaipp"
+}

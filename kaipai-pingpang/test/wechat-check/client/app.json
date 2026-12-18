@@ -1,0 +1,10 @@
+{
+  "pages": ["pages/check/index"],
+  "window": {
+    "navigationBarTitleText": "卡派体育 · 内容检测",
+    "navigationBarBackgroundColor": "#173D5F",
+    "navigationBarTextStyle": "white",
+    "backgroundColor": "#F3F6F8"
+  },
+  "sitemapLocation": "sitemap.json"
+}

@@ -1,0 +1,90 @@
+<view class="shell {{largeFont ? 'large-font' : ''}}">
+  <view class="card">
+    <view class="heading">球台 · 隐私中心</view>
+    <view>徐州卡派商贸有限公司</view>
+    <view class="sub-text">小程序 2.0.4 · 隐私协议 2.0.3</view>
+    <text selectable="true">隐私联系邮箱　350547154@qq.com</text>
+    <view class="tabs">
+      <button class="{{tab==='policy'?'':'plain'}}" bindtap="select" data-tab="policy">隐私政策</button>
+      <button class="{{tab==='list'?'':'plain'}}" bindtap="select" data-tab="list">收集清单</button>
+      <button class="{{tab==='terms'?'':'plain'}}" bindtap="select" data-tab="terms">服务协议</button>
+    </view>
+    <block wx:if="{{tab==='policy'}}">
+      <view class="heading">用户隐私保护政策</view>
+      <view>本版自启用时生效。无需登录即可浏览公开赛事、俱乐部和榜单。使用账号服务前，请阅读收集清单和服务协议。拒绝不影响游客浏览。</view>
+      <view>微信提供身份和可选取号服务。云网关可能附带微信标识，游客浏览不建球员账号。微信云托管处理和存储业务数据。提交昵称、队名、赛事和组织资料时，可将公开文案与微信身份标识交由微信内容安全接口检查。头像、公开封面和待核实文案由平台人工审核。请勿填写他人隐私。</view>
+      <view>公开赛事名单、对阵和正式赛比分。未单独授权、已撤回或未满18周岁的球员使用本场匿名编号。同一赛事内编号一致，不同赛事编号不同。往期赛事及他人战绩中的对手也按此显示，隐藏固定 QT 编号、昵称和头像。团体赛仍展示队名和参赛馆，熟悉赛况的人可能据此辨认球员。</view>
+      <view>仅成年人单独同意后，才公开个人卡片、昵称、头像、QT 编号、个人主战馆、正式战绩与排名。已在 2.0.2 或 2.0.3 作出的公开选择和监护确认继续有效。撤回后，重新查看赛事会显示本场匿名编号，正式赛比分保留。已被他人保存的副本无法远程收回。</view>
+      <view>仅向满14周岁的用户开放账号。14至17周岁须经监护人独立确认后才能登记和参赛，不公开个人卡片或排名。年龄与监护关系按声明记录，有误请联系平台。发现未满14周岁资料请通知我们核实删除。</view>
+      <view>账号资料保存至删除、注销或不再需要时。人工审核样本作出决定后清除，未处理样本七天到期并定期清理。编号、赛果、授权及操作记录仅在维护排名、处理争议或履行法定义务所需期间保存，期满删除或匿名化。备份按轮换周期清理。</view>
+      <view>「我的」可查改昵称、头像和地区，登记资料可申请更正。可在下方管理授权、删除资料和注销。查阅、复制、更正、投诉、监护变更或无法登录，请发邮件提供球员编号与诉求，核验后处理。请勿发送密码、验证码或证件照片。处理目的、方式或种类变更时将重新告知并按需征得同意。</view>
+    </block>
+    <block wx:elif="{{tab==='list'}}">
+      <view class="heading">个人信息收集清单</view>
+      <view>登录　微信身份标识、年龄组、协议版本和监护确认记录用于账号识别与权限核验。设备保存登录状态及榜单范围。主动复制编号或战绩时写入剪贴板。原电脑账号关联时核对邮箱和密码。</view>
+      <view>参赛登记　登记或更正资料时，我们用姓名和手机号核对参赛人身份。手机号可手填。页面有「微信获取」按钮时，也可授权微信填入。</view>
+      <view>性别　用于登记、核对和更正参赛资料。计算俱乐部战力时，我们结合性别和水平分筛选计入战力的成员。</view>
+      <view>水平自评　首次登记时，根据你的自评确定个人初始水平分。性别不影响初始水平分。</view>
+      <view>选填资料　可设置球场昵称和头像，手动选择的常住地区用于地区排行榜。</view>
+      <view>比赛　球员编号、俱乐部关系、报名、签到、费用状态、安全确认、比分、积分与申诉用于组织比赛及复核。主办方、前台及领队按职责核验人员。交流练习不公开已确认比分。安全提示无需填写疾病史。</view>
+      <view>图片与文字　用户主动选择头像、相册或拍照。组织介绍、场馆地址和赛事封面用于公开展示。认证材料限申请人和平台管理员，申诉证明限本人及有权处理人员。请遮挡无关信息。</view>
+      <view>俱乐部　联系人称呼用于入驻申请。单独授权后，平台审核人员可核对本次待审申请人的登记姓名和手机号，撤回或办结后失效。</view>
+    </block>
+    <block wx:else>
+      <view class="heading">用户服务协议</view>
+      <view>本公司提供俱乐部管理、报名、赛程、记分、复核和积分服务。请本人使用真实资料登记，妥善保管账号。14至17周岁请与监护人共同阅读并获得同意。请勿冒名、代报或重复建号。</view>
+      <view>报名前核对主办方、规则、费用和退赛条件。正式赛比分公开，未授权公开个人战绩时按赛事分配匿名编号。请勿在队名或赛事说明中公开他人身份。遵守现场安全要求，量力参赛，不适时立即停止并求助。对成绩有异议请通过赛事申诉入口提交。</view>
+      <view>仅提交有权使用的文字和图片，不得侵权、冒用身份、泄露隐私或操纵比赛。违规内容可被拒绝或移除，可通过隐私邮箱提出异议。退出登录保留资料，撤回授权不自动退赛。注销前请完成赛事及管理交接。</view>
+    </block>
+    <button wx:if="{{canOpenGuide}}" class="plain" bindtap="openGuide">微信小程序隐私保护指引</button>
+  </view>
+  <view class="card">
+    <view class="heading">授权与账号管理 {{state.number}}</view>
+    <view wx:if="{{state.accepted}}" class="sub-text">已同意 {{state.acceptedVersion}} 隐私政策与服务协议 · {{state.age==='teen'?'14 至 17 周岁':'已满 18 周岁'}}</view>
+    <view wx:if="{{error}}" class="error">{{error}}</view>
+    <button class="plain" bindtap="refresh">刷新状态</button>
+    <block wx:if="{{!state}}">
+      <button bindtap="act" data-action="login">微信登录</button>
+      <button class="plain" bindtap="act" data-action="rights">仅核验已有微信账号，管理原资料</button>
+    </block>
+    <block wx:else>
+      <button wx:if="{{!state.accepted}}" bindtap="act" data-action="accept">选择年龄并确认政策与协议</button>
+      <block wx:elif="{{state.age==='teen'}}">
+        <view>{{state.ready?'监护人已确认，可继续登记和参赛。':'请将本人编号和确认码私下交给监护人，由其登录隐私中心确认后刷新。'}}</view>
+        <button wx:if="{{!state.ready}}" bindtap="act" data-action="code">生成监护确认码</button>
+        <text wx:if="{{code}}" selectable="true">{{code}}　10 分钟内有效，重发后旧码失效</text>
+        <view>未成年人不公开个人卡片或排名，正式赛比分以本场匿名编号展示。</view>
+      </block>
+      <block wx:else>
+        <view wx:if="{{state.published}}">个人战绩与排名 · 已公开。当前和往期赛事显示你的公开身份。撤回授权后，重新查看赛事时改用本场匿名编号，正式赛比分保留。</view>
+        <view wx:else>个人战绩与排名 · 未公开。不公开也可报名，正式赛比分以本场匿名编号展示。</view>
+        <button bindtap="act" data-action="{{state.published?'hide':'publish'}}">{{state.published?'撤回公开授权':'单独授权公开战绩与排名'}}</button>
+        <view class="heading">监护人确认</view>
+        <view class="sub-text">仅孩子需要参赛授权时填写。请核实孩子的球员编号，勿使用他人提供的确认码。</view>
+        <input class="control" placeholder="孩子的 QT 编号" value="{{number}}" data-key="number" bindinput="field"/>
+        <input class="control" placeholder="孩子提供的监护确认码" value="{{challenge}}" data-key="challenge" bindinput="field"/>
+        <button class="plain" bindtap="act" data-action="guardian">确认监护与参赛授权</button>
+        <button wx:for="{{state.children}}" wx:key="*this" class="plain" bindtap="act" data-action="release" data-child="{{item}}">撤回 {{item}} 的监护授权</button>
+      </block>
+      <navigator wx:if="{{state.ready}}" url="/pages/auth/index">前往参赛登记 ›</navigator>
+      <view wx:if="{{state.checks.length}}" class="heading">近七天的内容审核</view>
+      <view wx:for="{{state.checks}}" wx:key="id">{{item.label}} #{{item.id}} · {{item.status}}</view>
+      <button wx:if="{{state.accepted}}" class="plain" bindtap="act" data-action="withdraw">撤回协议同意并退出</button>
+      <button class="plain danger" bindtap="act" data-action="delete">删除个人资料，保留微信关联</button>
+      <button class="plain danger" bindtap="act" data-action="close">注销账号</button>
+    </block>
+  </view>
+  <view class="card" wx:if="{{state.admin}}">
+    <view class="heading">平台内容审核</view>
+    <view wx:if="{{!state.queue.length}}">暂无可处理内容</view>
+    <view wx:for="{{state.queue}}" wx:key="id" class="sample">
+      <view>{{item.label}} · {{item.id}}</view>
+      <text>{{item.text}}</text>
+      <image wx:if="{{item.image}}" mode="widthFix" src="{{item.image}}"/>
+      <view class="tabs">
+        <button bindtap="act" data-action="review" data-id="{{item.id}}" data-decision="allow">通过</button>
+        <button class="plain" bindtap="act" data-action="review" data-id="{{item.id}}" data-decision="deny">拒绝</button>
+      </view>
+    </view>
+  </view>
+</view>

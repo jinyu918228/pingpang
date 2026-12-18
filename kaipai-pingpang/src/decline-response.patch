@@ -1,0 +1,68 @@
+diff --git a/wechat/api.js b/wechat/api.js
+--- a/wechat/api.js
++++ b/wechat/api.js
+@@ -81,13 +81,22 @@
+     checkOwner();
+     if(typeof choice.confirm!=='boolean'&&!choice.cancel)throw Error('尚未确认，请重试');
+     const agree=choice.confirm===true;
+-    const result=await request('privacy/decision',{policy,previousPolicy,playerId,agree});
++    const decision={policy,previousPolicy,playerId,agree};
++    if(!agree){
++      // Send once with the old token. Never wait for a reply or renew it before local sign-out.
++      checkAccount();
++      const receipt=send('privacy/decision','POST',session,decision).catch(()=>null);
++      expireSession(session,revision);
++      const signedOut=accountRevision;
++      const response=await receipt;
++      if(signedOut!==accountRevision || wx.getStorageSync(sessionKey))throw Error('账号已变化，请重新核对');
++      if(!response?.statusCode)throw Error('网络中断，本机已退出，云端结果未确认');
++      if(response.statusCode!==200 || response.data?.ok!==true)throw Error('本机已退出，云端结果未确认');
++      throw Error('暂不同意，已切换为游客');
++    }
++    const result=await request('privacy/decision',decision);
+     checkOwner();
+     if(!result?.ok)throw Error('未能确认协议，请重试');
+-    if(!agree){
+-      expireSession(session,revision);
+-      throw Error('暂不同意，已切换为游客');
+-    }
+     wx.removeStorageSync(rightsKey);
+     task.pending=false;
+     return true;
+@@ -96,6 +105,12 @@
+     throw err;
+   });
+   return task.decision;
++}
++
++async function send(path,method,session,data){
++  const header={'content-type':'application/json','X-WX-SERVICE':cloudService,'X-Club-Client':'miniprogram'};
++  if(session)header.Authorization='Bearer '+session;
++  return wx.cloud.callContainer({config:{env:cloudEnv},path:'/api/'+path,method,header,data});
+ }
+ 
+ async function request(path, data, renewed=false, afterNotice=false) {
+@@ -125,12 +140,8 @@
+   }
+   const session = path==='privacy/version'?null:wx.getStorageSync(sessionKey);
+   const method = data === undefined ? 'GET' : 'POST';
+-  const header = { 'content-type': 'application/json' };
+   let response;
+   if (!wx.cloud || !wx.cloud.callContainer) throw new Error('请更新微信后再访问赛事服务');
+-  header['X-WX-SERVICE'] = cloudService;
+-  header['X-Club-Client'] = 'miniprogram';
+-  if (session) header.Authorization = 'Bearer ' + session;
+   // Only replay startup reads, never an action or an explicit business error.
+   const currentEvents = /^events\?view=current(?:&focus=\d+)?$/.test(path);
+   const retryRead = method === 'GET' && (versionRead || path === 'me' || currentEvents);
+@@ -143,9 +154,7 @@
+       }
+     }
+     try {
+-      response = await wx.cloud.callContainer({
+-        config: { env: cloudEnv }, path: '/api/' + path, method, header, data
+-      });
++      response = await send(path,method,session,data);
+     } catch {
+       response = null;
+     }

@@ -1,0 +1,59 @@
+{
+  "pages": [
+    "pages/events/index",
+    "pages/rankings/index",
+    "pages/clubs/index",
+    "pages/profile/index",
+    "pages/auth/index",
+    "pages/rules/index",
+    "pages/team/index",
+    "pages/draw/index",
+    "pages/official/index",
+    "pages/awards/index",
+    "pages/manage/index",
+    "pages/player/index",
+    "pages/identity/index",
+    "pages/privacy/index"
+  ],
+  "usingComponents": { "public-photo": "/components/photo/index" },
+  "window": {
+    "navigationBarTitleText": "球台",
+    "navigationBarBackgroundColor": "#2D528E",
+    "navigationBarTextStyle": "white",
+    "enablePullDownRefresh": true,
+    "backgroundColor": "#F7F7F3"
+  },
+  "tabBar": {
+    "color": "#575B63",
+    "selectedColor": "#1D4E89",
+    "backgroundColor": "#FFFFFF",
+    "borderStyle": "black",
+    "list": [
+      {
+        "pagePath": "pages/events/index",
+        "text": "赛事",
+        "iconPath": "assets/tabs/events.png",
+        "selectedIconPath": "assets/tabs/events-active.png"
+      },
+      {
+        "pagePath": "pages/rankings/index",
+        "text": "排行榜",
+        "iconPath": "assets/tabs/rankings.png",
+        "selectedIconPath": "assets/tabs/rankings-active.png"
+      },
+      {
+        "pagePath": "pages/clubs/index",
+        "text": "俱乐部",
+        "iconPath": "assets/tabs/clubs.png",
+        "selectedIconPath": "assets/tabs/clubs-active.png"
+      },
+      {
+        "pagePath": "pages/profile/index",
+        "text": "我的",
+        "iconPath": "assets/tabs/profile.png",
+        "selectedIconPath": "assets/tabs/profile-active.png"
+      }
+    ]
+  },
+  "sitemapLocation": "sitemap.json"
+}

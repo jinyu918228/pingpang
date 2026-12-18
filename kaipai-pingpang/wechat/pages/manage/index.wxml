@@ -1,0 +1,102 @@
+<view class="shell {{largeFont?'large-font':''}}">
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{status}}" class="empty">{{status}}</view>
+  <view wx:elif="{{form}}" class="card stack">
+    <view class="heading">{{form.title}}</view>
+    <view wx:if="{{form.subject}}">{{form.subject}}</view>
+    <view class="sub-text">{{form.hint}}</view>
+    <picker wx:if="{{form.action==='authorize'||form.action==='move'}}" mode="region" bindchange="region"><view class="control">选取省市 ›</view></picker>
+    <view wx:for="{{form.fields}}" wx:key="key">
+      <view class="field-label">{{item.label}}</view>
+      <input class="control" data-index="{{index}}" bindinput="input" type="{{item.kind}}" value="{{item.value}}" maxlength="240"/>
+    </view>
+    <picker wx:if="{{form.info.identity}}" range="{{['保留原登记性别','男','女']}}" value="{{form.genderIndex||0}}" bindchange="gender">
+      <view class="control">{{form.genderIndex===1?'男':form.genderIndex===2?'女':'保留原登记性别'}} ›</view>
+    </picker>
+    <button wx:if="{{form.action==='edit'}}" class="plain" bindtap="pictures">{{form.cover?'已选封面，重新选择':'修改封面'}}</button>
+    <view wx:if="{{form.action==='certify'||form.action==='appeal'}}" class="sub-text">原始说明、证明和工单回复自{{form.action==='certify'?'认证通过或退回':'平台最终复核办结'}}起保留 30 天，到期清理。请遮挡无关个人信息。</view>
+    <button wx:if="{{form.action==='certify'||form.action==='appeal'}}" class="plain" bindtap="pictures">上传证明 {{form.files.length}} / {{form.proofCount}} {{form.action==='appeal'?'（选填）':''}}</button>
+    <view class="ops"><button bindtap="submit" loading="{{busy}}" disabled="{{busy}}">确认{{form.title}}</button><button class="plain" bindtap="cancel" disabled="{{busy}}">取消</button></view>
+  </view>
+  <view wx:elif="{{images}}" class="card stack">
+    <button class="plain" bindtap="closeImages">返回工单</button>
+    <image wx:for="{{images}}" wx:key="index" mode="widthFix" src="{{item}}" style="width:100%"/>
+  </view>
+  <block wx:elif="{{club}}">
+    <view class="card stack">
+      <view class="heading">{{club.name}}</view>
+      <view class="sub-text">{{club.type}} · {{club.city}}{{club.district}} · {{club.verified?'已认证':'普通入驻'}}</view>
+      <button bindtap="visit">以本馆名义发赛</button>
+      <view class="ops"><button wx:for="{{buttons}}" wx:key="key" class="plain sm" bindtap="open" data-action="{{item.key}}">{{item.label}}</button></view>
+    </view>
+    <view class="section-label">入会申请 · {{requests.length}}</view>
+    <view wx:for="{{requests}}" wx:key="id" class="card stack">
+      <view>{{item.nickname}} · {{item.number}}</view>
+      <view class="ops"><button class="sm" data-action="approve" data-id="{{item.id}}" data-index="{{index}}" data-area="request" bindtap="open">通过</button><button class="plain sm" data-action="reject" data-id="{{item.id}}" data-index="{{index}}" data-area="request" bindtap="open">退回</button></view>
+    </view>
+    <view class="section-label">会员与管理权限 · {{members.length}}</view>
+    <view class="panel-list">
+      <view class="line" wx:for="{{members}}" wx:key="id">
+        <view><view>{{item.nickname}}</view><view class="sub-text">{{item.number}}</view></view>
+        <text wx:if="{{item.founder}}" class="tag blue">负责人</text>
+        <button wx:elif="{{canRevoke}}" class="plain sm" bindtap="open" data-index="{{index}}" data-area="member" data-action="{{item.delegated?'revoke':'grant'}}">{{item.delegated?'撤销管理员':'设为管理员'}}</button>
+        <text wx:elif="{{item.delegated}}" class="tag blue">管理员</text>
+      </view>
+    </view>
+    <view class="card stack" wx:for="{{penalties}}" wx:key="id">
+      <view>处罚 #{{item.id}} · {{item.when}}</view><view>{{item.reason}}</view>
+      <view class="sub-text">扣 {{item.penalty_points}} 分 · 降 {{item.star_deduction}} 星 · 停赛 {{item.suspend_days}} 天</view>
+      <view wx:if="{{item.until}}" class="sub-text">停赛至 {{item.until}}</view>
+      <view wx:if="{{item.revoked_at}}">已撤销 · {{item.revoke_reason}}</view>
+      <button wx:if="{{me.isPlatformAdmin && item.canRevoke}}" class="plain sm" data-id="{{item.id}}" data-action="undo" bindtap="open">撤销处罚</button>
+    </view>
+  </block>
+  <block wx:elif="{{tab==='notices'}}">
+    <view wx:if="{{!notices.length}}" class="empty">暂无通知</view>
+    <view class="card stack" wx:for="{{notices}}" wx:key="id">
+      <view class="sub-text">{{item.when}} {{item.seen?'':'· 新消息'}}</view><view class="heading">{{item.title}}</view><view>{{item.detail}}</view>
+      <button wx:if="{{item.event_id}}" class="plain sm" bindtap="visit" data-id="{{item.event_id}}">查看赛事</button>
+    </view>
+  </block>
+  <block wx:elif="{{me}}">
+    <view class="card stack">
+      <view class="heading">我的申请与处理进度</view>
+      <view class="sub-text">成绩申诉请从「我的」选中本人战绩提交。</view>
+      <view class="ops"><button class="plain sm" data-action="feedback" bindtap="open">意见反馈</button><button class="plain sm" data-action="identity" bindtap="open">更正登记资料</button></view>
+    </view>
+    <view class="card stack" wx:for="{{items}}" wx:key="id">
+      <view class="sub-text">#{{item.id}} · {{item.when}} · {{item.state}}</view>
+      <view class="heading">{{item.label}}</view><view>{{item.subject}}</view>
+      <view wx:if="{{item.comparison}}">{{item.comparison}}</view><view>{{item.detail}}</view>
+      <view wx:if="{{item.payload.drawImpact}}" class="error">{{item.payload.drawImpact}}</view>
+      <view wx:if="{{item.reply}}" class="sub-text">处理意见　{{item.reply}}</view>
+      <view class="ops">
+        <button wx:if="{{item.hasProof}}" class="plain sm" data-index="{{index}}" bindtap="evidence">查看材料</button>
+        <button wx:if="{{item.event_id}}" class="plain sm" data-id="{{item.event_id}}" bindtap="visit">查看赛事</button>
+        <button wx:if="{{item.canEscalate}}" class="sm" data-index="{{index}}" data-area="case" data-action="escalate" bindtap="open">平台复核</button>
+        <block wx:if="{{item.canAct}}">
+          <button wx:if="{{item.kind==='appeal'}}" class="sm" data-index="{{index}}" data-area="case" data-action="answer" bindtap="open">处理申诉</button>
+          <block wx:else>
+            <button class="sm" data-index="{{index}}" data-area="case" data-action="approve" bindtap="open">{{item.kind==='handover'?'确认接任':'通过'}}</button>
+            <button class="plain sm" data-index="{{index}}" data-area="case" data-action="reject" bindtap="open">退回</button>
+          </block>
+        </block>
+      </view>
+    </view>
+    <block wx:if="{{me.isPlatformAdmin}}">
+      <view class="section-label">平台授权</view>
+      <view class="card stack">
+        <view class="sub-text">平台管理员须年满18周岁、已完成参赛登记并同意当前协议。已有管理员不再符合条件时保留角色，暂停平台权限。撤销后需至少保留一名可行使权限的微信管理员。</view>
+        <view class="ops"><button class="sm" data-action="authorize" bindtap="open">城市协办</button><button class="plain sm" data-action="add-admin" bindtap="open">增设平台管理员</button></view>
+        <view class="line" wx:for="{{admins}}" wx:key="number">
+          <view>{{item.nickname}}<view class="sub-text">{{item.number}} · 平台管理员{{item.suspended?' · 权限暂停':''}}</view></view>
+          <button class="plain sm" data-action="remove-admin" data-index="{{index}}" bindtap="open">撤销</button>
+        </view>
+        <view class="line" wx:for="{{grants}}" wx:key="index">
+          <view>{{item.nickname}} · {{item.city}}<view class="sub-text">{{item.number}} · 至 {{item.until}}</view></view>
+          <button class="plain sm" data-action="revoke-city" data-area="grant" data-index="{{index}}" bindtap="open">收回</button>
+        </view>
+      </view>
+    </block>
+  </block>
+</view>

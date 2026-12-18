@@ -1,0 +1,305 @@
+<template name="eventFacts">
+  <view class="ev-when">
+    <text class="ev-time">{{item.live ? '开启' : '开赛'}} {{item.when}}</text>
+    <text class="ev-venue">{{item.city}} · {{item.venue}}</text>
+  </view>
+  <view class="sub-text ev-group">主办方　{{item.club_name || '未注明'}}</view>
+  <view class="sub-text ev-group">报名截止　{{item.deadlineText}}</view>
+  <view class="sub-text ev-group">{{item.groupFeeText}}</view>
+</template>
+
+<template name="eventCard">
+  <view id="match-event-{{item.id}}" class="card ev-card">
+    <view class="ev-head">
+      <view class="heading">{{item.title}}</view>
+      <text class="tag {{item.tagClass}}">{{item.statusText}}</text>
+    </view>
+
+    <view class="ev-detail">
+      <image wx:if="{{poster}}" class="ev-cover" src="{{poster}}" mode="aspectFill" data-src="{{poster}}" bindtap="previewPoster"/>
+      <view class="ev-facts"><template is="eventFacts" data="{{item:item}}"/></view>
+    </view>
+    <view wx:if="{{item.change_reason}}" class="ev-change">{{item.cancelled_at ? '取消原因' : '变更说明'}} · {{item.change_reason}}</view>
+    <view wx:if="{{item.bib && !item.cancelled_at}}" class="ev-receipt">
+      <text>{{item.confirmWhen ? '名额保留中' : '我的报名'}} · 参赛号 {{item.bib}}</text>
+    </view>
+    <view wx:if="{{item.confirmWhen}}" class="ev-warn">请在 {{item.confirmWhen}} 前重新确认参赛，超时名额将释放。</view>
+    <view wx:if="{{item.waitingMine}}" class="ev-change">{{item.offerWhen ? '候补名额已到，请在 '+item.offerWhen+' 前确认' : item.closed ? '报名截止，候补未转正。仅重新开放报名时继续排队。' : '我的候补顺序 · 第 '+item.wait_position+' 位'}}</view>
+    <view wx:if="{{item.canManage && item.wait_confirm}}" class="ev-change">还有 {{item.wait_confirm}} 人待重新确认</view>
+    <view wx:if="{{item.eligibilityNote}}" class="ev-warn">{{item.eligibilityNote}}</view>
+
+    <view class="ev-foot">
+      <view class="{{item.quotaAmber ? 'quota-amber' : 'sub-text'}}">{{item.quotaText}}</view>
+      <navigator wx:if="{{item.action === 'team'}}" url="/pages/team/index?eventId={{item.id}}" class="ev-link primary">队伍与对阵 ›</navigator>
+      <button wx:elif="{{item.action === 'reconfirm'}}" class="sm ev-action-btn" disabled="{{busy}}" data-id="{{item.id}}" data-action="reconfirm" bindtap="act">确认参赛</button>
+      <button wx:elif="{{item.action === 'join'}}" class="sm ev-action-btn" disabled="{{busy}}" data-id="{{item.id}}" data-action="join" bindtap="act">{{item.live ? '报名并签到' : '报名'}}</button>
+      <button wx:elif="{{item.action === 'waitlist'}}" class="sm ev-action-btn" disabled="{{busy}}" data-id="{{item.id}}" data-action="waitlist" bindtap="act">加入候补</button>
+      <button wx:elif="{{item.action === 'accept-seat'}}" class="sm ev-action-btn" disabled="{{busy}}" data-id="{{item.id}}" data-action="accept-seat" bindtap="act">确认候补参赛</button>
+      <button wx:elif="{{item.action === 'check-in'}}" class="sm ev-action-btn" disabled="{{busy}}" data-id="{{item.id}}" data-action="check-in" bindtap="act">到场签到</button>
+      <button wx:elif="{{item.action === 'pause'}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="pause" bindtap="act">暂停排队</button>
+      <button wx:elif="{{item.action === 'leave' && !item.canWithdraw}}" class="outline-blue sm ev-action-btn" disabled="{{busy}}" data-id="{{item.id}}" data-action="leave" bindtap="act">退出报名</button>
+      <button wx:elif="{{item.action === 'reviewStatus'}}" class="plain sm ev-action-btn" disabled="{{busy}}" data-id="{{item.id}}" data-action="reviewStatus" bindtap="act">{{item.reviewBtnText}}</button>
+      <button wx:if="{{item.canWithdraw}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="decline" bindtap="act">无责退出</button>
+      <button wx:if="{{item.waitingMine}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="drop-seat" bindtap="act">放弃候补</button>
+    </view>
+    <progress class="quota-line" percent="{{item.progress}}" activeColor="{{item.full ? '#b45b43' : '#416aa6'}}" backgroundColor="#e5ebf3" stroke-width="4" border-radius="4"/>
+    <view wx:if="{{(item.held || item.waiting) && !item.ended_at && !item.opened_at}}" class="sub-text">候补保留 {{item.held}} 位 · 排队 {{item.waiting}} 人{{item.closed ? ' · 已暂停顺延' : ''}}</view>
+    <view class="ev-links">
+      <view class="ev-people" data-id="{{item.id}}" bindtap="showRoster">
+        <view wx:for="{{item.faces}}" wx:for-item="p" wx:key="index" class="ev-avatar">
+          <public-photo wx:if="{{p.url}}" src="{{p.url}}" fallback="{{p.char}}"/><text wx:else>{{p.char}}</text>
+        </view>
+        <text>{{detailId===item.id ? '收起名单' : item.canManage ? '名单与交班 ›' : item.desk ? '前台核对 ›' : '报名名单 ›'}}</text>
+      </view>
+      <button wx:if="{{!item.live && !item.cancelled_at}}" class="plain sm" open-type="share" data-id="{{item.id}}">分享</button>
+    </view>
+    <view wx:if="{{detailId===item.id}}" class="ev-roster">
+      <block wx:if="{{internal}}">
+        <view class="section-label">赛事值班</view>
+        <view wx:for="{{assignments}}" wx:for-item="slot" wx:key="duty" class="ev-person">
+          <view class="ev-facts">
+            <view>{{slot.label}}</view>
+            <view class="sub-text">{{slot.number ? slot.nickname+' '+slot.number : slot.duty==='publisher' ? '旧赛未记录' : '未指定'}}</view>
+          </view>
+          <block wx:if="{{rosterManager && slot.duty!=='publisher' && !item.cancelled_at && !item.ended_at}}">
+            <button class="plain sm" data-id="{{item.id}}" data-duty="{{slot.duty}}" bindtap="assignDuty" disabled="{{busy}}">{{slot.number?'换人':'指定'}}</button>
+            <button wx:if="{{slot.number && slot.duty!=='lead'}}" class="plain sm" data-id="{{item.id}}" data-duty="{{slot.duty}}" data-remove="{{true}}" bindtap="assignDuty" disabled="{{busy}}">解除</button>
+          </block>
+        </view>
+        <view class="section-label">名单核对 · 共 {{roster.length}} 人</view>
+        <view class="sub-text">核对仅作点名记录，正式签到在赛制或随到随打入口进行。前台授权最迟在开赛时间 24 小时后失效。</view>
+      </block>
+      <view wx:if="{{!roster.length}}" class="sub-text">暂无已确认的参赛者</view>
+      <view wx:if="{{rosterManager}}" class="sub-text">点收款状态登记线下费用。实际收款和退费请与球友核对。</view>
+      <view wx:for="{{roster}}" wx:for-item="p" wx:key="id" class="ev-person">
+        <view class="ev-avatar">
+          <public-photo wx:if="{{p.avatar_url}}" src="{{p.avatar_url}}" fallback="{{p.char}}"/><text wx:else>{{p.char}}</text>
+        </view>
+        <view class="ev-facts">
+          <view>{{p.nickname}}</view>
+          <view wx:if="{{!p.alias || internal}}" class="sub-text">{{p.alias ? '' : '参赛号 '+p.bib+' · '}}{{p.rating}} 分 · {{p.club_name || '自由球员'}}{{p.confirm_until ? ' · 待确认' : ''}}</view>
+          <view wx:if="{{internal}}" class="sub-text">{{p.verified ? '已核对' : '未核对'}} · {{p.checked_in ? '已签到' : '未签到'}}</view>
+        </view>
+        <view wx:if="{{internal}}" class="ev-checks">
+          <button wx:if="{{!item.cancelled_at && !item.ended_at && !p.confirm_until}}" class="outline-blue sm" data-id="{{item.id}}" data-player="{{p.id}}" data-checked="{{p.verified}}" bindtap="roll" disabled="{{busy}}">{{p.verified?'撤销核对':'核对到场'}}</button>
+          <button wx:if="{{rosterManager && item.canChange && item.closed && item.format==='singles' && !item.wait_confirm && !p.checked_in && !p.verified}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-player="{{p.id}}" data-action="absent" bindtap="act">登记缺席</button>
+          <button wx:if="{{rosterManager}}" class="plain sm" data-id="{{item.id}}" data-player="{{p.id}}" bindtap="payment">{{item.cancelled_at && p.payment==='paid' ? '待退费' : p.paymentText}}</button>
+        </view>
+      </view>
+      <view wx:if="{{waitlist.length}}" class="section-label">候补名单 · 未计入报名</view>
+      <view wx:for="{{waitlist}}" wx:for-item="p" wx:key="id" class="ev-ledger">{{p.nickname}} · {{p.until ? '确认至 '+p.until : item.closed ? '已暂停' : '排队中'}}</view>
+      <view wx:if="{{accounts.length}}" class="section-label">已退出球员账目</view>
+      <view wx:for="{{accounts}}" wx:for-item="p" wx:key="id" class="ev-person">
+        <text class="ev-facts">{{p.nickname}}</text>
+        <button class="plain sm" data-id="{{item.id}}" data-player="{{p.id}}" bindtap="payment">{{p.payment==='paid' ? '待退费' : p.paymentText}}</button>
+      </view>
+      <view wx:if="{{receipts.length}}" class="section-label">线下收退记录 · 最新在前</view>
+      <view wx:for="{{receipts}}" wx:for-item="r" wx:key="id" class="ev-ledger">
+        <view>{{r.bib}} {{r.nickname}} · {{r.label}} ¥{{r.amount_yuan}}</view>
+        <view class="sub-text">应收 ¥{{r.due_yuan}} · 经办 {{r.handled_by}} · {{r.when}}</view>
+      </view>
+    </view>
+    <navigator wx:if="{{item.canDraw}}" class="ev-link" url="/pages/draw/index?eventId={{item.id}}">赛制 · 签到 · 对阵 ›</navigator>
+    <view wx:if="{{item.canManage && !item.cancelled_at}}" class="admin-ops">
+      <navigator class="ev-link" url="/pages/official/index?eventId={{item.id}}">现场分工与记分授权 ›</navigator>
+      <button wx:if="{{!item.ended_at}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" bindtap="replacePoster">赛事封面</button>
+      <button wx:if="{{item.canChange && !item.closed && !item.wait_confirm}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="close" bindtap="act">提前截止报名</button>
+      <button wx:if="{{item.closed && !item.started && !item.live && !item.ended_at && !item.wait_confirm}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="start-now" bindtap="act">提前开赛</button>
+      <button wx:if="{{item.canChange && !item.wait_confirm}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="change" bindtap="act">调整安排</button>
+      <button wx:if="{{item.canChange && item.format==='singles' && item.closed && !item.started && item.changed_at && !item.wait_confirm && !item.full}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="reopen" bindtap="act">重开报名</button>
+      <button wx:if="{{item.canChange}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="cancel-event" bindtap="act">取消赛事</button>
+    </view>
+
+    <button wx:if="{{item.canOpen}}" class="outline-blue live-open" disabled="{{busy}}" data-id="{{item.id}}" data-action="open-live" bindtap="act">开启随到随打</button>
+    <view wx:if="{{item.live}}" class="live-board">
+      <view class="live-top">
+        <text>{{item.table_count}} 台 · 签到 {{item.ready_count}} 人 · 已打 {{item.completed}} 场</text>
+        <button class="plain sm" open-type="share" data-id="{{item.id}}">邀请球友</button>
+      </view>
+      <view wx:for="{{item.active}}" wx:for-item="game" wx:key="id" class="live-game">
+        <view class="live-pair">{{game.table_no}} 号台 · {{game.a_name}} {{game.aBib}} 对 {{game.b_name}} {{game.bBib}}</view>
+        <view class="sub-text">{{game.state}} · {{game.score || '确认计分后自动续排'}}</view>
+        <view class="row" wx:if="{{game.actions.length}}">
+          <button wx:for="{{game.actions}}" wx:for-item="op" wx:key="*this" disabled="{{busy}}" data-id="{{game.id}}" data-action="{{op}}" bindtap="act">{{labels[op]}}</button>
+        </view>
+        <view wx:if="{{item.canManage && game.status === 'scheduled'}}" class="row">
+          <button class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-match="{{game.id}}" data-player="{{game.a}}" data-action="sit-out" bindtap="act">{{game.a_name}} 缺席</button>
+          <button class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-match="{{game.id}}" data-player="{{game.b}}" data-action="sit-out" bindtap="act">{{game.b_name}} 缺席</button>
+        </view>
+      </view>
+      <view wx:if="{{!item.active.length}}" class="live-pair">{{item.waitingForPlayer ? '等候签到，满两人开打' : '已签到球友均已交手，等待新人'}}</view>
+      <view class="sub-text" wx:if="{{item.joined}}">{{item.checked_in ? '你已签到' : '你尚未排队，请到场后签到'}}</view>
+      <view wx:if="{{item.canManage}}" class="row">
+        <button class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="tables" bindtap="act">调整球台</button>
+        <button class="plain sm" disabled="{{busy || item.awaitingScore}}" data-id="{{item.id}}" data-action="end-live" bindtap="act">结束比赛</button>
+      </view>
+    </view>
+    <view wx:if="{{item.ended_at}}" class="sub-text">已结束 · 完赛 {{item.completed}} 场<text wx:if="{{item.exit_count}}"> · 弃权或伤退 {{item.exit_count}} 场</text></view>
+    <view wx:if="{{item.hasExtra}}" class="ev-extra">
+      <view wx:if="{{item.pairingCount}}" class="pairings-link" data-id="{{item.id}}" bindtap="togglePairings">
+        <text>对阵表与比分（{{item.pairingCount}} 场）</text>
+        <text>{{expandedEvent === item.id ? '收起' : '查看 ›'}}</text>
+      </view>
+
+      <view wx:if="{{expandedEvent === item.id && item.pairingCount}}">
+        <view wx:if="{{matchError}}" class="error">
+          <text>{{matchError}}</text>
+          <button class="plain sm" bindtap="loadPairings">重新加载对阵</button>
+        </view>
+        <view wx:elif="{{matchLoading && !matchRows.length}}" class="sub-text">正在加载本场对阵…</view>
+        <view wx:elif="{{!matchRows.length}}" class="sub-text">暂无可查看的对阵</view>
+        <view wx:if="{{item.ended_at && item.totals.length && !matchError}}" class="live-board">
+          <view wx:for="{{item.totals}}" wx:for-item="p" wx:key="id" class="sub-text">{{p.name}} · {{p.wins}} 胜 {{p.losses}} 负</view>
+        </view>
+        <view wx:for="{{matchRows}}" wx:for-item="m" wx:key="id" class="match-row">
+          <view class="match-head">
+            <text class="match-players"><text wx:if="{{m.table_no}}">{{m.table_no}} 号台 · </text>{{m.a_name}} {{m.aBib}} 对阵 {{m.b_name}} {{m.bBib}}</text>
+            <text class="tag">{{m.state}}</text>
+          </view>
+          <view wx:if="{{m.score}}" class="sub-text">比分：{{m.score}}</view>
+          <view wx:if="{{m.manual_exit}}" class="sub-text">退出方 {{m.manual_exit.player===m.a?m.a_name:m.b_name}} {{m.manual_exit.player===m.a?m.aBib:m.bBib}} · {{m.manual_exit.reason}}</view>
+          <view wx:if="{{m.deltaText}}" class="match-delta">水平分变化：{{m.deltaText}} 分</view>
+          <view wx:if="{{m.actions.length}}" class="row">
+            <button wx:for="{{m.actions}}" wx:for-item="op" wx:key="*this" class="plain sm" data-id="{{m.id}}" data-action="{{op}}" bindtap="act">{{labels[op]}}</button>
+          </view>
+        </view>
+        <button wx:if="{{matchMore}}" class="plain sm" bindtap="morePairings">加载更多对阵</button>
+      </view>
+
+      <view wx:if="{{item.canManage && item.closed && !item.cancelled_at && !item.team_mode && !item.draw_phase && !item.wait_confirm}}" class="admin-ops">
+        <button wx:if="{{!item.ended_at && item.format === 'singles'}}" class="plain sm" data-id="{{item.id}}" data-action="autoPair" bindtap="act">智能排赛</button>
+        <button wx:if="{{!item.ended_at && item.format === 'singles'}}" class="plain sm" data-id="{{item.id}}" data-action="pair" bindtap="act">手动排赛</button>
+        <navigator wx:if="{{item.ended_at && item.tier !== 'T0' && (item.completed || item.qp_awarded_count)}}" class="ev-link" url="/pages/awards/index?eventId={{item.id}}">{{item.qp_awarded_count ? '复核赛季分' : '颁发赛季分'}} ›</navigator>
+        <button wx:if="{{!item.ended_at && (item.completed || item.exit_count)}}" class="plain sm" data-id="{{item.id}}" data-action="finish" bindtap="act">结束赛事</button>
+      </view>
+    </view>
+  </view>
+</template>
+
+<view class="shell {{largeFont ? 'large-font' : ''}}">
+  <view wx:if="{{error && !editor}}" class="error">{{error}}</view>
+
+  <view wx:if="{{editor}}" class="card">
+    <view class="heading">{{editor.title}}</view>
+    <view wx:if="{{editor.event}}" class="editor-meta">
+      <view class="status-name">{{editor.event.title}}</view>
+      <template is="eventFacts" data="{{item:editor.event}}"/>
+    </view>
+    <view wx:for="{{editor.summary}}" wx:key="*this" class="editor-summary">{{item}}</view>
+
+    <block wx:for="{{editor.fields}}" wx:key="key">
+    <view wx:if="{{!item.hidden}}" id="field-{{index}}" class="field {{fieldError && fieldError.index === index ? 'invalid' : ''}}">
+      <view class="field-label">{{item.label}}</view>
+      <picker wx:if="{{item.options}}" range="{{item.options}}" range-key="nickname" value="{{item.optionIndex}}" data-index="{{index}}" bindchange="pick">
+        <view class="control">{{item.display || '点击选择'}}</view>
+      </picker>
+      <picker wx:elif="{{item.kind === 'date' || item.kind === 'time'}}" mode="{{item.kind}}" value="{{item.value}}" data-index="{{index}}" bindchange="change">
+        <view class="control">{{item.value || '点击选择'}}</view>
+      </picker>
+      <input wx:else class="control" adjust-position="{{true}}" cursor-spacing="72" confirm-type="done" type="{{item.kind === 'number' ? 'number' : 'text'}}" placeholder="{{item.placeholder}}" placeholder-class="control-placeholder" maxlength="{{item.max || 300}}" value="{{item.value}}" data-index="{{index}}" bindinput="change"/>
+      <view wx:if="{{item.key==='tier' && editor.warning}}" class="field-error">{{editor.warning}}</view>
+      <view wx:if="{{fieldError && fieldError.index === index}}" class="field-error">{{fieldError.message}}</view>
+    </view>
+    </block>
+
+    <view wx:if="{{(editor.action === 'join' || editor.action === 'accept-seat') && editor.needWaiver}}">
+      <view class="check-box" bindtap="toggleWaiver">
+        <view class="check-indicator {{waiverAgreed ? 'checked' : ''}}">{{waiverAgreed ? '✓' : ''}}</view>
+        <text>我已了解运动风险，将量力参赛，身体不适时立即停止并求助。</text>
+      </view>
+    </view>
+
+    <block wx:if="{{editor.action === 'publish'}}">
+      <block wx:for="{{editor.fields}}" wx:key="key">
+        <view wx:if="{{item.key === 'scope' && !item.hidden}}" class="editor-summary">
+          <view>单打报名范围 · {{item.display}}</view>
+          <view wx:if="{{item.value === 'public'}}">如需邀请赛，请在上方选择「限指定球员编号」并填写编号。</view>
+        </view>
+      </block>
+    </block>
+    <include src="../../score.wxml"/>
+    <view wx:if="{{error}}" id="editor-error" class="error">{{error}}</view>
+    <view wx:if="{{loadError}}" class="error" bindtap="refresh">{{loadError}} · 点此重试</view>
+    <view class="row editor-actions">
+      <button disabled="{{busy || loading || loadError || editor.warning}}" bindtap="submit">{{editor.action === 'join' ? (editor.event.live ? '报名并签到' : '确认并报名') : editor.title}}</button>
+      <button disabled="{{busy}}" class="plain" bindtap="cancel">取消</button>
+    </view>
+  </view>
+
+  <block wx:else>
+    <view wx:if="{{loaded && !loadError && featured}}" class="card ev-hero" data-id="{{featured.id}}" bindtap="focusGame">
+      <view class="ev-kicker">我的比赛　›</view>
+      <view class="ev-title">{{featured.title}}</view>
+      <view>{{featured.info}}</view>
+    </view>
+    <view wx:if="{{loaded && !loadError && managedEventId}}" class="card status-card" data-id="{{managedEventId}}" bindtap="focusGame">
+      <view class="status-main"><text class="heading">赛事管理</text><text class="sub-text">{{managedTitle}}</text></view>
+      <text class="status-link">{{managerCount ? managerCount + ' 场待处理' : '查看赛事'}} ›</text>
+    </view>
+    <view wx:if="{{loaded && !loadError && (me || !loading) && !featured && !managedEventId}}" class="card status-card">
+      <block wx:if="{{me}}">
+        <view class="status-main">
+          <view class="sub-text">{{seasonName}}</view>
+          <view class="status-row">
+            <text class="status-name">{{me.nickname}}</text>
+            <text class="status-score">{{me.rating}}</text>
+            <text class="sub-text">分</text>
+            <text class="tag">{{me.levelShort}}</text>
+          </view>
+        </view>
+        <view class="status-link" bindtap="goProfile">我的战绩 ›</view>
+      </block>
+      <block wx:else>
+        <view class="status-main">
+          <view class="sub-text">{{seasonName}}</view>
+          <view class="status-name">登录并登记后可报名、看积分</view>
+        </view>
+        <button class="wx-btn sm" bindtap="goAuth">微信登录</button>
+      </block>
+    </view>
+
+    <navigator wx:if="{{eventPromotion && !featured && !managedEventId}}" url="{{eventPromotion.url}}" class="card event-promotion" hover-class="event-promotion-hover">
+      <view class="event-promotion-copy">
+        <text class="tag">推广</text>
+        <view class="event-promotion-title">{{eventPromotion.title}}</view>
+        <view class="sub-text">{{eventPromotion.description}}</view>
+        <view class="event-promotion-action">{{eventPromotion.action}} ›</view>
+      </view>
+      <view class="event-promotion-art" aria-hidden="{{true}}">
+        <view class="event-promotion-paddle"></view>
+        <view class="event-promotion-ball"></view>
+      </view>
+    </navigator>
+
+    <button wx:if="{{loaded && !loadError && me && me.canPublish}}" disabled="{{loading}}" class="plain publish-btn" data-action="publish" bindtap="act">+ 发布新比赛</button>
+
+    <input class="control ev-search" type="text" placeholder="搜索赛事、城市、主办方或场地" placeholder-class="control-placeholder" value="{{search}}" bindinput="searchEvents" confirm-type="search"/>
+    <view class="filters">
+      <view wx:for="{{filters}}" wx:key="key" class="filter-btn {{filter === item.key ? 'active' : ''}}" data-filter="{{item.key}}" bindtap="switchFilter">{{item.label}}</view>
+    </view>
+
+    <view wx:if="{{loadError}}" class="card">
+      <view class="error">{{loadError}}</view>
+      <button class="plain" loading="{{loading}}" disabled="{{loading}}" bindtap="refresh">重新加载</button>
+    </view>
+    <view wx:elif="{{loading && !loaded}}" class="empty">正在加载近期比赛…</view>
+    <block wx:if="{{loaded}}">
+      <template wx:for="{{visibleEvents}}" wx:key="id" is="eventCard" data="{{item:item, labels:labels, busy:busy, expandedEvent:expandedEvent, matchRows:matchRows, matchLoading:matchLoading, matchError:matchError, matchMore:matchMore, poster:posters[item.id], detailId:detailId, roster:roster, accounts:accounts, receipts:receipts, assignments:assignments, waitlist:waitlist, internal:internal, rosterManager:rosterManager}}"/>
+      <view wx:if="{{!visibleEvents.length && !loadError}}" class="empty">{{search ? '未找到匹配的近期赛事，请调整关键词或分类' : filter === 'all' ? '近期暂无比赛' : '这个分类暂无比赛，可切换到全部查看'}}</view>
+
+      <button class="plain history-btn" bindtap="toggleHistory" disabled="{{loading}}">{{showHistory ? '收起往期比赛' : '查看往期比赛'}}</button>
+      <block wx:if="{{showHistory}}">
+        <view wx:if="{{historyError}}" class="error">{{historyError}}</view>
+        <view wx:elif="{{historyLoaded && !history.length}}" class="empty">没有符合条件的往期比赛</view>
+        <template wx:for="{{history}}" wx:key="id" is="eventCard" data="{{item:item, labels:labels, busy:busy, expandedEvent:expandedEvent, matchRows:matchRows, matchLoading:matchLoading, matchError:matchError, matchMore:matchMore, poster:posters[item.id], detailId:detailId, roster:roster, accounts:accounts, receipts:receipts, assignments:assignments, waitlist:waitlist, internal:internal, rosterManager:rosterManager}}"/>
+        <button wx:if="{{!historyLoaded}}" disabled="{{loading}}" class="plain history-btn" bindtap="refresh">{{historyError ? '重试加载往期比赛' : '查看全部往期比赛'}}</button>
+        <button wx:elif="{{historyMore}}" disabled="{{loading}}" class="plain history-btn" bindtap="moreHistory">加载更多往期比赛</button>
+      </block>
+
+    </block>
+    <navigator url="/pages/rules/index" class="entry-row">
+      <text>计分与分组说明</text>
+      <text class="entry-arrow">查看 ›</text>
+    </navigator>
+  </block>
+</view>

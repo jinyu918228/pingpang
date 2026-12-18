@@ -1,0 +1,736 @@
+diff --git a/cloudrun/package.json b/cloudrun/package.json
+--- a/cloudrun/package.json
++++ b/cloudrun/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "pingpang-club",
+-  "version": "2.0.3",
++  "version": "2.0.4",
+   "private": true,
+   "type": "module",
+   "engines": {
+diff --git a/cloudrun/package-lock.json b/cloudrun/package-lock.json
+--- a/cloudrun/package-lock.json
++++ b/cloudrun/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "pingpang-club",
+-  "version": "2.0.3",
++  "version": "2.0.4",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "pingpang-club",
+-      "version": "2.0.3",
++      "version": "2.0.4",
+       "dependencies": {
+         "mysql2": "3.26.1"
+       },
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -1,10 +1,11 @@
+ import {clubDirectory} from './features/directory.js';
+ import { linkIdentity, needsPhoneConfirmation } from './features/identity.js';
+ import { historyFor, nationalRank, playerStats, publicName, rankings } from './features/rankings.js';
+-import {active,consent,policy,privacy,validateConsent} from './features/privacy.js';
++import {active,consent,policy,policyStatus,privacy,validateConsent} from './features/privacy.js';
++import {purgeExpiredEvidence} from './features/retention.js';
+ import {moderate} from './features/moderation.js';
+ import {eventAlias,eventPlayer,initializeEventIdentity,maskMatch} from './features/event-identity.js';
+-import { visible as isPublic, photoRef,validPolicySql } from './features/public.js';
++import { visible as isPublic, photoRef,acceptedPolicy,regionAllowed,playerCity } from './features/public.js';
+ import { awardSheet, awardCases, reviewAwards, authorizeAwards } from './features/awards.js';
+ import {teamApi,hasTeamLock,resumeTeamAfterReview,settleTeamRubber} from './features/team.js';
+ import { rollingPeak, rememberMatchClubs, hostedActivity, playerActivity, clubEventTotals } from './features/club-scores.js';
+@@ -231,7 +232,7 @@
+   if(scope==='history'){conditions.push("r.applicant_id=? AND r.status<>'pending'");args.push(me.id);}
+   const requests = await rows(pool,
+     `SELECT r.id,r.kind,r.name,r.status,r.applicant_id,r.club_id,r.reason,r.details,r.created_at,
+-            ${publicName('p')} nickname,p.city,
++            ${publicName('p')} nickname,${playerCity('p')},
+             (r.status='pending' AND ? AND (CASE
+               WHEN r.kind='create' THEN ?
+               WHEN c.owner_id IS NULL AND NOT EXISTS (SELECT 1 FROM club_admins WHERE club_id=r.club_id) THEN ?
+@@ -897,8 +898,16 @@
+   const moduleName = path.match(/^\/api\/(team|draw|event|community|official)\//)?.[1];
+   const context = {path,method,urlObj,me,pool,row,rows,transaction,fail,integer,clean,canOrganizeEvent,loadClubsWithScores,
+     isPlatformAdmin,getPlayerGraduations,seasonForTime,hasTeamLock,clubAuthority,removeDelegate,applyCorrection,refreshDrawResults,checkGames,awardSeasonPoints,digest};
++  if(path==='/api/privacy'||path.startsWith('/api/privacy/'))
++    return privacy({...context,sessionHash:token && digest(token)},method==='POST'?await body(req):{});
++  // Before dispatch or sending any text to moderation, block personalized
++  // reads as well as writes. Rights management and logout remain available.
++  if(me && !acceptedPolicy(me.policy) && !['/api/auth/wechat','/api/logout'].includes(path)){
++    if(!me.policy)fail(403,'请在隐私中心确认协议或退出后继续浏览');
++    res.statusCode=428;
++    return {...policyStatus(me),code:'POLICY_REQUIRED',error:'请查看信息用途变更并重新确认'};
++  }
+   const data=method==='POST'?await body(req):{};
+-  if(path==='/api/privacy'||path.startsWith('/api/privacy/'))return privacy(context,data);
+   if(method==='POST'&&me&&!['/api/auth/wechat','/api/logout','/api/login','/api/register'].includes(path)){
+     if(!active(me))fail(403,'请先在「我的 → 隐私中心」确认协议及监护授权');
+     await moderate(context,data);
+@@ -961,7 +970,7 @@
+       const auth = await clubAuthority(pool,clubId,me);
+       if (!auth.manager && !isPlatformAdmin(me)) fail(403, '仅本俱乐部管理员可查看');
+       const list = await rows(pool,
+-        `SELECT p.id,${publicName('p')} nickname,p.city,p.id <=> ? AS founder, a.player_id IS NOT NULL AS delegated
++        `SELECT p.id,${publicName('p')} nickname,${playerCity('p')},p.id <=> ? AS founder, a.player_id IS NOT NULL AS delegated
+          FROM players p LEFT JOIN club_admins a ON a.club_id=? AND a.player_id=p.id
+          WHERE (EXISTS(SELECT 1 FROM club_members cm WHERE cm.player_id=p.id AND cm.club_id=?) AND p.review_status='approved') OR p.id=? OR a.player_id IS NOT NULL
+          ORDER BY founder DESC,delegated DESC,p.id`,[auth.ownerId,clubId,clubId,auth.ownerId]);
+@@ -1068,7 +1077,7 @@
+          FROM players p
+          LEFT JOIN rating_ledger l ON l.player_id = p.id AND l.qr_weight>0
+          LEFT JOIN matches m ON m.id = l.match_id AND m.status = 'confirmed'
+-         WHERE p.review_status = 'approved'
++         WHERE p.review_status = 'approved' AND ${regionAllowed('p.id')}
+          GROUP BY p.city
+          ORDER BY players DESC, avg_qr DESC`
+       );
+@@ -1082,7 +1091,8 @@
+          JOIN players pb ON pb.id = m.b
+          JOIN rating_ledger la ON la.match_id = m.id AND la.player_id = m.a
+          JOIN rating_ledger lb ON lb.match_id = m.id AND lb.player_id = m.b
+-         WHERE m.status = 'confirmed' AND e.tier <> 'T0' AND pa.city <> pb.city`
++         WHERE m.status = 'confirmed' AND e.tier <> 'T0'
++           AND ${regionAllowed('pa.id')} AND ${regionAllowed('pb.id')} AND pa.city <> pb.city`
+       );
+       const cityBridge = new Map();
+       for (const bm of bridgeMatches) {
+@@ -1373,7 +1383,8 @@
+         fail(401,'账号已变化，请重新微信登录');
+     }
+     if(rights&&!player)fail(404,'该微信没有已登记账号');
+-    if(data.resumePlayer!=null && !(await row(pool,`SELECT 1 FROM player_privacy WHERE player_id=? AND ${validPolicySql('policy')}`,[player.id])))fail(401,'请重新确认隐私政策');
++    // Renewal can restore access to the notice, never grant the new purposes.
++    if(data.resumePlayer!=null && !(await row(pool,'SELECT 1 FROM player_privacy WHERE player_id=? AND policy IS NOT NULL AND closed_at IS NULL',[player.id])))fail(401,'请重新确认隐私政策');
+     if (!player) {
+       isNew = true;
+       const fallbackNick = `微信球友${randomBytes(2).toString('hex').toUpperCase()}`;
+@@ -1389,7 +1400,7 @@
+         isNew = false;
+         player = await row(pool, 'SELECT * FROM players WHERE wechat_openid=?', [openid]);
+       }
+-    } else if (!rights && unionid && !player.wechat_unionid) {
++    } else if (!rights && data.resumePlayer==null && unionid && !player.wechat_unionid) {
+       await pool.execute('UPDATE players SET wechat_unionid=? WHERE id=?', [unionid, player.id]);
+     }
+     if(data.resumePlayer==null&&!rights)await transaction(db=>consent(db,player.id,data,context));
+@@ -2103,6 +2114,16 @@
+ const purgeReviews=()=>pool.execute('DELETE FROM content_checks WHERE created_at<=NOW()-INTERVAL 7 DAY').catch(()=>console.error('内容审核到期清理失败'));
+ await purgeReviews();
+ setInterval(purgeReviews,3600000).unref();
++let cleaningEvidence=false;
++async function cleanEvidence(){
++  if(cleaningEvidence)return;
++  cleaningEvidence=true;
++  try{await purgeExpiredEvidence(pool);}
++  catch{console.error('认证及申诉材料到期清理失败');}
++  finally{cleaningEvidence=false;}
++}
++await cleanEvidence();
++setInterval(cleanEvidence,3600000).unref();
+ setInterval(() => sweepTeamTimers(pool, transaction).catch(error => console.error('团体报名定时检查失败', error.message)), 30000).unref();
+ setInterval(() => eventReminders(pool).catch(error => console.error('报名确认时限检查失败', error.message)), 60000).unref();
+ 
+diff --git a/cloudrun/features/community.js b/cloudrun/features/community.js
+--- a/cloudrun/features/community.js
++++ b/cloudrun/features/community.js
+@@ -1,5 +1,6 @@
+ import {numberOf,playerNo} from './official.js';
+-import {publicName} from './public.js';
++import {publicName,playerCity} from './public.js';
++import {caseText,evidenceExpired,noticeDetail} from './retention.js';
+ const img=(v,fail)=>{
+   if(typeof v==='string' && v.length<=84000 && /^data:image\/(?:jpeg;base64,\/9j\/|png;base64,iVBORw0KGgo)[A-Za-z0-9+/]{8,}={0,2}$/.test(v))return v;
+   if(!/^cloud:\/\/[\w./-]{5,380}$/.test(v)) fail(400,'请上传图片');
+@@ -16,7 +17,7 @@
+   const term=pending?'':clean(query,'完整球员编号或昵称',128);
+   const byNumber=/^QT-\d+$/i.test(term);
+   const selection=pending?"p.review_status='pending'":byNumber?'p.id=?':'p.nickname=?';
+-  const found=await rows(pool,`SELECT p.id, ${publicName('p')} nickname, p.city, p.initial_rating,
++  const found=await rows(pool,`SELECT p.id, ${publicName('p')} nickname, ${playerCity('p')}, p.initial_rating,
+     ${pending?'p.real_name,p.phone,p.gender,p.club_id,c.name AS club_name,p.review_reason,':''}
+     EXISTS(SELECT 1 FROM clubs WHERE owner_id=p.id) AS owner,
+     EXISTS(SELECT 1 FROM club_admins WHERE player_id=p.id) AS delegated,
+@@ -71,9 +72,11 @@
+   if(path.split('/').length!==4)fail(404,'页面不存在');
+   const action=path.split('/')[3], admin=isPlatformAdmin(me);
+   if(method==='GET') {
+-    if(action==='notices') return rows(pool,'SELECT * FROM notices WHERE player_id=? ORDER BY id DESC LIMIT 100',[me.id]);
++    if(action==='notices') return rows(pool,`SELECT n.id,n.player_id,n.event_id,n.title,${noticeDetail},n.created_at,n.seen
++      FROM notices n WHERE n.player_id=? ORDER BY n.id DESC LIMIT 100`,[me.id]);
+     if(action==='inbox') {
+-      const cases=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,w.detail,w.status,w.reply,w.created_at,
++      const cases=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,${caseText},w.status,w.created_at,w.handled_at,
++        (w.kind='certify' AND NOT ${evidenceExpired} AND COALESCE(JSON_LENGTH(w.payload,'$.files'),0)>0) hasProof,
+         ${publicName('p')} nickname, IF(w.kind IN ('identity','feedback'),NULL,c.name) name,
+         IF(w.kind='certify',NULL,CAST(w.payload AS CHAR)) payload FROM casework w JOIN players p ON p.id=w.author LEFT JOIN clubs c ON c.id=w.object_id
+         WHERE w.kind IN ('certify','handover','nominate','feedback','identity','move','close','reopen') AND
+@@ -85,7 +88,8 @@
+         (w.kind==='handover'?w.payload.target===me.id&&me.review_status==='approved':admin||w.kind==='nominate')})}),grants:grants.map(g=>({...g,number:numberOf(g.player_id)}))};
+     }
+     if(action==='evidence') {
+-      const w=await row(pool,"SELECT author,payload FROM casework WHERE kind='certify' AND id=?",[integer(ctx.urlObj.searchParams.get('id'))]);
++      const w=await row(pool,`SELECT w.author,w.payload FROM casework w WHERE w.kind='certify' AND w.id=?
++        AND w.payload IS NOT NULL AND NOT ${evidenceExpired}`,[integer(ctx.urlObj.searchParams.get('id'))]);
+       if(!w||(!admin&&w.author!==me.id)) fail(403,'无权查看材料');
+       return w.payload;
+     }
+@@ -176,8 +180,9 @@
+         await tell(target,'俱乐部权限更新',club.name);
+       }
+       await db.execute('UPDATE casework SET reply=?,handler=?,status=?,handled_at=NOW(3) WHERE id=?',[reply,me.id,ok?'approved':'rejected',w.id]);
+-      await tell(w.author,ok?'申请已处理':'申请退回',reply);
+-      await record(w.id,{kind:w.kind,reply}); return {ok:true};
++      const certification=w.kind==='certify';
++      await tell(w.author,ok?'申请已处理':'申请退回',certification?'请在官方认证申请记录中查看处理意见。':reply);
++      await record(w.id,certification?{kind:w.kind,status:ok?'approved':'rejected'}:{kind:w.kind,reply}); return {ok:true};
+     }
+     if(['authorize','revoke-city'].includes(action)){
+       if(!admin) fail(403,'仅平台管理员可授权');
+diff --git a/cloudrun/features/identity.js b/cloudrun/features/identity.js
+--- a/cloudrun/features/identity.js
++++ b/cloudrun/features/identity.js
+@@ -46,7 +46,7 @@
+     OR EXISTS(SELECT 1 FROM casework WHERE author=p.id OR handler=p.id)
+     OR EXISTS(SELECT 1 FROM notices WHERE player_id=p.id)
+     OR EXISTS(SELECT 1 FROM player_details WHERE player_id=p.id)
+-    OR EXISTS(SELECT 1 FROM operations WHERE actor=p.id AND action NOT LIKE 'identity-%' AND action<>'privacy-accept')
++    OR EXISTS(SELECT 1 FROM operations WHERE actor=p.id AND action NOT LIKE 'identity-%' AND action NOT IN ('privacy-accept','privacy-decline'))
+     OR EXISTS(SELECT 1 FROM identity_links WHERE placeholder_id=p.id OR player_id=p.id)
+     AS occupied FROM players p WHERE p.id=?`,[p.id]);
+   return use && !Number(use.occupied);
+diff --git a/cloudrun/features/official.js b/cloudrun/features/official.js
+--- a/cloudrun/features/official.js
++++ b/cloudrun/features/official.js
+@@ -2,6 +2,7 @@
+ import { validatePartial } from './team.js';
+ import {eventAlias,anonymousName} from './event-identity.js';
+ import { numberOf, publicName, visible } from './public.js';
++import {caseText,evidenceExpired} from './retention.js';
+ export { numberOf };
+ 
+ const list = async (db,sql,args=[]) => (await db.execute(sql,args))[0];
+@@ -215,8 +216,9 @@
+   const admin=isPlatformAdmin(me);
+   const clubActor=me.review_status==='approved'?me.id:null;
+   if(path==='/api/official/cases' && method==='GET') {
+-    const result=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,w.detail,w.status,w.reply,w.created_at,w.handled_at,
+-       JSON_REMOVE(w.payload,'$.proof') payload,COALESCE(LENGTH(w.payload->>'$.proof'),0)>0 hasProof,
++    const result=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,${caseText},w.status,w.created_at,w.handled_at,
++       IF(${evidenceExpired},NULL,JSON_REMOVE(w.payload,'$.proof')) payload,
++       (NOT ${evidenceExpired} AND COALESCE(LENGTH(w.payload->>'$.proof'),0)>0) hasProof,
+        m.a,m.b,e.club_id,e.id event_id,e.title,${visible('a.id')} a_public,${visible('b.id')} b_public,
+        ${publicName('a')} an,${publicName('b')} bn,
+        w.created_at<=NOW(3)-INTERVAL 48 HOUR overdue
+@@ -245,7 +247,7 @@
+     if(action==='evidence'){
+       const w=await row(pool,`SELECT w.payload->>'$.proof' proof FROM casework w JOIN matches m ON m.id=w.object_id
+         JOIN events e ON e.id=m.event_id JOIN clubs c ON c.id=e.club_id
+-        WHERE w.id=? AND w.kind='appeal' AND (w.author=? OR
++        WHERE w.id=? AND w.kind='appeal' AND NOT ${evidenceExpired} AND (w.author=? OR
+         (? NOT IN (m.a,m.b) AND (? OR c.owner_id=? OR EXISTS
+           (SELECT 1 FROM club_admins a WHERE a.player_id=? AND a.club_id=c.id))))`,[id,me.id,me.id,admin,clubActor,clubActor]);
+       if(!w?.proof)fail(403,'无权查看材料或未附证明');
+@@ -301,8 +303,10 @@
+       }
+       const reply=clean(data.reply,'处理说明',500);
+       await db.execute('UPDATE casework SET status=?,reply=?,handler=?,handled_at=NOW(3) WHERE id=?',[status,reply,me.id,id]);
+-      await db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',[me.id,action,id,JSON.stringify({reply})]);
+-      await notify(db,w.author,event.id,'成绩工单更新',reply);
++      const appeal=w.kind==='appeal';
++      await db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',
++        [me.id,action,id,JSON.stringify(appeal?{kind:w.kind,status}:{reply})]);
++      await notify(db,w.author,event.id,'成绩工单更新',appeal?'请在成绩申诉记录中查看处理意见。':reply);
+       return {ok:true};
+     }
+     const event=await row(db,'SELECT * FROM events WHERE id=? FOR UPDATE',[id]);
+diff --git a/cloudrun/features/privacy.js b/cloudrun/features/privacy.js
+--- a/cloudrun/features/privacy.js
++++ b/cloudrun/features/privacy.js
+@@ -7,24 +7,24 @@
+   if(data.policy!==policy||data.agree!==true||!['adult','teen'].includes(data.age))
+     fail(403,'请先阅读隐私政策和服务协议，未满14周岁暂不开放');
+ }
+-const log=(db,actor,action,id,age)=>db.execute(
++const log=(db,actor,action,id,age,previousPolicy)=>db.execute(
+   'INSERT INTO operations(actor,action,target,detail) VALUES(?,?,?,?)',
+-  [actor,'privacy-'+action,id,JSON.stringify({policy,age})]);
++  [actor,'privacy-'+action,id,JSON.stringify({policy,age,previousPolicy})]);
++
++export const policyStatus=me=>({
++  policy, playerId:me.id, previousPolicy:me.policy,
++  needsConfirmation:!!me.policy && !acceptedPolicy(me.policy), age:me.age_band
++});
+ 
+ export async function consent(db,id,data,ctx){
+   validateConsent(data,ctx.fail);
+   await db.execute('INSERT IGNORE INTO player_privacy(player_id) VALUES(?)',[id]);
+   const p=await ctx.row(db,'SELECT * FROM player_privacy WHERE player_id=? FOR UPDATE',[id]);
+   if(p.closed_at||p.age_band && p.age_band!==data.age) ctx.fail(409,'年龄组不符，请联系隐私邮箱核实');
+-  if(acceptedPolicy(p.policy)){
+-    if(p.policy!==policy){
+-      await db.execute('UPDATE player_privacy SET policy=? WHERE player_id=?',[policy,id]);
+-      await log(db,id,'accept',id,data.age);
+-    }
+-    return;
+-  }
+-  await db.execute('UPDATE player_privacy SET policy=?,age_band=?,published=0,guardian=NULL,challenge=NULL WHERE player_id=?',[policy,data.age,id]);
+-  await log(db,id,'accept',id,data.age);
++  if(acceptedPolicy(p.policy))return;
++  // Publication and a guardian's approval are separate, purpose-bound choices.
++  await db.execute('UPDATE player_privacy SET policy=?,age_band=?,published=0,guardian=NULL,challenge=NULL,expires_at=NULL WHERE player_id=?',[policy,data.age,id]);
++  await log(db,id,'accept',id,data.age,p.policy);
+ }
+ 
+ async function erase(db,id,close,{row,fail,isPlatformAdmin}){
+@@ -56,11 +56,12 @@
+   if(path==='/api/privacy/version'&&method==='GET')return {policy};
+   if(!me)fail(401,'请先登录');
+   const id=me.id;
++  if(path==='/api/privacy/status'&&method==='GET')return policyStatus(me);
+   if(method==='GET'&&path==='/api/privacy'){
+     const p=await row(pool,'SELECT * FROM player_privacy WHERE player_id=?',[id]);
+     const admin=active(p)&&p.age_band==='adult'&&isPlatformAdmin(me)&&me.review_status==='approved';
+     return {number:numberOf(id),age:p?.age_band,acceptedVersion:p?.policy,accepted:acceptedPolicy(p?.policy),ready:active(p),
+-      published:!!p?.published,admin,
++      published:!!p?.published && acceptedPolicy(p?.policy),admin,
+       children:(await rows(pool,'SELECT player_id FROM player_privacy WHERE guardian=?',[id])).map(r=>numberOf(r.player_id)),
+       checks:await rows(pool,'SELECT id,scope,decision FROM content_checks WHERE player_id=? AND created_at>NOW()-INTERVAL 7 DAY ORDER BY id DESC LIMIT 10',[id]),
+       queue:admin?await rows(pool,"SELECT id,scope,sample FROM content_checks WHERE decision='pending' AND player_id<>? AND created_at>NOW()-INTERVAL 7 DAY ORDER BY id LIMIT 5",[id]):[]};
+@@ -71,6 +72,20 @@
+     const user=await row(db,'SELECT admin,role,review_status,wechat_openid FROM players WHERE id=? FOR UPDATE',[id]);
+     await db.execute('INSERT IGNORE INTO player_privacy(player_id) VALUES(?)',[id]);
+     const p=await row(db,'SELECT * FROM player_privacy WHERE player_id=? FOR UPDATE',[id]);
++    if(action==='decision'){
++      // A late modal from another session or version must not overwrite newer choices.
++      if(data.policy!==policy || data.playerId!==id || !p.policy || p.closed_at ||
++          p.policy!==data.previousPolicy || acceptedPolicy(p.policy) ||
++          typeof data.agree!=='boolean' ||
++          !await row(db,'SELECT 1 FROM sessions WHERE player_id=? AND token_hash=? AND expires_at>NOW(3) FOR UPDATE',[id,ctx.sessionHash]))
++        fail(409,'协议或账号状态已变化，请重新核对');
++      if(data.agree)await consent(db,id,{policy,age:p.age_band,agree:true},ctx);
++      else{
++        await log(db,id,'decline',id,p.age_band,p.policy);
++        await db.execute('DELETE FROM sessions WHERE player_id=? AND token_hash=?',[id,ctx.sessionHash]);
++      }
++      return {ok:true};
++    }
+     if(p.closed_at) fail(401,'账号已注销');
+     if(action==='accept'){
+       await consent(db,id,data,ctx);
+@@ -84,7 +99,7 @@
+     }
+     if(data.confirm!==true) fail(400,'请确认操作');
+     if(action==='guardian'||action==='release'){
+-      if(!active(p)||p.age_band!=='adult'||!user.wechat_openid)fail(403,'请监护人用本人成人微信账号确认');
++      if((action==='guardian'&&!active(p))||p.age_band!=='adult'||!user.wechat_openid)fail(403,'请监护人用本人成人微信账号确认');
+       const child=Number(String(data.number).replace(/^QT-/,''));
+       if(!Number.isSafeInteger(child)||child<=0||child===id)fail(400,'请核对球员编号');
+       const [r]=action==='guardian'
+diff --git a/cloudrun/features/public.js b/cloudrun/features/public.js
+--- a/cloudrun/features/public.js
++++ b/cloudrun/features/public.js
+@@ -1,7 +1,11 @@
+-// 2.0.3 narrows public display only. Keep existing opt-ins and guardian decisions.
+-export const policy='2.0.3';
+-export const acceptedPolicy=value=>value===policy || value==='2.0.2';
+-export const validPolicySql=column=>`${column} IN ('2.0.2','${policy}')`;
++// A new processing purpose requires a new version, notice and explicit consent.
++export const policy='2.0.4';
++export const acceptedPolicy=value=>value===policy;
++export const validPolicySql=column=>`${column}='${policy}'`;
++// Check the data subject, not just the person requesting a roster or report.
++export const regionAllowed=id=>`EXISTS(SELECT 1 FROM player_privacy pv WHERE pv.player_id=${id}
++  AND ${validPolicySql('pv.policy')} AND (pv.age_band='adult' OR (pv.age_band='teen' AND pv.guardian IS NOT NULL)))`;
++export const playerCity=alias=>`IF(${regionAllowed(alias+'.id')},${alias}.city,'未提供') city`;
+ export const visible=id=>`EXISTS(SELECT 1 FROM player_privacy pv WHERE pv.player_id=${id} AND pv.published=1 AND ${validPolicySql('pv.policy')} AND pv.age_band='adult')`;
+ export const numberOf = id=>'QT-'+String(id).padStart(8,'0');
+ // Lists contain short versioned references only. Public photos and private
+diff --git a/cloudrun/features/retention.js b/cloudrun/features/retention.js
+new file mode 100644
+--- /dev/null
++++ b/cloudrun/features/retention.js
+@@ -0,0 +1,65 @@
++export const EVIDENCE_RETENTION_DAYS = 30;
++
++// Both reads and cleanup use the database clock and the final decision time.
++// An organiser's answer can still be escalated, even when handled_at is old.
++export const evidenceExpired = `(w.handled_at IS NOT NULL
++  AND w.handled_at <= NOW(3) - INTERVAL ${EVIDENCE_RETENTION_DAYS} DAY
++  AND ((w.kind='certify' AND w.status IN ('approved','rejected'))
++    OR (w.kind='appeal' AND w.status='closed')))`;
++
++const expiredLabel = "'材料已到期'";
++const clearedDetail = `IF(w.detail='资料已删除',w.detail,${expiredLabel})`;
++export const caseText = `IF(${evidenceExpired},${clearedDetail},w.detail) detail,
++  IF(${evidenceExpired},NULL,w.reply) reply`;
++
++// Older versions copied replies into both the operation log and notifications.
++// Operation targets are shared by several entity types. Only the exact case
++// actions below used the case ID as target and carried the corresponding reply.
++const oldReply = `o.target=w.id AND o.detail->>'$.reply' IS NOT NULL AND
++  ((w.kind='certify' AND o.action IN ('approve','reject') AND o.detail->>'$.kind'='certify')
++    OR (w.kind='appeal' AND o.action='answer'))`;
++
++// Legacy notifications had no case ID. Match only an unambiguous copy sent
++// to this author, with the same title, event, text and processing time.
++const oldNoticeId = `(SELECT IF(COUNT(*)=1,MIN(copy.id),NULL) FROM notices copy
++  WHERE copy.player_id=w.author AND BINARY copy.detail=BINARY (o.detail->>'$.reply')
++    AND copy.created_at BETWEEN o.created_at - INTERVAL 5 SECOND AND o.created_at + INTERVAL 5 SECOND
++    AND ((w.kind='certify' AND copy.event_id IS NULL
++        AND copy.title=IF(o.action='approve','申请已处理','申请退回'))
++      OR (w.kind='appeal' AND copy.title='成绩工单更新'
++        AND copy.event_id=(SELECT m.event_id FROM matches m WHERE m.id=w.object_id))))`;
++export const noticeDetail = `IF(n.title IN ('申请已处理','申请退回','成绩工单更新') AND EXISTS(
++  SELECT 1 FROM casework w JOIN operations o ON ${oldReply}
++  WHERE w.author=n.player_id AND ${evidenceExpired} AND n.id=${oldNoticeId}
++),${expiredLabel},n.detail) detail`;
++
++const placeholders = ids => ids.map(() => '?').join(',');
++const hasMaterial = `(w.payload IS NOT NULL OR w.reply IS NOT NULL
++  OR w.detail NOT IN ('资料已删除',${expiredLabel}))`;
++
++export async function purgeExpiredEvidence(db) {
++  // Select without a write lock, then update small batches by primary key.
++  // Scrub legacy copies first so a retry can still find them after a failure.
++  let cursor = 0;
++  for (;;) {
++    const [work] = await db.execute(`SELECT w.id FROM casework w
++      WHERE w.id>? AND ${evidenceExpired} AND (${hasMaterial}
++        OR EXISTS(SELECT 1 FROM operations o WHERE ${oldReply}))
++      ORDER BY w.id LIMIT 64`, [cursor]);
++    if (!work.length) return;
++    const ids = work.map(w => w.id);
++    cursor = ids.at(-1);
++    const filter = `w.id IN (${placeholders(ids)}) AND ${evidenceExpired}`;
++    const [copies] = await db.execute(`SELECT o.id,${oldNoticeId} noticeId
++      FROM casework w JOIN operations o ON ${oldReply} WHERE ${filter}`, ids);
++    if (copies.length) {
++      const notices = copies.map(c => c.noticeId).filter(Boolean);
++      if (notices.length) await db.execute(
++        `UPDATE notices SET detail=${expiredLabel} WHERE id IN (${placeholders(notices)})`, notices);
++      await db.execute(`UPDATE operations SET detail=JSON_REMOVE(detail,'$.reply')
++        WHERE id IN (${placeholders(copies)})`, copies.map(c => c.id));
++    }
++    await db.execute(`UPDATE casework w SET w.detail=${clearedDetail},w.payload=NULL,w.reply=NULL
++      WHERE ${filter} AND ${hasMaterial}`, ids);
++  }
++}
+diff --git a/wechat/api.js b/wechat/api.js
+--- a/wechat/api.js
++++ b/wechat/api.js
+@@ -4,13 +4,17 @@
+ 
+ const sessionKey = 'clubSession:' + appId + ':' + cloudEnv + ':' + cloudService;
+ const ownerKey=sessionKey+':owner';
++const rightsKey=sessionKey+':rights';
+ let refreshing;
++let notice,foreground;
+ let accountRevision = 0;
+ let renewalFailures = 0;
+ 
+ function changeAccount(){
+   accountRevision++;
+   refreshing=null;
++  notice=foreground=null;
++  wx.removeStorageSync(rightsKey);
+ }
+ 
+ function clearSession(){
+@@ -30,7 +34,8 @@
+   if (wx.reLaunch) wx.reLaunch({url:'/pages/profile/index'});
+ }
+ 
+-const policy='2.0.3';
++const policy='2.0.4';
++const changes='手选地区还用于同城筛选、入驻核对和城市统计。搜索词发到云端查找相关内容。认证和成绩申诉原件在最终办结满30天后清理。';
+ // Concurrent startup reads share one check. Cache only a verified version.
+ let policyCheck;
+ function verifyPolicy() {
+@@ -50,13 +55,66 @@
+   return Object.assign(new Error(message), {temporaryConnectionFailure:true});
+ }
+ 
+-async function request(path, data, renewed=false) {
++// One decision per account and policy, including simultaneous page requests.
++// Late responses to earlier reads can share the completed decision.
++function confirmChanges(state){
++  const revision=accountRevision,session=wx.getStorageSync(sessionKey);
++  const {playerId,previousPolicy,age}=state;
++  function checkOwner(){
++    const owner=wx.getStorageSync(ownerKey);
++    if(!session || !playerId || (owner && owner!==playerId) || revision!==accountRevision ||
++       wx.getStorageSync(sessionKey)!==session)throw Error('账号已变化，请重新核对');
++  }
++  checkOwner();
++  if(state.policy!==policy || !previousPolicy || !['adult','teen'].includes(age))
++    throw Error('隐私协议版本不匹配，请更新小程序或联系平台');
++  if(notice && notice.owner===playerId && notice.previous===previousPolicy)return notice.decision;
++  const task={owner:playerId,previous:previousPolicy,pending:true};
++  notice=task;
++  task.decision=(async()=>{
++    const choice=await wx.showModal({
++      title:'隐私政策更新 · '+policy,
++      content:changes+(age==='teen'?'参赛前需监护人重新确认。':'公开战绩需另行授权。')+
++        '同意新版政策与协议后可继续使用账号。暂不同意可浏览公开内容，并在「我的」隐私中心查看全文和管理原资料。',
++      confirmText:'同意继续',cancelText:'暂不同意'
++    });
++    checkOwner();
++    if(typeof choice.confirm!=='boolean'&&!choice.cancel)throw Error('尚未确认，请重试');
++    const agree=choice.confirm===true;
++    const result=await request('privacy/decision',{policy,previousPolicy,playerId,agree});
++    checkOwner();
++    if(!result?.ok)throw Error('未能确认协议，请重试');
++    if(!agree){
++      expireSession(session,revision);
++      throw Error('暂不同意，已切换为游客');
++    }
++    wx.removeStorageSync(rightsKey);
++    task.pending=false;
++    return true;
++  })().catch(err=>{
++    if(notice===task)notice=null;
++    throw err;
++  });
++  return task.decision;
++}
++
++async function request(path, data, renewed=false, afterNotice=false) {
+   checkAccount();
+   const initialRevision=accountRevision;
+   const versionRead = path === 'privacy/version' && data === undefined;
+   if (!versionRead) {
+     await verifyPolicy();
+     if(initialRevision!==accountRevision)throw Error('账号已切换，请重新加载');
++  }
++  const business=!/^privacy(?:\/|$)/.test(path) && !AUTH_PATHS.includes(path) && path!=='logout';
++  const readingPrivacy=path==='privacy' && data===undefined;
++  const gate=foreground || (notice?.pending && notice.decision);
++  if((business || readingPrivacy) && gate){
++    // A privacy page opening in parallel must display the new decision.
++    // Preserve access to rights if the foreground status check fails.
++    const changed=await (readingPrivacy?gate.catch(()=>false):gate);
++    if(initialRevision!==accountRevision)throw Error('账号已切换，请重新加载');
++    if(changed && data!==undefined)throw Error('协议已更新，请核对后重新提交');
+   }
+   const revision=accountRevision;
+   const priorFailures=renewalFailures;
+@@ -126,9 +184,18 @@
+       await refreshing;
+     }
+     if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
+-    if (method==='GET' && !renewed && wx.getStorageSync(sessionKey)) return request(path,undefined,true);
++    if (method==='GET' && !renewed && wx.getStorageSync(sessionKey)) return request(path,undefined,true,afterNotice);
+     throw Error('登录状态已更新，请核对本人资料及当前进度后再提交');
+   }
++  if(business && session && response.statusCode===428 && response.data?.code==='POLICY_REQUIRED' && !afterNotice){
++    if(revision!==accountRevision || session!==wx.getStorageSync(sessionKey))throw Error('账号已变化，请重新加载');
++    if(wx.getStorageSync(rightsKey))throw Error('请在隐私中心确认协议或退出后继续浏览');
++    await confirmChanges(response.data);
++    if(revision!==accountRevision)throw Error('账号已切换，请重新加载');
++    if(method==='GET')return request(path,undefined,renewed,true);
++    throw Error('协议已更新，请核对后重新提交');
++  }
++  if(path==='privacy/accept' && response.statusCode===200 && revision===accountRevision)wx.removeStorageSync(rightsKey);
+   if(['privacy/withdraw','privacy/close','privacy/delete'].includes(path)&&response.statusCode===200){
+     if(revision!==accountRevision)throw Error('账号已切换');
+     expireSession(session,revision);
+@@ -152,6 +219,7 @@
+     if (token && /^[a-f0-9]{64}$/.test(token)) {
+       if (playerId) wx.setStorageSync(ownerKey,playerId);
+       else wx.removeStorageSync(ownerKey);
++      if(data?.rightsOnly)wx.setStorageSync(rightsKey,true);
+       wx.setStorageSync(sessionKey, token);
+       const safe = { ...response.data };
+       delete safe.sessionToken;
+@@ -173,6 +241,24 @@
+ }
+ 
+ request.currentPlayerId = () => (wx.getStorageSync(sessionKey) && wx.getStorageSync(ownerKey)) || null;
++
++request.checkUpdates=async function(){
++  checkAccount();
++  if(foreground)return foreground;
++  policyCheck=null;
++  if(!wx.getStorageSync(sessionKey) || wx.getStorageSync(rightsKey))return;
++  const rev=accountRevision;
++  const task=request('privacy/status').then(async state=>{
++    if(rev!==accountRevision)throw Error('账号已变化，请重新加载');
++    if(state?.policy!==policy)throw Error('隐私协议版本不匹配，请更新小程序或联系平台');
++    if(!state.needsConfirmation)return false;
++    await confirmChanges(state);
++    return true;
++  });
++  foreground=task;
++  try{return await task;}
++  finally{if(foreground===task)foreground=null;}
++};
+ 
+ request.wechatLogin = async function wechatLogin(extra = {}) {
+   checkAccount();
+@@ -186,15 +272,16 @@
+   return request('auth/wechat', extra);
+ };
+ 
+-request.agreement=async function(){
+-  const choice=await wx.showActionSheet({itemList:['已满 18 周岁','14 至 17 周岁','未满 14 周岁','查看隐私政策与服务协议']}).catch(()=>null);
++request.agreement=async function(age){
++  const choice=age==='teen'||age==='adult'?{tapIndex:age==='teen'?1:0}:
++    await wx.showActionSheet({itemList:['已满 18 周岁','14 至 17 周岁','未满 14 周岁','查看隐私政策与服务协议']}).catch(()=>null);
+   if(!choice)throw Error('已取消，可继续浏览');
+   if(choice.tapIndex===3){wx.navigateTo({url:'/pages/privacy/index'});throw Error('请阅读后再操作');}
+   if(![0,1].includes(choice.tapIndex))throw Error('未满14周岁暂不开放注册和参赛');
+   const teen=choice.tapIndex===1;
+   const result=await wx.showModal({title:'隐私政策与服务协议',content:
+     '徐州卡派商贸有限公司通过微信身份识别账号并保存登录状态。参赛登记用于核验身份和计分，个人榜单默认关闭。正式赛展示比分，未授权公开战绩时每场赛事使用独立的匿名编号。'+
+-    (teen?'14至17周岁需监护人另行确认。':'')+'请先阅读隐私中心的政策与协议，确认年龄属实并同意后继续。',confirmText:'同意继续',cancelText:'暂不同意'});
++    (teen?'14至17周岁需监护人另行确认。':'')+changes+'请先阅读隐私中心的政策与协议，确认年龄属实并同意后继续。',confirmText:'同意继续',cancelText:'暂不同意'});
+   if(!result.confirm)throw Error('未同意，可继续浏览');
+   return {policy,agree:true,age:teen?'teen':'adult'};
+ };
+diff --git a/wechat/pages/privacy/index.js b/wechat/pages/privacy/index.js
+--- a/wechat/pages/privacy/index.js
++++ b/wechat/pages/privacy/index.js
+@@ -56,7 +56,12 @@
+       }else{
+         const number=child||this.data.number;
+         let data={};
+-        if(action==='accept')data=await api.agreement();
++        if(action==='logout'){
++          await api('logout',{});
++          wx.reLaunch({url:'/pages/profile/index'});
++          return;
++        }
++        if(action==='accept')data=await api.agreement(this.data.state.age);
+         else if(action!=='code'){
+           const content=prompts[action];
+           if(!content)return;
+diff --git a/wechat/pages/privacy/index.wxml b/wechat/pages/privacy/index.wxml
+--- a/wechat/pages/privacy/index.wxml
++++ b/wechat/pages/privacy/index.wxml
+@@ -2,7 +2,7 @@
+   <view class="card">
+     <view class="heading">球台网 · 隐私中心</view>
+     <view>徐州卡派商贸有限公司</view>
+-    <view class="sub-text">小程序 2.0.4 · 隐私协议 2.0.3</view>
++    <view class="sub-text">小程序 2.0.4 · 隐私协议 2.0.4</view>
+     <text selectable="true">隐私联系邮箱　350547154@qq.com</text>
+     <view class="tabs">
+       <button class="{{tab==='policy'?'':'plain'}}" bindtap="select" data-tab="policy">隐私政策</button>
+@@ -12,12 +12,14 @@
+     <block wx:if="{{tab==='policy'}}">
+       <view class="heading">用户隐私保护政策</view>
+       <view>本版自启用时生效。无需登录即可浏览公开赛事、俱乐部和榜单。使用账号服务前，请阅读收集清单和服务协议。拒绝不影响游客浏览。</view>
++      <view>本次更新说明手选地区和搜索词的用途，以及认证和申诉材料的保存期限。原账号需要重新确认。原公开授权和监护确认不沿用，新版确认后可分别重新办理。</view>
+       <view>微信提供身份和可选取号服务。云网关可能附带微信标识，游客浏览不建球员账号。微信云托管处理和存储业务数据。提交昵称、队名、赛事和组织资料时，可将公开文案与微信身份标识交由微信内容安全接口检查。头像、公开封面和待核实文案由平台人工审核。请勿填写他人隐私。</view>
+       <view>公开赛事名单、对阵和正式赛比分。未单独授权、已撤回或未满18周岁的球员使用本场匿名编号。同一赛事内编号一致，不同赛事编号不同。往期赛事及他人战绩中的对手也按此显示，隐藏固定 QT 编号、昵称和头像。团体赛仍展示队名和参赛馆，熟悉赛况的人可能据此辨认球员。</view>
+       <view>仅成年人单独同意后，才公开个人卡片、昵称、头像、QT 编号、个人主战馆、正式战绩与排名。本小程序单独记录授权和监护确认，不沿用其他小程序的选择。撤回后，重新查看赛事会显示本场匿名编号，正式赛比分保留。已被他人保存的副本无法远程收回。</view>
+       <view>仅向满14周岁的用户开放账号。14至17周岁须经监护人独立确认后才能登记和参赛，不公开个人卡片或排名。年龄与监护关系按声明记录，有误请联系平台。发现未满14周岁资料请通知我们核实删除。</view>
+-      <view>账号资料保存至删除、注销或不再需要时。人工审核样本作出决定后清除，未处理样本七天到期并定期清理。编号、赛果、授权及操作记录仅在维护排名、处理争议或履行法定义务所需期间保存，期满删除或匿名化。备份按轮换周期清理。</view>
+-      <view>「我的」可查改昵称、头像和地区，登记资料可申请更正。可在下方管理授权、删除资料和注销。查阅、复制、更正、投诉、监护变更或无法登录，请发邮件提供球员编号与诉求，核验后处理。请勿发送密码、验证码或证件照片。处理目的、方式或种类变更时将重新告知并按需征得同意。</view>
++      <view>账号资料保存至删除、注销或不再需要时。人工内容审核作出决定后清空样本，审核记录满七天后定期清理。编号、赛果、授权及必要的操作记录仅在维护排名、处理争议或履行法定义务所需期间保存。备份按轮换周期另行清理。</view>
++      <view>组织认证通过或退回、成绩申诉经平台复核办结后，原始说明、证明和工单回复保留 30 天。到期停止提供，服务启动及运行期间每小时清理。保留认证结果、处理状态及赛果。仅主办方答复的申诉仍可申请复核，未办结时不计入这 30 天。可联系隐私邮箱申请处理。</view>
++      <view>「我的」可查改昵称、头像和地区，登记资料可申请更正。可在下方管理授权、删除资料和注销。查阅、复制、更正、投诉、监护变更或无法登录，请发邮件提供球员编号与诉求，核验后处理。请勿发送密码、验证码或证件照片。变更处理目的、方式或信息种类前，将通过小程序内弹窗说明具体变化并重新征得明示同意。暂不同意可继续浏览公开内容，在隐私中心仅核验已有微信账号可管理原资料。</view>
+     </block>
+     <block wx:elif="{{tab==='list'}}">
+       <view class="heading">个人信息收集清单</view>
+@@ -25,7 +27,7 @@
+       <view>参赛登记　登记或更正资料时，我们用姓名和手机号核对参赛人身份。手机号可手填。页面有「微信获取」按钮时，也可授权微信填入。</view>
+       <view>性别　用于登记、核对和更正参赛资料。计算俱乐部战力时，我们结合性别和水平分筛选计入战力的成员。</view>
+       <view>水平自评　首次登记时，根据你的自评确定个人初始水平分。性别不影响初始水平分。</view>
+-      <view>选填资料　可设置球场昵称和头像，手动选择的常住地区用于地区排行榜。</view>
++      <view>选填资料　可设置球场昵称和头像，手动选择的常住地区用于地区排行榜、同城筛选、入驻申请核对和城市统计。搜索时，将关键词或球员编号发至云端检索赛事、俱乐部、球员、排名或记分任务。</view>
+       <view>比赛　球员编号、俱乐部关系、报名、签到、费用状态、安全确认、比分、积分与申诉用于组织比赛及复核。主办方、前台及领队按职责核验人员。交流练习不公开已确认比分。安全提示无需填写疾病史。</view>
+       <view>图片与文字　用户主动选择头像、相册或拍照。组织介绍、场馆地址和赛事封面用于公开展示。认证材料限申请人和平台管理员，申诉证明限本人及有权处理人员。请遮挡无关信息。</view>
+       <view>俱乐部　联系人称呼用于入驻申请。单独授权后，平台审核人员可核对本次待审申请人的登记姓名和手机号，撤回或办结后失效。</view>
+@@ -33,7 +35,7 @@
+     <block wx:else>
+       <view class="heading">用户服务协议</view>
+       <view>本公司提供俱乐部管理、报名、赛程、记分、复核和积分服务。请本人使用真实资料登记，妥善保管账号。14至17周岁请与监护人共同阅读并获得同意。请勿冒名、代报或重复建号。</view>
+-      <view>报名前核对主办方、规则、费用和退赛条件。正式赛比分公开，未授权公开个人战绩时按赛事分配匿名编号。请勿在队名或赛事说明中公开他人身份。遵守现场安全要求，量力参赛，不适时立即停止并求助。对成绩有异议请通过赛事申诉入口提交。</view>
++      <view>报名前核对主办方、规则、费用和退赛条件。正式赛比分公开，未授权公开个人战绩时按赛事分配匿名编号。请勿在队名或赛事说明中公开他人身份。遵守现场安全要求，量力参赛，不适时立即停止并求助。对成绩有异议请在结赛后 72 小时内从「我的 → 近期战绩」选择对应比赛提交申诉。</view>
+       <view>仅提交有权使用的文字和图片，不得侵权、冒用身份、泄露隐私或操纵比赛。违规内容可被拒绝或移除，可通过隐私邮箱提出异议。退出登录保留资料，撤回授权不自动退赛。注销前请完成赛事及管理交接。</view>
+     </block>
+     <button wx:if="{{canOpenGuide}}" class="plain" bindtap="openGuide">微信小程序隐私保护指引</button>
+@@ -48,7 +50,7 @@
+       <button class="plain" bindtap="act" data-action="rights">仅核验已有微信账号，管理原资料</button>
+     </block>
+     <block wx:elif="{{state}}">
+-      <button wx:if="{{!state.accepted}}" bindtap="act" data-action="accept">选择年龄并确认政策与协议</button>
++      <button wx:if="{{!state.accepted}}" bindtap="act" data-action="accept">{{state.age?'阅读并确认新版政策与协议':'选择年龄并确认政策与协议'}}</button>
+       <block wx:elif="{{state.age==='teen'}}">
+         <view>{{state.ready?'监护人已确认，可继续登记和参赛。':'请将本人编号和确认码私下交给监护人，由其登录隐私中心确认后刷新。'}}</view>
+         <button wx:if="{{!state.ready}}" bindtap="act" data-action="code">生成监护确认码</button>
+@@ -64,12 +66,16 @@
+         <input class="control" placeholder="孩子的 QT 编号" value="{{number}}" data-key="number" bindinput="field"/>
+         <input class="control" placeholder="孩子提供的监护确认码" value="{{challenge}}" data-key="challenge" bindinput="field"/>
+         <button class="plain" bindtap="act" data-action="guardian">确认监护与参赛授权</button>
+-        <button wx:for="{{state.children}}" wx:key="*this" class="plain" bindtap="act" data-action="release" data-child="{{item}}">撤回 {{item}} 的监护授权</button>
++      </block>
++      <button wx:for="{{state.children}}" wx:key="*this" class="plain" bindtap="act" data-action="release" data-child="{{item}}">撤回 {{item}} 的监护授权</button>
++      <block wx:if="{{!state.accepted}}">
++        <view class="sub-text">你仍可管理原资料。退出后可以游客身份浏览公开内容。</view>
++        <button class="plain" bindtap="act" data-action="logout">退出并以游客身份浏览</button>
+       </block>
+       <navigator wx:if="{{state.ready}}" url="/pages/auth/index">前往参赛登记 ›</navigator>
+       <view wx:if="{{state.checks.length}}" class="heading">近七天的内容审核</view>
+       <view wx:for="{{state.checks}}" wx:key="id">{{item.label}} #{{item.id}} · {{item.status}}</view>
+-      <button wx:if="{{state.accepted}}" class="plain" bindtap="act" data-action="withdraw">撤回协议同意并退出</button>
++      <button wx:if="{{state.acceptedVersion}}" class="plain" bindtap="act" data-action="withdraw">撤回协议同意并退出</button>
+       <button class="plain danger" bindtap="act" data-action="delete">删除个人资料，保留微信关联</button>
+       <button class="plain danger" bindtap="act" data-action="close">注销账号</button>
+     </block>
+diff --git a/wechat/pages/manage/index.wxml b/wechat/pages/manage/index.wxml
+--- a/wechat/pages/manage/index.wxml
++++ b/wechat/pages/manage/index.wxml
+@@ -14,6 +14,7 @@
+       <view class="control">{{form.genderIndex===1?'男':form.genderIndex===2?'女':'保留原登记性别'}} ›</view>
+     </picker>
+     <button wx:if="{{form.action==='edit'}}" class="plain" bindtap="pictures">{{form.cover?'已选封面，重新选择':'修改封面'}}</button>
++    <view wx:if="{{form.action==='certify'||form.action==='appeal'}}" class="sub-text">原始说明、证明和工单回复自{{form.action==='certify'?'认证通过或退回':'平台最终复核办结'}}起保留 30 天，到期清理。请遮挡无关个人信息。</view>
+     <button wx:if="{{form.action==='certify'||form.action==='appeal'}}" class="plain" bindtap="pictures">上传证明 {{form.files.length}} / {{form.proofCount}} {{form.action==='appeal'?'（选填）':''}}</button>
+     <view class="ops"><button bindtap="submit" loading="{{busy}}" disabled="{{busy}}">确认{{form.title}}</button><button class="plain" bindtap="cancel" disabled="{{busy}}">取消</button></view>
+   </view>
+@@ -70,7 +71,7 @@
+       <view wx:if="{{item.payload.drawImpact}}" class="error">{{item.payload.drawImpact}}</view>
+       <view wx:if="{{item.reply}}" class="sub-text">处理意见　{{item.reply}}</view>
+       <view class="ops">
+-        <button wx:if="{{item.kind==='certify' || item.hasProof}}" class="plain sm" data-index="{{index}}" bindtap="evidence">查看材料</button>
++        <button wx:if="{{item.hasProof}}" class="plain sm" data-index="{{index}}" bindtap="evidence">查看材料</button>
+         <button wx:if="{{item.event_id}}" class="plain sm" data-id="{{item.event_id}}" bindtap="visit">查看赛事</button>
+         <button wx:if="{{item.canEscalate}}" class="sm" data-index="{{index}}" data-area="case" data-action="escalate" bindtap="open">平台复核</button>
+         <block wx:if="{{item.canAct}}">
+diff --git a/wechat/pages/manage/index.js b/wechat/pages/manage/index.js
+--- a/wechat/pages/manage/index.js
++++ b/wechat/pages/manage/index.js
+@@ -43,6 +43,8 @@
+   data:{busy:false,form:null,club:null,me:null,tab:'cases',items:[],notices:[],error:'',status:'加载中…'},
+   onLoad(o){this.clubId=Number(o.club);this.appeal=Number(o.match);this.setData({tab:o.tab||'cases'});},
+   onShow(){theme.apply(this);if(!this.data.form)this.refresh();},
++  onHide(){this.closeImages();},
++  onUnload(){this.imageRequest=null;},
+   async onPullDownRefresh(){try{if(!this.data.form) await this.refresh();}finally{wx.stopPullDownRefresh();}},
+   async refresh(){
+     try{
+@@ -124,12 +126,14 @@
+   },
+   async evidence(e){
+     const w=this.data.items[e.currentTarget.dataset.index];
++    if(!w?.hasProof)return;
++    const current=this.imageRequest={};
+     try{
+       const images=(await api(w.kind==='certify'?'community/evidence?id='+w.id:'official/'+w.id+'/evidence')).files;
+-      this.setData({images});
+-    }catch(e){this.setData({error:e.message});}
++      if(current===this.imageRequest)this.setData({images});
++    }catch(e){if(current===this.imageRequest)this.setData({images:null,error:e.message});}
+   },
+-  closeImages(){this.setData({images:null});},
++  closeImages(){this.imageRequest=null;this.setData({images:null});},
+   cancel(){this.setData({form:null,error:''});this.refresh();},
+   async submit(){
+     if(this.data.busy)return;

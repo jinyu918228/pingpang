@@ -7,7 +7,8 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env server.js",
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
+    "test:kaipai": "cd kaipai-pingpang && node --test test/*.test.mjs test/rehearsal/*.test.mjs test/wechat-check/*.test.mjs test/isolated-mysql.mjs test/waitlist-resume.mjs test/concurrent-registration.mjs",
     "grant-admin": "node --env-file-if-exists=.env scripts/grant-admin.js"
   },
   "dependencies": {

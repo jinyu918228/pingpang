@@ -1,0 +1,14 @@
+<view class="page">
+  <view class="top"><text class="flag">本机演练</text><text>隐私协议 2.0.4</text></view>
+  <view class="title">{{done?'两项验证通过':'第 '+step+' 轮 · 请选择「'+next+'」'}}</view>
+  <view class="intro">仅使用虚拟账号，选择只在本次演练中有效。不会修改真实账号或提交隐私指引。</view>
+  <view class="progress"><view class="segment {{rows.length>0?'pass':''}}"></view><view class="segment {{done?'pass':''}}"></view></view>
+  <view wx:for="{{rows}}" wx:key="number" class="card">
+    <view class="line"><text class="title2">{{item.label}}</text><text class="ok">✓ 通过</text></view>
+    <view class="result">{{item.result}}</view>
+    <view class="detail">{{item.number}} · 弹窗 {{item.opens}} 次 · 本机回执 {{item.decisions}} 次</view>
+  </view>
+  <view class="alert" wx:if="{{error}}">{{error}}</view>
+  <button class="retry" wx:if="{{waiting}}" bindtap="run">{{error?'重新测试本轮':'继续下一轮'}}</button>
+  <view class="foot" wx:if="{{done}}">已完成 2 / 2　·　未连接业务服务</view>
+</view>

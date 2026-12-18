@@ -1,0 +1,40 @@
+<view class="shell">
+  <view class="draw-row safe"><text>本机演练</text><text>虚拟对局 · 不联网 · 不计分</text></view>
+  <view wx:if="{{error}}" id="error" class="error">{{error}}</view>
+  <view wx:if="{{loading}}" class="empty">准备模拟对局…</view>
+  <block wx:elif="{{page && page.active}}">
+    <view class="card draw-hero" wx:if="{{page.completed!==2}}">
+      <view class="draw-row draw-label"><text>第 {{page.completed+1}} 步，共 2 步</text><text>固定赛程 · 大循环</text></view>
+      <view class="draw-name">{{page.completed===0?'左方中途伤退':'右方未到场'}}</view>
+      <view>{{page.completed===0?'林一第一局 11:8，第二局打到 3:5 时受伤。':'吴四未到场，双方未开打。中断局分留空。'}}</view>
+    </view>
+    <view id="complete" wx:else class="card done">
+      <view class="heading">两场退赛演练已完成</view>
+      <view>两个对局编号均已核对。结果只保留在本次演练中。</view>
+    </view>
+    <view wx:if="{{page.completed!==2}}" class="card">
+      <block wx:for="{{page.games}}" wx:key="match">
+        <view wx:if="{{index===page.completed}}" class="draw-row">
+          <text class="draw-link">对局 #{{item.match}} · {{item.table_no}} 号台</text>
+          <text class="sub-text">{{item.pair}}</text>
+        </view>
+        <block wx:if="{{index===page.completed && !judge}}">
+          <view class="instruction">点「{{index===0?'左方弃权':'右方弃权'}}」打开裁定表单。</view>
+          <!-- original buttons -->
+        </block>
+      </block>
+      <!-- original form -->
+    </view>
+    <view class="card" wx:if="{{page.completed}}">
+      <view class="heading">本机提交结果　{{page.completed}} / 2</view>
+      <block wx:for="{{page.games}}" wx:key="match">
+        <view class="receipt" id="result-{{item.match}}" wx:if="{{item.withdrawn_player}}">
+          <view class="success">✓ 对局 #{{item.match}} · {{item.withdrawn_player===item.a?'左方':'右方'}}弃权</view>
+          <view>{{item.state}}</view>
+          <view class="sub-text">{{item.score?'中断局分　'+item.score:'未开打，未提交比分'}} · 对手{{item.win===item.a?item.an:item.bn}}获胜</view>
+        </view>
+      </block>
+    </view>
+    <button id="reset" class="plain" bindtap="restart" disabled="{{busy}}">重新演练</button>
+  </block>
+</view>

@@ -1,0 +1,165 @@
+diff --git a/cloudrun/features/privacy.js b/cloudrun/features/privacy.js
+--- a/cloudrun/features/privacy.js
++++ b/cloudrun/features/privacy.js
+@@ -1,5 +1,6 @@
+ import {checkSample,bindNicknameReview} from './moderation.js';
+ import {randomBytes} from 'node:crypto';
++import {removeFromWaitlists} from './event.js';
+ import {numberOf,policy,acceptedPolicy,validPolicySql,hasPlatformRole} from './public.js';
+ 
+ export {policy};
+@@ -42,7 +43,8 @@
+     fail(409,'请先退出未结束赛事或移交职责，历史赛事未结请联系隐私邮箱');
+   if(await row(db,"SELECT 1 FROM casework WHERE author=? AND status IN ('pending','answered','escalated') LIMIT 1 FOR UPDATE",[id]))
+     fail(409,'请先办结申请或申诉，也可直接联系隐私邮箱');
+-  for(const table of ['notices','club_members','club_admins','city_grants','event_waitlist','content_checks'])
++  await removeFromWaitlists(db,id);
++  for(const table of ['notices','club_members','club_admins','city_grants','content_checks'])
+     await db.execute('DELETE FROM '+table+' WHERE player_id=?',[id]);
+   await db.execute("UPDATE casework SET detail='资料已删除',payload=NULL,reply=NULL WHERE author=?",[id]);
+   await db.execute("UPDATE club_requests SET details=NULL,reason=NULL,name='资料已删除',status=IF(status='pending','cancelled',status) WHERE applicant_id=?",[id]);
+diff --git a/cloudrun/features/event.js b/cloudrun/features/event.js
+--- a/cloudrun/features/event.js
++++ b/cloudrun/features/event.js
+@@ -120,25 +120,65 @@
+   return {enabled:true,held};
+ }
+ 
+-export async function eventReminders(pool) {
+-  const [due] = await pool.execute(`SELECT event_id FROM event_reconfirm WHERE
+-    confirm_until<=NOW(3) OR (NOT reminded AND confirm_until<=DATE_ADD(NOW(3),INTERVAL 1 HOUR))
+-    UNION SELECT event_id FROM event_waitlist WHERE offer_until<=NOW(3) LIMIT 50`);
+-  for (const {event_id:id} of due) {
++// Account erasure and promotion commit together. Lock the events in a stable
++// order before changing their queues. No action is needed for a mere withdrawal of consent.
++export async function removeFromWaitlists(db,player) {
++  const [events]=await db.execute(`SELECT e.id FROM event_waitlist w JOIN events e ON e.id=w.event_id
++    WHERE w.player_id=? ORDER BY e.id FOR UPDATE OF e`,[player]);
++  for (const {id} of events) {
++    await db.execute('DELETE FROM event_waitlist WHERE event_id=? AND player_id=?',[id,player]);
++    await releaseExpired(db,id);
++    await advanceWaitlist(db,id);
++  }
++}
++
++// A previous version could remove the only held offer during account erasure.
++// Such queues have no timer left. Find open vacancies once at startup, then
++// recheck the full eligibility and capacity rules under the normal event lock.
++const abandonedOffers = `UNION SELECT e.id FROM events e JOIN event_wait_rules r ON r.event_id=e.id
++  WHERE e.id>? AND e.deadline>NOW(3) AND e.format='singles' AND r.offer_minutes>0
++    AND EXISTS(SELECT 1 FROM event_waitlist w WHERE w.event_id=e.id AND w.offer_until IS NULL)
++    AND e.capacity>(SELECT COUNT(*) FROM registrations WHERE event_id=e.id)
++      +(SELECT COUNT(*) FROM event_waitlist WHERE event_id=e.id AND offer_until>NOW(3))`;
++
++async function* pendingEvents(pool,catchUp) {
++  let after=0;
++  do {
++    const [due]=await pool.execute(`SELECT event_id FROM event_reconfirm WHERE event_id>? AND
++      (confirm_until<=NOW(3) OR (NOT reminded AND confirm_until<=DATE_ADD(NOW(3),INTERVAL 1 HOUR)))
++      UNION SELECT event_id FROM event_waitlist WHERE event_id>? AND offer_until<=NOW(3)
++      ${catchUp?abandonedOffers:''} ORDER BY event_id LIMIT 50`,
++      catchUp?[after,after,after]:[after,after]);
++    for(const {event_id} of due) yield event_id;
++    if(due.length<50) return;
++    after=due.at(-1).event_id;
++  } while(catchUp);
++}
++
++export async function eventReminders(pool,catchUp=false) {
++  let failure;
++  for await (const id of pendingEvents(pool,catchUp)) {
+     const db = await pool.getConnection();
+     try {
+       await db.beginTransaction();
+       await db.execute('SELECT id FROM events WHERE id=? FOR UPDATE',[id]);
+       await releaseExpired(db,id);
+       await advanceWaitlist(db,id);
+-      const condition = 'event_id=? AND NOT reminded AND confirm_until<=DATE_ADD(NOW(3),INTERVAL 1 HOUR)';
++      // Use one database timestamp for both statements at the one-hour boundary.
++      const [[{now}]]=await db.execute('SELECT NOW(3) AS now');
++      const condition='event_id=? AND NOT reminded AND confirm_until>? AND confirm_until<=DATE_ADD(?,INTERVAL 1 HOUR)';
++      const params=[id,now,now];
+       await db.execute(`INSERT INTO notices(player_id,event_id,title,detail)
+         SELECT q.player_id,q.event_id,'确认期限即将截止',CONCAT(e.title,' · 请进入赛事页确认，超时将释放名额')
+-        FROM event_reconfirm q JOIN events e ON e.id=q.event_id WHERE ${condition}`,[id]);
+-      await db.execute('UPDATE event_reconfirm SET reminded=TRUE WHERE '+condition,[id]);
++        FROM event_reconfirm q JOIN events e ON e.id=q.event_id WHERE ${condition}`,params);
++      await db.execute('UPDATE event_reconfirm SET reminded=TRUE WHERE '+condition,params);
+       await db.commit();
+-    } catch (e) { await db.rollback(); throw e; } finally { db.release(); }
+-  }
++    } catch (e) {
++      await db.rollback();
++      failure??=e;
++    } finally { db.release(); }
++  }
++  if(failure) throw failure;
+ }
+ 
+ async function notify(db,id,title,detail) {
+diff --git a/cloudrun/features/team.js b/cloudrun/features/team.js
+--- a/cloudrun/features/team.js
++++ b/cloudrun/features/team.js
+@@ -187,14 +187,21 @@
+ 
+ // Optional periodic sweep. Accessing the event also runs the exact same check,
+ // including after a cloud container restarts.
+-export async function sweepTeamTimers(pool, transaction) {
+-  const due = await result(pool,`SELECT DISTINCT s.event_id FROM team_squads s JOIN events e ON e.id=s.event_id
+-    LEFT JOIN event_control c ON c.event_id=e.id WHERE c.ended_at IS NULL AND c.cancelled_at IS NULL AND
+-    (s.until_at<=NOW(3) OR (s.state IN ('forming','waiting') AND e.deadline<=NOW(3))) LIMIT 100`);
+-  for (const {event_id} of due) await transaction(async db => {
+-    const event = await eventInfo(db,event_id);
+-    if (event) await advance(db,event,await loadTeams(db,event_id),new Date());
+-  });
++export async function sweepTeamTimers(pool, transaction, catchUp=false) {
++  let after=0, failure;
++  do {
++    const due = await result(pool,`SELECT DISTINCT s.event_id FROM team_squads s JOIN events e ON e.id=s.event_id
++      LEFT JOIN event_control c ON c.event_id=e.id WHERE s.event_id>? AND c.ended_at IS NULL AND c.cancelled_at IS NULL AND
++      (s.until_at<=NOW(3) OR (s.state IN ('forming','waiting') AND e.deadline<=NOW(3)))
++      ORDER BY s.event_id LIMIT 100`,[after]);
++    for (const {event_id} of due) await transaction(async db => {
++      const event = await eventInfo(db,event_id);
++      if (event) await advance(db,event,await loadTeams(db,event_id),new Date());
++    }).catch(error=>{failure??=error;});
++    if(due.length<100) break;
++    after=due.at(-1).event_id;
++  } while(catchUp);
++  if(failure) throw failure;
+ }
+ 
+ async function member(db,club,id,primaryOnly=false) {
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -2201,9 +2201,12 @@
+ }
+ 
+ function schedule(interval, task, failure) {
+-  const run = async () => {
+-    try { await task(); }
+-    catch { console.error(failure); }
++  let running, catchUp=true;
++  const run = () => {
++    if (!running) running=Promise.resolve().then(()=>task(catchUp))
++      .then(()=>{catchUp=false;},()=>{catchUp=true;console.error(failure);})
++      .finally(()=>{running=null;});
++    return running;
+   };
+   timers.push(setInterval(run, interval).unref());
+   return run;
+@@ -2227,8 +2230,11 @@
+   const purgeEvidence = schedule(3600000, cleanEvidence, '认证及申诉材料到期清理失败');
+   await purgeReviews();
+   await purgeEvidence();
+-  schedule(30000, () => sweepTeamTimers(pool, transaction), '团体报名定时检查失败');
+-  schedule(60000, () => eventReminders(pool), '报名确认时限检查失败');
++  const teams=schedule(30000, catchUp => sweepTeamTimers(pool,transaction,catchUp), '团体报名定时检查失败');
++  const entries=schedule(60000, catchUp => eventReminders(pool,catchUp), '报名确认时限检查失败');
++  // An instance may have slept across a deadline. Process past-due work
++  // before the first list read. A failed sweep retries on the next tick.
++  await Promise.all([teams(),entries()]);
+   server = createServer(handleRequest);
+   server.on('error', () => {
+     console.error('服务监听异常');

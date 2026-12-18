@@ -1,0 +1,17 @@
+diff --git a/wechat/pages/official/index.wxml b/wechat/pages/official/index.wxml
+--- a/wechat/pages/official/index.wxml
++++ b/wechat/pages/official/index.wxml
+@@ -7,7 +7,12 @@
+       <view class="heading">确认方式</view>
+       <picker range="{{modes}}" value="{{mode}}" bindchange="input" data-key="mode"><view class="control">{{modes[mode]}}　›</view></picker>
+       <view class="row">强制双人复核 <switch checked="{{double_check}}" bindchange="input" data-key="double_check" color="#2d528e"/></view>
+-      <view class="sub-text">已有比分后锁定。开启双人复核时，录入人不得确认，也不能选择直接确认。双方确认模式须由第三人录入。</view>
++      <view class="sub-text">请在录分前保存确认方式。已有待确认或已确认的比分，或有裁定待复核时，不能更改。</view>
++      <view wx:if="{{mode===0}}" class="sub-text">赛事管理员不能以管理员身份确认自己的比赛。若只有两名参赛者且两人都有管理权，可选「参赛双方确认」并关闭强制双人复核。</view>
++      <view wx:elif="{{mode===2 && double_check}}" class="sub-text">须由有记分权限的第三人录入，再由两名参赛者分别确认。</view>
++      <view wx:elif="{{mode===2}}" class="sub-text">有记分权限的参赛者可录入自己的比赛。双方各确认一次后，比分才生效。</view>
++      <view wx:elif="{{double_check}}" class="sub-text">记分员直接确认与强制双人复核不能同时使用。</view>
++      <view wx:if="{{mode===0 && double_check}}" class="sub-text">开启强制双人复核后，录入人不能确认。</view>
+       <button disabled="{{busy || (mode===1 && double_check)}}" bindtap="save" data-action="mode">保存确认方式</button>
+     </view>
+     <view class="card">

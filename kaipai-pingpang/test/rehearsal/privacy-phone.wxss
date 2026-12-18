@@ -1,0 +1,17 @@
+.page{padding:40rpx 32rpx 60rpx;font-size:30rpx;line-height:1.55}
+.top,.line,.progress{display:flex;align-items:center;justify-content:space-between}
+.top,.detail,.foot{font-size:25rpx;color:#53637D}
+.flag,.ok{font-size:26rpx;font-weight:600;background:#E2EBFA;color:#244D86;border-radius:10rpx;padding:6rpx 16rpx}
+.title{font-size:40rpx;font-weight:700;margin:30rpx 0 12rpx}
+.intro{color:#44536A;font-size:28rpx}
+.progress{gap:12rpx;margin:32rpx 0}
+.segment{width:49%;height:8rpx;border-radius:4rpx;background:#CFD9EA}
+.pass{background:#148151}
+.card{padding:28rpx 30rpx;border:1rpx solid #DBE3EC;border-radius:24rpx;background:white;margin-bottom:22rpx}
+.title2{font-size:34rpx;font-weight:650}
+.ok{color:#10633F;background:#E7F6EE}
+.result{margin:18rpx 0}
+.detail{border-top:1rpx solid #E8ECF2;padding-top:16rpx}
+.foot{text-align:center;margin-top:32rpx;color:#10633F}
+.alert{color:#A52E1D;margin:24rpx 0}
+.retry{color:#fff;background:#2D528E;font-size:32rpx;border-radius:16rpx}

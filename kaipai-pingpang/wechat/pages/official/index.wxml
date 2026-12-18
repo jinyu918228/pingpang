@@ -1,0 +1,34 @@
+<view class="shell {{largeFont?'large-font':''}}">
+  <view class="section-label">{{title}}</view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{ended && title}}" class="card">赛事已结束，临时授权已失效。</view>
+  <block wx:elif="{{title}}">
+    <view class="card">
+      <view class="heading">确认方式</view>
+      <picker range="{{modes}}" value="{{mode}}" bindchange="input" data-key="mode"><view class="control">{{modes[mode]}}　›</view></picker>
+      <view class="row">强制双人复核 <switch checked="{{double_check}}" bindchange="input" data-key="double_check" color="#2d528e"/></view>
+      <view class="sub-text">请在录分前保存确认方式。已有待确认或已确认的比分，或有裁定待复核时，不能更改。</view>
+      <view wx:if="{{mode===0}}" class="sub-text">赛事管理员不能以管理员身份确认自己的比赛。若只有两名参赛者且两人都有管理权，可选「参赛双方确认」并关闭强制双人复核。</view>
+      <view wx:elif="{{mode===2 && double_check}}" class="sub-text">须由有记分权限的第三人录入，再由两名参赛者分别确认。</view>
+      <view wx:elif="{{mode===2}}" class="sub-text">有记分权限的参赛者可录入自己的比赛。双方各确认一次后，比分才生效。</view>
+      <view wx:elif="{{double_check}}" class="sub-text">记分员直接确认与强制双人复核不能同时使用。</view>
+      <view wx:if="{{mode===0 && double_check}}" class="sub-text">开启强制双人复核后，录入人不能确认。</view>
+      <button disabled="{{busy || (mode===1 && double_check)}}" bindtap="save" data-action="mode">保存确认方式</button>
+    </view>
+    <view class="card">
+      <view class="heading">临时分工</view>
+      <view class="sub-text">已登记的外馆球友也可以协助。临时裁判只在需要代确认时核对，不能确认本人的比赛。</view>
+      <input class="control" placeholder="球员编号 QT-00000001" data-key="number" value="{{number}}" bindinput="input"/>
+      <view class="row">
+        <picker range="{{duties}}" value="{{duty}}" bindchange="input" data-key="duty"><view class="control">{{duties[duty]}} ›</view></picker>
+        <picker range="{{scopes}}" value="{{scope}}" bindchange="input" data-key="scope"><view class="control">{{scopes[scope]}} ›</view></picker>
+      </view>
+      <input wx:if="{{scope}}" class="control" type="number" placeholder="{{scope===1?'球台号':'对局编号'}}" value="{{target}}" data-key="target" bindinput="input"/>
+      <button disabled="{{busy}}" bindtap="save" data-action="grant">授予本场权限</button>
+    </view>
+  </block>
+  <view class="card row" wx:for="{{staff}}" wx:key="id">
+    <view><view class="heading">{{item.nickname}} · {{item.role}}</view><view class="sub-text">{{item.number}} · {{item.range}}</view></view>
+    <button wx:if="{{!ended}}" class="plain sm" data-id="{{item.id}}" bindtap="save" data-action="revoke">撤销</button>
+  </view>
+</view>

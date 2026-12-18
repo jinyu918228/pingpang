@@ -1,0 +1,101 @@
+diff --git a/wechat/pages/privacy/index.js b/wechat/pages/privacy/index.js
+index 587ed1b..7ca3002 100644
+--- a/wechat/pages/privacy/index.js
++++ b/wechat/pages/privacy/index.js
+@@ -8,7 +8,7 @@ const prompts={
+   close:'注销后无法恢复原账号，清除个人资料及登录关联，撤销对其他账号的监护授权。编号、赛果和必要核验记录仍保留。确定注销？',
+   guardian:'我声明是该球员的法定监护人，已核对编号、阅读政策和协议，同意其登记、参加比赛及相应信息处理。正式赛将按赛事分配匿名编号并展示比分。',
+   release:'撤回后该球员不能继续报名或操作，已有报名不会自动取消。请先安排退赛或联系平台。',
+-  review:'已检查下方对应内容，确认本次审核结果？'
++  review:'确认本次审核结果？'
+ };
+ const labels={pending:'待审核',allow:'已通过，请回原页重新提交相同内容',deny:'未通过，请修改'};
+ function title(scope){
+@@ -36,14 +36,39 @@ Page({
+       const state=await api('privacy');
+       if(rev!==this.serial||owner!==api.currentPlayerId())return;
+       state.checks=state.checks.map(x=>({id:x.id,label:title(x.scope),status:labels[x.decision]}));
+-      state.queue=state.queue.map(x=>({id:x.id,label:title(x.scope),...JSON.parse(x.sample)}));
++      // Refreshing must create a new image node, even for the same submission.
++      state.queue=state.queue.map(x=>{
++        const {text,image}=JSON.parse(x.sample);
++        return {id:x.id,label:title(x.scope),text,image,reviewKey:rev+'-'+x.id,imageState:image?'loading':''};
++      });
+       this.owner=owner;
+       this.setData({state});
+     }catch(e){if(rev===this.serial)this.setData({error:e.message});}
+   },
++  reviewItem({id,reviewKey}){
++    const state=this.data.state;
++    if(!state?.admin||!this.owner||this.owner!==api.currentPlayerId())return;
++    const item=state.queue.find(x=>String(x.id)===String(id));
++    if(!item||item.reviewKey!==this.serial+'-'+id)return;
++    if((item.image||reviewKey!==undefined)&&reviewKey!==item.reviewKey)return;
++    return item;
++  },
++  reviewImage(e){
++    const item=this.reviewItem(e.currentTarget.dataset);
++    if(!item?.image||item.imageState==='failed')return;
++    const loaded=e.type==='load'&&e.detail?.width>0&&e.detail?.height>0;
++    const index=this.data.state.queue.indexOf(item);
++    this.setData({['state.queue['+index+'].imageState']:loaded?'ready':'failed'});
++  },
++  checkReview(dataset){
++    const item=this.reviewItem(dataset);
++    if(!item||!['allow','deny'].includes(dataset.decision))throw Error('审核内容已变化，请刷新状态');
++    if(dataset.decision==='allow'&&item.image&&item.imageState!=='ready')
++      throw Error('图片尚未正常显示，无法通过。请刷新状态后重试。');
++  },
+   async act(e){
+     if(this.data.busy)return;
+-    const {action,id,decision,child}=e.currentTarget.dataset;
++    const {action,id,decision,child,reviewKey}=e.currentTarget.dataset;
+     if(action==='login'||action==='rights'){
+       if(!this.data.showLogin||api.currentPlayerId())return this.refresh();
+     }else if(!this.data.state || (action==='accept' && this.data.state.accepted))return;
+@@ -65,13 +90,17 @@ Page({
+         else if(action!=='code'){
+           const content=prompts[action];
+           if(!content)return;
++          if(action==='review')this.checkReview({id,decision,reviewKey});
+           const response=await wx.showModal({title:decision?(decision==='allow'?'通过内容':'拒绝内容'):'请确认',
+             content:content+(['guardian','release'].includes(action)?' '+number:''),confirmText:'确认',cancelText:'取消'});
+           if(!response.confirm)return;
+           data={confirm:true};
+           if(action==='guardian')Object.assign(data,{number,code:this.data.challenge});
+           if(action==='release')data.number=number;
+-          if(action==='review')Object.assign(data,{id,decision});
++          if(action==='review'){
++            this.checkReview({id,decision,reviewKey});
++            Object.assign(data,{id,decision});
++          }
+         }
+         if(rev!==this.serial||this.owner!==api.currentPlayerId())throw Error('页面已变化，请刷新');
+         const result=await api('privacy/'+action,data);
+diff --git a/wechat/pages/privacy/index.wxml b/wechat/pages/privacy/index.wxml
+index 21d27f5..33367e8 100644
+--- a/wechat/pages/privacy/index.wxml
++++ b/wechat/pages/privacy/index.wxml
+@@ -83,13 +83,18 @@
+   <view class="card" wx:if="{{state.admin}}">
+     <view class="heading">平台内容审核</view>
+     <view wx:if="{{!state.queue.length}}">暂无可处理内容</view>
+-    <view wx:for="{{state.queue}}" wx:key="id" class="sample">
++    <view wx:for="{{state.queue}}" wx:key="reviewKey" class="sample">
+       <view>{{item.label}} · {{item.id}}</view>
+       <text>{{item.text}}</text>
+-      <image wx:if="{{item.image}}" mode="widthFix" src="{{item.image}}"/>
++      <block wx:if="{{item.image}}">
++        <image mode="widthFix" src="{{item.image}}" data-id="{{item.id}}" data-review-key="{{item.reviewKey}}" bindload="reviewImage" binderror="reviewImage"/>
++        <view wx:if="{{item.imageState==='failed'}}" class="error">图片加载失败，无法通过。请点「刷新状态」重试，或拒绝该内容。</view>
++        <view wx:elif="{{item.imageState==='ready'}}" class="sub-text">请检查图片完整内容后再通过。</view>
++        <view wx:else class="sub-text">图片加载中，加载完成后才可通过。</view>
++      </block>
+       <view class="tabs">
+-        <button bindtap="act" data-action="review" data-id="{{item.id}}" data-decision="allow">通过</button>
+-        <button class="plain" bindtap="act" data-action="review" data-id="{{item.id}}" data-decision="deny">拒绝</button>
++        <button bindtap="act" data-action="review" data-id="{{item.id}}" data-review-key="{{item.reviewKey}}" data-decision="allow" disabled="{{busy || (item.image && item.imageState!=='ready')}}">通过</button>
++        <button class="plain" bindtap="act" data-action="review" data-id="{{item.id}}" data-review-key="{{item.reviewKey}}" data-decision="deny" disabled="{{busy}}">拒绝</button>
+       </view>
+     </view>
+   </view>

@@ -1,0 +1,247 @@
+diff --git a/cloudrun/schema.sql b/cloudrun/schema.sql
+--- a/cloudrun/schema.sql
++++ b/cloudrun/schema.sql
+@@ -36,6 +36,7 @@
+   id INT AUTO_INCREMENT PRIMARY KEY,
+   email VARCHAR(254) UNIQUE,
+   nickname VARCHAR(128) NOT NULL,
++  nickname_reviewed_hash CHAR(64),
+   password_hash VARCHAR(255),
+   wechat_openid VARCHAR(128) UNIQUE,
+   wechat_unionid VARCHAR(128),
+diff --git a/cloudrun/features/public.js b/cloudrun/features/public.js
+--- a/cloudrun/features/public.js
++++ b/cloudrun/features/public.js
+@@ -22,9 +22,20 @@
+ const phonePattern='[1１]'+gap+'[3-9３-９]('+gap+'[0-9０-９]){9}';
+ export const mobileNumber=new RegExp(phonePattern);
+ 
+-// The owner may edit the original nickname. Even the owner's shareable
+-// scorecard must not expose a phone number or a registration name.
++// The owner can still edit a held name. The SQL below protects old accounts
++// too, including scorecards and names restored by account linking.
++// Use the very same expressions in JS and MySQL. Only separators may split a term.
++const terms=words=>words.map(word=>Array.from(word).join(gap)).join('|');
++const identityWords=terms(['官方','客服','平台','平臺','代办','代辦']);
++const refundWords=terms(['退款','退费','退費']);
++const identityTerm=new RegExp(identityWords), refundTerm=new RegExp(refundWords);
++export const refundNickname=name=>identityTerm.test(name) && refundTerm.test(name);
++const unreviewed=alias=>`(REGEXP_LIKE(${alias}.nickname,'${identityWords}','c')
++  AND REGEXP_LIKE(${alias}.nickname,'${refundWords}','c')
++  AND NOT (${alias}.nickname_reviewed_hash <=> SHA2(CONCAT(${alias}.id,':',${alias}.nickname),256)))`;
++
+ export const cardName=alias=>`CASE WHEN TRIM(${alias}.nickname)='' OR TRIM(${alias}.nickname)=TRIM(${alias}.real_name)
+   OR TRIM(${alias}.nickname)=TRIM(${alias}.phone) OR REGEXP_LIKE(${alias}.nickname,'${phonePattern}','c')
++  OR ${unreviewed(alias)}
+   THEN CONCAT('球友',${alias}.id) ELSE ${alias}.nickname END`;
+ export const publicName=alias=>`IF(${visible(alias+'.id')},${cardName(alias)},CONCAT('球友',${alias}.id))`;
+diff --git a/cloudrun/features/moderation.js b/cloudrun/features/moderation.js
+--- a/cloudrun/features/moderation.js
++++ b/cloudrun/features/moderation.js
+@@ -1,5 +1,5 @@
+ import {stableToken,wechatPost} from './wechat-api.js';
+-import {mobileNumber} from './public.js';
++import {mobileNumber,refundNickname} from './public.js';
+ import {validatePublicImage,cleanPublicImage} from './public-image.js';
+ 
+ // Never forward registration, guardian, identity or private evidence fields.
+@@ -58,9 +58,51 @@
+   }
+ }
+ 
++const nicknameScope=path=>path==='/api/profile'||path==='/api/reapply';
++const manualKey=(digest,original)=>digest('refund-review-v1:'+original);
++const nameKey=(digest,path,name)=>digest(JSON.stringify([path,[name],null]));
++
++// A legacy pending record can be approved under today's rules. Bind that
++// decision to the exact reviewed sample. Older approvals are never upgraded.
++export async function bindNicknameReview(db,{digest,fail},entry,sample,id){
++  if(!nicknameScope(entry.scope))return;
++  const original=nameKey(digest,entry.scope,sample.text);
++  const key=refundNickname(sample.text)?manualKey(digest,original):original;
++  if(sample.image!=null || ![original,key].includes(entry.fingerprint))
++    fail(400,'审核内容与提交记录不符，请拒绝后重新提交');
++  if(entry.fingerprint!==key)
++    await db.execute('UPDATE content_checks SET fingerprint=? WHERE id=?',[key,id]);
++}
++
++// Re-check under the same transaction that writes the nickname. The durable
++// display permission holds only for this account and its current exact name.
++export async function nicknameApproval(db,{me,path,digest,row,fail,sessionHash,active},name){
++  if(!name || !refundNickname(name))return null;
++  await row(db,'SELECT id FROM players WHERE id=? FOR UPDATE',[me.id]);
++  const privacy=await row(db,'SELECT policy,age_band,guardian FROM player_privacy WHERE player_id=? FOR UPDATE',[me.id]);
++  if(!active(privacy)||!await row(db,'SELECT 1 FROM sessions WHERE player_id=? AND token_hash=? AND expires_at>NOW(3) FOR UPDATE',[me.id,sessionHash]))
++    fail(403,'授权已变更，请刷新隐私中心');
++  const key=manualKey(digest,nameKey(digest,path,name));
++  if(!await row(db,`SELECT 1 FROM content_checks WHERE player_id=? AND fingerprint=? AND scope=?
++    AND decision='allow' AND reviewer IS NOT NULL AND reviewer<>player_id
++    AND created_at>NOW()-INTERVAL 7 DAY FOR UPDATE`,[me.id,key,path]))
++    fail(409,'昵称审核已变化，请重新提交');
++  return digest(me.id+':'+name);
++}
++
+ async function resolveCheck(ctx,args,sample,content,scene){
+   const {me,path,row,digest,fail,active,sessionHash,openid,transaction}=ctx;
+   const previous='SELECT decision FROM content_checks WHERE player_id=? AND fingerprint=? AND created_at>NOW()-INTERVAL 7 DAY';
++  const manual=nicknameScope(path) && refundNickname(content);
++  const original=args;
++  if(manual)args=[me.id,manualKey(digest,args[1])];
++  const prior=async(db,lock='')=>{
++    if(manual){
++      const old=await row(db,previous+lock,original);
++      if(old && old.decision!=='allow')return old;
++    }
++    return row(db,previous+lock,args);
++  };
+   const authorized=async db=>active(await row(db,`SELECT v.policy,v.age_band,v.guardian
+     FROM player_privacy v JOIN sessions s ON s.player_id=v.player_id
+     WHERE v.player_id=? AND s.token_hash=? AND s.expires_at>NOW(3)`,[me.id,sessionHash]));
+@@ -71,10 +113,10 @@
+     const privacy=await row(db,'SELECT policy,age_band,guardian FROM player_privacy WHERE player_id=? FOR UPDATE',[me.id]);
+     if(!active(privacy)||!await row(db,'SELECT 1 FROM sessions WHERE player_id=? AND token_hash=? AND expires_at>NOW(3) FOR UPDATE',[me.id,sessionHash]))
+       fail(403,'授权已变更，请刷新隐私中心');
+-    const past=await row(db,previous+' FOR UPDATE',args);
++    const past=await prior(db,' FOR UPDATE');
+     if(decision==='deny')return 'deny';
+     if(past)return past.decision;
+-    if(decision==='allow'&&!sample.image)return 'allow';
++    if(decision==='allow'&&!manual&&!sample.image)return 'allow';
+     await db.execute('DELETE FROM content_checks WHERE player_id=? AND created_at<=NOW()-INTERVAL 7 DAY',[me.id]);
+     const {n}=await row(db,"SELECT COUNT(*) n FROM content_checks WHERE player_id=? AND decision='pending'",[me.id]);
+     if(n>=10)fail(429,'待审内容较多，请等待平台处理');
+@@ -86,7 +128,7 @@
+   // One check per author and payload across service instances. A later request
+   // must observe an existing human decision before contacting WeChat again.
+   return withCheckLock(ctx,digest('ugc:'+args.join(':')),async db=>{
+-    const past=await row(db,previous,args);
++    const past=await prior(db);
+     if(past)return past.decision;
+     const verdict=await inspectText(content,openid,scene,process.env,fetch,()=>authorized(db));
+     return finish(verdict,db);
+diff --git a/cloudrun/features/privacy.js b/cloudrun/features/privacy.js
+--- a/cloudrun/features/privacy.js
++++ b/cloudrun/features/privacy.js
+@@ -1,4 +1,4 @@
+-import {checkSample} from './moderation.js';
++import {checkSample,bindNicknameReview} from './moderation.js';
+ import {randomBytes} from 'node:crypto';
+ import {numberOf,policy,acceptedPolicy,validPolicySql} from './public.js';
+ 
+@@ -116,12 +116,13 @@
+       if(!active(p)||p.age_band!=='adult'||!isPlatformAdmin(user)||user.review_status!=='approved')fail(403,'仅平台审核人员可操作');
+       if(!['allow','deny'].includes(data.decision))fail(400,'请选择审核结果');
+       if(data.decision==='allow'){
+-        const entry=await row(db,`SELECT scope,sample FROM content_checks
++        const entry=await row(db,`SELECT scope,sample,fingerprint FROM content_checks
+           WHERE id=? AND player_id<>? AND decision='pending' AND created_at>NOW()-INTERVAL 7 DAY FOR UPDATE`,[integer(data.id),id]);
+         if(!entry)fail(409,'待审内容已变化或不能自审');
+         let sample;
+         try { sample=JSON.parse(entry.sample); } catch { fail(400,'审核内容不完整，请拒绝后重新提交'); }
+         checkSample(entry.scope,sample,fail);
++        await bindNicknameReview(db,ctx,entry,sample,integer(data.id));
+       }
+       const [r]=await db.execute(`UPDATE content_checks SET decision=?,reviewer=?,sample=NULL
+         WHERE id=? AND player_id<>? AND decision='pending' AND created_at>NOW()-INTERVAL 7 DAY`,[data.decision,id,integer(data.id),id]);
+@@ -137,6 +138,7 @@
+       await db.execute('UPDATE player_privacy SET published=0,guardian=NULL WHERE guardian=?',[id]);
+       await db.execute(`UPDATE player_privacy SET published=0,policy=NULL,guardian=NULL,challenge=NULL,expires_at=NULL,
+         age_band=IF(?,NULL,age_band),closed_at=IF(?,NOW(3),NULL) WHERE player_id=?`,[close,close,id]);
++      await db.execute('UPDATE players SET nickname_reviewed_hash=NULL WHERE id=?',[id]);
+       await db.execute('DELETE FROM content_checks WHERE player_id=?',[id]);
+       await db.execute("UPDATE club_requests SET details=JSON_REMOVE(details,'$.shareContact') WHERE applicant_id=? AND status='pending'",[id]);
+       await db.execute('DELETE FROM sessions WHERE player_id=?',[id]);
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -5,7 +5,7 @@
+ import { historyFor, nationalRank, playerStats, publicName, rankings } from './features/rankings.js';
+ import {active,consent,policy,policyStatus,privacy,validateConsent} from './features/privacy.js';
+ import {purgeExpiredEvidence} from './features/retention.js';
+-import {moderate} from './features/moderation.js';
++import {moderate,nicknameApproval} from './features/moderation.js';
+ import {eventAlias,eventPlayer,initializeEventIdentity,maskMatch} from './features/event-identity.js';
+ import { visible as isPublic, cardName, photoRef,acceptedPolicy,regionAllowed,playerCity } from './features/public.js';
+ import { awardSheet, awardCases, reviewAwards, authorizeAwards } from './features/awards.js';
+@@ -1526,8 +1526,11 @@
+   if (path === '/api/profile') {
+     const nickname = clean(data.nickname, '昵称', 30);
+     if([me.real_name,me.phone].includes(nickname)) fail(400,'请使用与登记姓名和手机不同的公开昵称');
+-    await pool.execute('UPDATE players SET nickname=? WHERE id=?', [nickname,me.id]);
+-    return { ok: true };
++    return transaction(async db=>{
++      const approval=await nicknameApproval(db,{...context,active,sessionHash:digest(token)},nickname);
++      await db.execute('UPDATE players SET nickname=?, nickname_reviewed_hash=? WHERE id=?',[nickname,approval,me.id]);
++      return {ok:true};
++    });
+   }
+ 
+   const delegate = path.match(/^\/api\/clubs\/(\d+)\/admins\/(\d+)\/(grant|revoke)$/);
+@@ -1570,9 +1573,11 @@
+       if(await needsPhoneConfirmation(db,context,current,details.phone,data.confirm_separate)) {
+         return {needsPhoneConfirmation:true};
+       }
++      const approval=await nicknameApproval(db,{...context,active,sessionHash:digest(token)},nickname);
+       const [updated] = await db.execute(
+         `UPDATE players
+          SET nickname = COALESCE(?, nickname),
++             nickname_reviewed_hash=IF(? IS NULL,nickname_reviewed_hash,?),
+              real_name=?,
+              phone=?,
+              gender=?,
+@@ -1584,7 +1589,7 @@
+              review_status=IF(review_status='rejected','pending','approved')
+          WHERE id=? AND review_status IN ('incomplete','rejected')`,
+         [
+-          nickname,
++          nickname,nickname,approval,
+           details.name,
+           details.phone,
+           details.gender,
+@@ -2088,6 +2093,11 @@
+       for (const sql of schema.split(';').map(part => part.trim()).filter(Boolean)) {
+         await migration.query(sql);
+       }
++      // Under the per-database migration lock. Older names start without
++      // an approval and can only get one by explicitly resubmitting.
++      if(!await row(migration,`SELECT 1 FROM information_schema.columns
++        WHERE table_schema=DATABASE() AND table_name='players' AND column_name='nickname_reviewed_hash'`))
++        await migration.query('ALTER TABLE players ADD COLUMN nickname_reviewed_hash CHAR(64) AFTER nickname');
+       await initializeEventIdentity(migration);
+       const clubIndexes=await rows(migration,'SHOW INDEX FROM clubs');
+       if(!clubIndexes.some(i=>i.Key_name==='club_area_name')) {
+diff --git a/wechat/pages/profile/index.js b/wechat/pages/profile/index.js
+--- a/wechat/pages/profile/index.js
++++ b/wechat/pages/profile/index.js
+@@ -157,7 +157,8 @@
+   },
+ 
+   openProfileEditor(){
+-    this.openTask({title:'修改球场昵称',path:'profile',summary:['公开展示需单独授权，请勿填写手机号或真实姓名。'],
++    this.openTask({title:'修改球场昵称',path:'profile',summary:['公开展示需单独授权，请勿填写手机号或真实姓名。',
++        '疑似冒充客服办理退款的昵称需人工审核。请在隐私中心查看结果，通过后回到这里重新提交原昵称。'],
+       fields:[field('nickname','球场昵称','text',this.data.me.nickname)]});
+   },
+   copyNumber(){wx.setClipboardData({data:this.data.me.number});},
+diff --git a/wechat/pages/profile/index.wxml b/wechat/pages/profile/index.wxml
+--- a/wechat/pages/profile/index.wxml
++++ b/wechat/pages/profile/index.wxml
+@@ -51,6 +51,7 @@
+               <view class="sub-text">{{me.clubDisplay}}</view>
+               <view class="sub-text">{{me.joinedDate}} 加入 · 第 {{me.days}} 天</view>
+               <view class="sub-text">{{me.published?'已授权公开昵称与头像':'昵称与头像未公开'}}</view>
++              <view wx:if="{{me.nickname!==me.publicName}}" class="sub-text">对外展示时使用「{{me.publicName}}」，可点昵称修改或提交审核。</view>
+             </view>
+           </view>
+           <view class="id-strip"><text bindtap="copyNumber">{{me.number}}　复制</text><text>{{me.masked}}</text></view>
+diff --git a/wechat/pages/privacy/index.wxml b/wechat/pages/privacy/index.wxml
+--- a/wechat/pages/privacy/index.wxml
++++ b/wechat/pages/privacy/index.wxml
+@@ -17,6 +17,7 @@
+       <view>公开赛事名单、对阵和正式赛比分。未单独授权、已撤回或未满18周岁的球员使用本场匿名编号。同一赛事内编号一致，不同赛事编号不同。往期赛事及他人战绩中的对手也按此显示，隐藏固定 QT 编号、昵称和头像。团体赛仍展示队名和参赛馆，熟悉赛况的人可能据此辨认球员。</view>
+       <view>仅成年人单独同意后，才公开个人卡片、昵称、头像、QT 编号、个人主战馆、正式战绩与排名。本小程序单独记录授权和监护确认，不沿用其他小程序的选择。撤回后，重新查看赛事会显示本场匿名编号，正式赛比分保留。已被他人保存的副本无法远程收回。</view>
+       <view>仅向满14周岁的用户开放账号。14至17周岁须经监护人独立确认后才能登记和参赛，不公开个人卡片或排名。年龄与监护关系按声明记录，有误请联系平台。发现未满14周岁资料请通知我们核实删除。</view>
++      <view>疑似冒充客服办理退款的昵称需人工审核。旧昵称未经复核时，对外只显示系统名。审核通过后，请在原入口重新提交相同昵称。系统随当前昵称保留核验标记，改用其他昵称、撤回协议同意、删除资料或注销时清除原标记。</view>
+       <view>账号资料保存至删除、注销或不再需要时。人工内容审核作出决定后清空样本，审核记录满七天后定期清理。编号、赛果、授权及必要的操作记录仅在维护排名、处理争议或履行法定义务所需期间保存。备份按轮换周期另行清理。</view>
+       <view>组织认证通过或退回、成绩申诉经平台复核办结后，原始说明、证明和工单回复保留 30 天。到期停止提供，服务启动及运行期间每小时清理。保留认证结果、处理状态及赛果。仅主办方答复的申诉仍可申请复核，未办结时不计入这 30 天。可联系隐私邮箱申请处理。</view>
+       <view>「我的」可查改昵称、头像和地区，登记资料可申请更正。可在下方管理授权、删除资料和注销。查阅、复制、更正、投诉、监护变更或无法登录，请发邮件提供球员编号与诉求，核验后处理。请勿发送密码、验证码或证件照片。变更处理目的、方式或信息种类前，将通过小程序内弹窗说明具体变化并重新征得明示同意。暂不同意可继续浏览公开内容，在隐私中心仅核验已有微信账号可管理原资料。</view>

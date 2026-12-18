@@ -1,0 +1,22 @@
+diff --git a/cloudrun/features/official.js b/cloudrun/features/official.js
+--- a/cloudrun/features/official.js
++++ b/cloudrun/features/official.js
+@@ -224,11 +224,15 @@
+        w.created_at<=NOW(3)-INTERVAL 48 HOUR overdue
+        FROM casework w JOIN matches m ON m.id=w.object_id JOIN events e ON e.id=m.event_id
+        JOIN players a ON m.a=a.id JOIN players b ON m.b=b.id
+-       WHERE w.kind IN ('appeal','correction') AND (w.author=? OR ? OR
+-       (w.kind='appeal' AND (e.club_id IN (SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id FROM club_admins WHERE player_id=?))))
+-       ORDER BY w.id DESC`,[me.id,admin,clubActor,clubActor]);
++       WHERE (w.kind='correction' AND (w.author=? OR ?))
++          OR (w.kind='appeal' AND (w.author=? OR
++            (? NOT IN (m.a,m.b) AND (? OR e.club_id IN
++              (SELECT id FROM clubs WHERE owner_id=? UNION SELECT club_id FROM club_admins WHERE player_id=?)))))
++       ORDER BY w.id DESC`,[me.id,admin,me.id,me.id,admin,clubActor,clubActor]);
+     return result.map(w=>{
+       const mine=w.author===me.id;
++      // A stable author ID would identify an otherwise anonymous participant.
++      if(w.kind==='appeal')delete w.author;
+       const canAct=!mine && ![w.a,w.b].includes(me.id) &&
+         ((w.kind==='appeal' && w.status==='pending') || (admin && (w.status==='escalated'||w.kind==='correction'&&w.status==='pending')));
+       for(const side of ['a','b']){

@@ -1,0 +1,97 @@
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -1,3 +1,4 @@
++import {stableToken,wechatPost} from './features/wechat-api.js';
+ import {clubDirectory} from './features/directory.js';
+ import { linkIdentity, needsPhoneConfirmation } from './features/identity.js';
+ import { historyFor, nationalRank, playerStats, publicName, rankings } from './features/rankings.js';
+@@ -101,8 +102,8 @@
+   return { name, phone, points, gender, city };
+ }
+ 
+-async function transaction(run) {
+-  const db = await pool.getConnection();
++async function transaction(run, borrowed) {
++  const db = borrowed ?? await pool.getConnection();
+   try {
+     await db.beginTransaction();
+     const result = await run(db);
+@@ -112,7 +113,7 @@
+     await db.rollback();
+     throw error;
+   } finally {
+-    db.release();
++    if (!borrowed) db.release();
+   }
+ }
+ 
+@@ -910,7 +911,7 @@
+   if(method==='POST'&&me&&!['/api/auth/wechat','/api/logout','/api/login','/api/register'].includes(path)){
+     if(!active(me))fail(403,'请先在「我的 → 隐私中心」确认协议及监护授权');
+     // Writers use only the bytes checked here, including on an approved retry.
+-    context.publicImage=await moderate(context,data);
++    context.publicImage=await moderate({...context,sessionHash:digest(token),openid:cloudIdentity,active},data);
+     // A remote moderation call may outlive a withdrawal or account closure.
+     const current=await row(pool,`SELECT v.policy,v.age_band,v.guardian FROM player_privacy v
+       JOIN sessions s ON s.player_id=v.player_id WHERE v.player_id=? AND s.token_hash=? AND s.expires_at>NOW(3)`,[me.id,digest(token)]);
+@@ -953,7 +954,7 @@
+         version:policy,
+         season,
+         startingLevels,
+-        wechatPhoneConfigured: Boolean(process.env.WECHAT_APPID && process.env.WECHAT_SECRET),
++        wechatPhoneConfigured: Boolean(process.env.WECHAT_APPID && process.env.WECHAT_SECRET?.trim()),
+         divisions,
+         eventTiers: Object.values(eventTiers),
+         eventFormats,
+@@ -1487,29 +1488,29 @@
+ 
+   if (path === '/api/auth/wechat-phone') {
+     const code = clean(data.code, '手机号授权码', 256);
+-    if (!process.env.WECHAT_APPID || !process.env.WECHAT_SECRET) {
+-      fail(400, '未配置微信密钥，请直接输入 11 位手机号');
+-    }
+-    const tokenQs = new URLSearchParams({
+-      grant_type: 'client_credential',
+-      appid: process.env.WECHAT_APPID,
+-      secret: process.env.WECHAT_SECRET,
+-    });
+-    const tokenRes = await fetch(`https://api.weixin.qq.com/cgi-bin/token?${tokenQs}`);
+-    const tokenData = await tokenRes.json();
+-    if (!tokenRes.ok || !tokenData.access_token) {
+-      fail(502, '获取微信调用凭证失败，请手工输入手机号');
+-    }
+-    const phoneRes = await fetch(`https://api.weixin.qq.com/wxa/business/getuserphonenumber?access_token=${encodeURIComponent(tokenData.access_token)}`, {
+-      method: 'POST',
+-      headers: { 'Content-Type': 'application/json' },
+-      body: JSON.stringify({ code }),
+-    });
+-    const phoneData = await phoneRes.json();
+-    const phone = phoneData?.phone_info?.purePhoneNumber || phoneData?.phone_info?.phoneNumber;
+-    if (!phoneRes.ok || phoneData.errcode || !phone) {
++    const {WECHAT_APPID: appid, WECHAT_SECRET: secret} = process.env;
++    if (!appid || !secret?.trim()) fail(400, '未配置微信密钥，请直接输入 11 位手机号');
++
++    const access = await stableToken(appid,secret);
++    if (!access) fail(502, '获取微信调用凭证失败，请手工输入手机号');
++
++    // The user or guardian may withdraw while either remote request is pending.
++    const checkPhoneAccess = async () => {
++      const current = await row(pool, `SELECT v.policy,v.age_band,v.guardian FROM player_privacy v
++        JOIN sessions s ON s.player_id=v.player_id JOIN players p ON p.id=v.player_id
++        WHERE v.player_id=? AND s.token_hash=? AND s.expires_at>NOW(3) AND v.closed_at IS NULL
++          AND CAST(p.wechat_openid AS BINARY)=CAST(? AS BINARY)`, [me.id, digest(token), cloudIdentity]);
++      if (!active(current)) fail(403, '授权已变更，请刷新隐私中心');
++    };
++    await checkPhoneAccess();
++    const result = await wechatPost('wxa/business/getuserphonenumber?access_token=' + encodeURIComponent(access), {code});
++    const info = result?.phone_info;
++    const phone = info?.purePhoneNumber ?? info?.phoneNumber;
++    if (result?.errcode !== 0 || info?.watermark?.appid !== appid || info.countryCode !== '86' ||
++        typeof phone !== 'string' || !/^1[3-9][0-9]{9}$/.test(phone)) {
+       fail(400, '未获取到微信手机号，请手工输入');
+     }
++    await checkPhoneAccess();
+     return { phone };
+   }
+ 

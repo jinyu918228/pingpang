@@ -1,0 +1,182 @@
+diff --git a/wechat/api.js b/wechat/api.js
+--- a/wechat/api.js
++++ b/wechat/api.js
+@@ -251,6 +251,12 @@
+ 
+ request.currentPlayerId = () => (wx.getStorageSync(sessionKey) && wx.getStorageSync(ownerKey)) || null;
+ 
++// An explicit sign-out or new login invalidates drafts even for the same player.
++request.accountGuard = id => {
++  const revision=accountRevision;
++  return () => !!id && revision===accountRevision && request.currentPlayerId()===id;
++};
++
+ request.checkUpdates=async function(){
+   checkAccount();
+   if(foreground)return foreground;
+diff --git a/wechat/pages/profile/index.wxml b/wechat/pages/profile/index.wxml
+--- a/wechat/pages/profile/index.wxml
++++ b/wechat/pages/profile/index.wxml
+@@ -42,7 +42,7 @@
+         <navigator wx:if="{{!me.privacyReady}}" class="card" url="/pages/privacy/index">请完成协议或监护确认 ›</navigator>
+         <view class="card identity">
+           <view class="prof-head">
+-            <button class="avatar" disabled="{{!me.privacyReady}}" open-type="chooseAvatar" bindchooseavatar="avatar">
++            <button class="avatar" disabled="{{!me.privacyReady}}" open-type="chooseAvatar" bindchooseavatar="avatar" bindtap="beginAvatar" data-owner="{{me.id}}">
+               <image wx:if="{{me.avatar_url}}" mode="aspectFill" src="{{me.avatar_url}}"/>
+               <text wx:else>{{me.avatarChar}}</text><text class="avatar-edit">换</text>
+             </button>
+diff --git a/wechat/pages/profile/index.js b/wechat/pages/profile/index.js
+--- a/wechat/pages/profile/index.js
++++ b/wechat/pages/profile/index.js
+@@ -91,7 +91,13 @@
+     });
+   },
+ 
++  onUnload(){
++    this.disposed=true;
++    this.avatarRequest=null;
++  },
++
+   clearAccount() {
++    this.avatarRequest=null;
+     this.tasks=[];this.filtered=[];this.corrections=[];
+     clearTimeout(this.searchTimer);
+     this.setData({me:null,records:[],hasMoreRecords:false,requests:[],reviews:[],inbox:[],outbox:[],
+@@ -122,10 +128,24 @@
+     wx.switchTab({url:'/pages/clubs/index'});
+   },
+ 
++  beginAvatar(){
++    this.avatarChoice=api.accountGuard(this.data.me?.id);
++  },
+   async avatar(e){
+-    if(!e.detail.avatarUrl)return;
+-    try{const url=await media.upload(e.detail.avatarUrl);await api('community/avatar',{url});await this.refresh();}
+-    catch(err){wx.showToast({title:err.message||'未能上传头像',icon:'none'});}
++    const id=this.data.me?.id;
++    const owner=this.avatarChoice || api.accountGuard(e.currentTarget?.dataset?.owner ?? id);
++    this.avatarChoice=null;
++    if(this.disposed || !e.detail.avatarUrl || !owner() || api.currentPlayerId()!==id)return;
++    const current=this.avatarRequest={};
++    const active=()=>current===this.avatarRequest && owner() && this.data.me?.id===id;
++    try{
++      const url=await media.upload(e.detail.avatarUrl);
++      if(!active())return;
++      await api('community/avatar',{url});
++      if(active())await this.refresh();
++    }catch(err){
++      if(active())wx.showToast({title:err.message||'未能上传头像',icon:'none'});
++    }finally{if(current===this.avatarRequest)this.avatarRequest=null;}
+   },
+ 
+   async changeRegion(e){
+diff --git a/wechat/pages/manage/index.js b/wechat/pages/manage/index.js
+--- a/wechat/pages/manage/index.js
++++ b/wechat/pages/manage/index.js
+@@ -42,9 +42,24 @@
+ Page({
+   data:{busy:false,form:null,club:null,me:null,tab:'cases',items:[],notices:[],error:'',status:'加载中…'},
+   onLoad(o){this.clubId=Number(o.club);this.appeal=Number(o.match);this.setData({tab:o.tab||'cases'});},
+-  onShow(){theme.apply(this);if(!this.data.form)this.refresh();},
++  onShow(){
++    theme.apply(this);
++    if(this.data.form && this.validForm(this.formOwner))return;
++    this.refresh();
++  },
+   onHide(){this.closeImages();},
+-  onUnload(){this.imageRequest=null;},
++  onUnload(){
++    this.disposed=true;
++    this.imageRequest=this.formOwner=this.pictureRequest=null;
++  },
++  validForm(owner){
++    if(!owner || owner!==this.formOwner || !this.data.form || this.disposed)return false;
++    if(owner())return true;
++    this.formOwner=this.pictureRequest=this.imageRequest=null;
++    this.setData({form:null,busy:false,me:null,images:null,items:[],notices:[],grants:[],admins:[],
++      club:null,members:[],requests:[],penalties:[],buttons:[],error:'账号已变化，请重新打开页面'});
++    return false;
++  },
+   async onPullDownRefresh(){try{if(!this.data.form) await this.refresh();}finally{wx.stopPullDownRefresh();}},
+   async refresh(){
+     try{
+@@ -106,6 +121,9 @@
+     this.show(action,info,subject,url);
+   },
+   show(action,info,subject,url){
++    if(this.disposed || this.data.busy)return;
++    this.formOwner=api.accountGuard(this.data.me?.id);
++    this.pictureRequest=null;
+     const club=this.data.club||{};
+     const [title,keys,hint]=actions[action];
+     const fields=keys.concat(info.identity?['real_name','phone']:[]).map(key=>({key,label:titles[key],kind:numeric.includes(key)?'number':'text',
+@@ -118,11 +136,20 @@
+   gender(e){this.setData({'form.genderIndex':Number(e.detail.value)});},
+   region(e){if(this.data.form.action==='move')this.setData({'form.fields[3].value':e.detail.value[2]});this.setData({'form.fields[1].value':e.detail.value[0],'form.fields[2].value':e.detail.value[1]});},
+   async pictures(){
+-    try{
+-      const f=this.data.form;
+-      if(f.action==='edit')this.setData({'form.cover':await media.upload()});
+-      else this.setData({'form.files':await media.proof(f.proofCount)});
+-    }catch(e){this.setData({error:e.message||'未选择图片'});}
++    const owner=this.formOwner;
++    if(this.data.busy || !this.validForm(owner))return;
++    const {action,proofCount}=this.data.form;
++    if(!['edit','certify','appeal'].includes(action))return;
++    const current=this.pictureRequest={};
++    const active=()=>current===this.pictureRequest && this.validForm(owner);
++    const cover=action==='edit';
++    this.setData(cover?{'form.cover':'',error:''}:{'form.files':[],error:''});
++    try{
++      const value=cover?await media.upload():await media.proof(proofCount);
++      if(active())this.setData({[cover?'form.cover':'form.files']:value,error:''});
++    }catch(e){
++      if(active())this.setData({error:e.message||'未选择图片'});
++    }finally{if(current===this.pictureRequest)this.pictureRequest=null;}
+   },
+   async evidence(e){
+     const w=this.data.items[e.currentTarget.dataset.index];
+@@ -134,9 +161,16 @@
+     }catch(e){if(current===this.imageRequest)this.setData({images:null,error:e.message});}
+   },
+   closeImages(){this.imageRequest=null;this.setData({images:null});},
+-  cancel(){this.setData({form:null,error:''});this.refresh();},
++  cancel(){
++    if(this.data.busy)return;
++    this.formOwner=this.pictureRequest=null;
++    this.setData({form:null,error:''});
++    this.refresh();
++  },
+   async submit(){
+-    if(this.data.busy)return;
++    const owner=this.formOwner;
++    if(this.data.busy || !this.validForm(owner))return;
++    if(this.pictureRequest)return this.setData({error:'正在处理图片，请稍后再提交'});
+     const f=this.data.form;
+     const payload={...f.info};
+     if(f.info.identity&&f.genderIndex)payload.gender=f.genderIndex===1?'M':'F';
+@@ -146,15 +180,20 @@
+     }
+     if(f.action==='certify')payload.files=f.files;
+     if(f.action==='appeal')payload.proof=f.files[0]||'';
+-    if(f.cover)payload.cover=f.cover;
++    if(f.action==='edit' && f.cover)payload.cover=f.cover;
+     if(f.action==='reject')payload.reason=payload.reply;
+     if(payload.drawDecision && !(await wx.showModal({title:payload.drawDecision==='redraw'?'确认重排后续对阵':'确认保留原有晋级',content:f.subject,confirmText:'确认裁定'})).confirm)return;
++    if(this.data.busy || !this.validForm(owner))return;
+     this.setData({busy:true,error:''});
+     try{
+       await api(f.url,payload);
+-      this.setData({form:null,images:null});wx.showToast({title:'操作成功'});
++      if(!this.validForm(owner))return;
++      this.formOwner=null;
++      this.setData({form:null,images:null,busy:false});wx.showToast({title:'操作成功'});
+       if(f.action==='resign')wx.navigateBack();else await this.refresh();
+-    }catch(e){this.setData({error:e.message});}finally{this.setData({busy:false});}
++    }catch(e){
++      if(this.validForm(owner))this.setData({error:e.message,busy:false});
++    }
+   },
+   visit(e){
+     if(e.currentTarget.dataset.id)wx.setStorageSync('draw-focus-event',Number(e.currentTarget.dataset.id));

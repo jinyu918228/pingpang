@@ -1,0 +1,300 @@
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -7,7 +7,7 @@
+ import {purgeExpiredEvidence} from './features/retention.js';
+ import {moderate,nicknameApproval} from './features/moderation.js';
+ import {eventAlias,eventPlayer,initializeEventIdentity,maskMatch} from './features/event-identity.js';
+-import { visible as isPublic, cardName, photoRef,acceptedPolicy,regionAllowed,playerCity } from './features/public.js';
++import { visible as isPublic, cardName, photoRef,acceptedPolicy,regionAllowed,playerCity,hasPlatformRole,isPlatformAdmin } from './features/public.js';
+ import { awardSheet, awardCases, reviewAwards, authorizeAwards } from './features/awards.js';
+ import {teamApi,hasTeamLock,resumeTeamAfterReview,settleTeamRubber} from './features/team.js';
+ import { rollingPeak, rememberMatchClubs, hostedActivity, playerActivity, clubEventTotals } from './features/club-scores.js';
+@@ -112,6 +112,8 @@
+     return result;
+   } catch (error) {
+     await db.rollback();
++    if (['ER_LOCK_DEADLOCK','ER_LOCK_WAIT_TIMEOUT'].includes(error?.code))
++      fail(409,'有其他操作正在处理，本次未完成，请刷新后重试');
+     throw error;
+   } finally {
+     if (!borrowed) db.release();
+@@ -144,7 +146,23 @@
+   return { ok: true };
+ }
+ 
+-const isPlatformAdmin = me => Boolean(me && (me.admin || me.role === 'platform_admin'));
++// Recheck current authority and the session before committing or releasing any result.
++// Taking a player lock before a match/club transaction would invert its lock order.
++// Privacy changes and admin transfers lock their own participants separately.
++function requestTransaction(me,sessionHash,method,path) {
++  if (method!=='POST' || !isPlatformAdmin(me) || path.startsWith('/api/privacy/') ||
++      ['/api/auth/wechat','/api/logout','/api/login','/api/register','/api/identity/link',
++        '/api/community/add-admin','/api/community/remove-admin'].includes(path)) return transaction;
++  return (run,borrowed)=>transaction(async db=>{
++    const result=await run(db);
++    const actor=await row(db,'SELECT admin,role,review_status FROM players WHERE id=? FOR SHARE',[me.id]);
++    const privacy=await row(db,'SELECT age_band,policy,closed_at FROM player_privacy WHERE player_id=? FOR SHARE',[me.id]);
++    if (!isPlatformAdmin({...actor,...privacy}) ||
++        !await row(db,'SELECT 1 FROM sessions WHERE player_id=? AND token_hash=? AND expires_at>NOW(3) FOR SHARE',[me.id,sessionHash]))
++      fail(403,'平台权限已变更，请刷新后重试');
++    return result;
++  },borrowed);
++}
+ 
+ // A suspended assignment still exists and still requires handover before leaving.
+ async function clubAuthority(db, clubId, me, lock = false) {
+@@ -193,7 +211,10 @@
+ }
+ 
+ async function changeDelegate(db, me, clubId, playerId, grant) {
+-  const target = await row(db, 'SELECT id,club_id,review_status FROM players WHERE id=? FOR UPDATE', [playerId]);
++  // Either administrator can be the other's delegate, even for different clubs.
++  const participants = await rows(db, 'SELECT id,club_id,review_status FROM players WHERE id IN (?,?) ORDER BY id FOR UPDATE',
++    [Math.min(me.id,playerId), Math.max(me.id,playerId)]);
++  const target = participants.find(p=>p.id===playerId);
+   if (!target) fail(404, '球友不存在');
+   const club = await row(db, 'SELECT id,suspended_until FROM clubs WHERE id=? FOR UPDATE', [clubId]);
+   const auth = await clubAuthority(db,clubId,me,true);
+@@ -876,7 +897,7 @@
+   const me = token
+     ? await row(
+         pool,
+-        `SELECT v.policy,v.age_band,v.guardian,v.published,p.id, p.nickname, p.rating, p.rd, ${rollingPeak} AS peak_rating_12m, p.rating_floor,
++        `SELECT v.policy,v.age_band,v.guardian,v.closed_at,v.published,p.id, p.nickname, p.rating, p.rd, ${rollingPeak} AS peak_rating_12m, p.rating_floor,
+                 p.gender, p.city, p.club_id, p.club_bound_at, p.last_match_at,
+                 p.admin, p.role, p.review_status, p.review_reason, p.real_name, p.phone, p.initial_rating,
+                 c.name AS club_name, c.star_level AS club_star
+@@ -897,10 +918,12 @@
+   if (!['GET','POST'].includes(method)) fail(405,'请求方式错误');
+   if (process.env.NODE_ENV==='production' && ['/api/login','/api/register'].includes(path)) fail(403,'请使用微信登录');
+   const moduleName = path.match(/^\/api\/(team|draw|event|community|official)\//)?.[1];
+-  const context = {path,method,urlObj,me,pool,row,rows,transaction,fail,integer,clean,canOrganizeEvent,loadClubsWithScores,
++  const sessionHash=token && digest(token);
++  const transaction=requestTransaction(me,sessionHash,method,path);
++  const context = {path,method,urlObj,me,pool,row,rows,transaction,sessionHash,fail,integer,clean,canOrganizeEvent,loadClubsWithScores,
+     isPlatformAdmin,getPlayerGraduations,seasonForTime,hasTeamLock,clubAuthority,removeDelegate,applyCorrection,refreshDrawResults,checkGames,awardSeasonPoints,digest};
+   if(path==='/api/privacy'||path.startsWith('/api/privacy/'))
+-    return privacy({...context,sessionHash:token && digest(token)},method==='POST'?await body(req):{});
++    return privacy(context,method==='POST'?await body(req):{});
+   // Before dispatch or sending any text to moderation, block personalized
+   // reads as well as writes. Rights management and logout remain available.
+   if(me && !acceptedPolicy(me.policy) && !['/api/auth/wechat','/api/logout'].includes(path)){
+@@ -912,7 +935,7 @@
+   if(method==='POST'&&me&&!['/api/auth/wechat','/api/logout','/api/login','/api/register'].includes(path)){
+     if(!active(me))fail(403,'请先在「我的 → 隐私中心」确认协议及监护授权');
+     // Writers use only the bytes checked here, including on an approved retry.
+-    context.publicImage=await moderate({...context,sessionHash:digest(token),openid:cloudIdentity,active},data);
++    context.publicImage=await moderate({...context,openid:cloudIdentity,active},data);
+     // A remote moderation call may outlive a withdrawal or account closure.
+     const current=await row(pool,`SELECT v.policy,v.age_band,v.guardian FROM player_privacy v
+       JOIN sessions s ON s.player_id=v.player_id WHERE v.player_id=? AND s.token_hash=? AND s.expires_at>NOW(3)`,[me.id,digest(token)]);
+@@ -1003,7 +1026,7 @@
+       if (!me) return null;
+       const card = await computePlayerCard(pool, me.id);
+       return {
+-        ...me,guardian:undefined,privacyReady:active(me),number:numberOf(me.id),played:card?.played||0,
++        ...me,guardian:undefined,closed_at:undefined,privacyReady:active(me),number:numberOf(me.id),played:card?.played||0,
+         cardSummary:card && {nickname:card.nickname,played:card.played,wins:card.wins,winRate:card.winRate,inactive:card.inactive},
+         unread:(await row(pool,'SELECT COUNT(*) n FROM notices WHERE player_id=? AND seen=0',[me.id])).n,
+         ...await row(pool,`SELECT created_at, (review_status='approved' AND EXISTS (
+@@ -1022,6 +1045,7 @@
+         bestStreak: card?.bestStreak ?? 0,
+         biggestUpset: card?.biggestUpset ?? null,
+         isPlatformAdmin: isPlatformAdmin(me),
++        platformAdminSuspended: hasPlatformRole(me) && !isPlatformAdmin(me),
+       };
+     }
+ 
+@@ -1541,8 +1565,7 @@
+   const contactRequest=path.match(/^\/api\/club-requests\/(\d+)\/contact$/);
+   if (contactRequest) return transaction(async db=>{
+     const id=integer(contactRequest[1]);
+-    const actor=await row(db,'SELECT role,admin,review_status FROM players WHERE id=? FOR SHARE',[me.id]);
+-    if (!isPlatformAdmin(actor) || actor.review_status!=='approved') fail(403,'仅限平台审核人员核实申请人');
++    if (!isPlatformAdmin(me)) fail(403,'仅限平台审核人员核实申请人');
+     const request=await row(db,"SELECT applicant_id,details FROM club_requests WHERE id=? AND kind='create' AND status='pending' FOR SHARE",[id]);
+     if (!request || request.applicant_id===me.id || request.details?.shareContact!==true)
+       fail(403,'此申请未授权核实或已处理');
+@@ -1661,8 +1684,8 @@
+     const shareContact=data.share_contact===true;
+ 
+     return transaction(async db => {
+-      const creator = await row(db, 'SELECT role,admin,review_status FROM players WHERE id=? FOR UPDATE', [me.id]);
+-      if (creator.review_status !== 'approved' && !isPlatformAdmin(creator)) fail(403, '请先在「我的」完成参赛登记或处理复核');
++      const creator = await row(db, 'SELECT review_status FROM players WHERE id=? FOR UPDATE', [me.id]);
++      if (creator?.review_status !== 'approved') fail(403, '请先在「我的」完成参赛登记或处理复核');
+       if (await row(db, "SELECT id FROM club_requests WHERE applicant_id=? AND kind='create' AND status='pending' LIMIT 1 FOR UPDATE",[me.id]))
+         fail(409,'已有待审入驻申请，请在俱乐部页查看或撤回');
+       if (await row(db, 'SELECT id FROM clubs WHERE name=? AND province=? AND city=? AND district=?', [name,province,city,district])) fail(409, '已有同名俱乐部');
+@@ -2107,13 +2130,15 @@
+       await enableSameClubDuels(migration);
+       // Legacy first submissions have no reviewer. Never reopen flagged or returned profiles.
++      // A filled-out form must never activate a suspended platform role on restart.
+       const levels = startingLevels.map(level => level.points);
+       await migration.execute(
+         `UPDATE players SET review_status=CASE
+            WHEN CHAR_LENGTH(TRIM(real_name)) BETWEEN 1 AND 40
+             AND CHAR_LENGTH(phone)=11 AND phone REGEXP '^1[3-9][0-9]{9}$'
+             AND initial_rating IN (${levels.map(() => '?').join(',')})
+            THEN 'approved' ELSE 'incomplete' END
+-         WHERE review_status='pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND review_reason IS NULL`,
++         WHERE review_status='pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND review_reason IS NULL
++           AND admin=0 AND role<>'platform_admin'`,
+         levels
+       );
+       if (before) await finishUpgrade(migration, before).catch(() => {
+diff --git a/cloudrun/features/public.js b/cloudrun/features/public.js
+--- a/cloudrun/features/public.js
++++ b/cloudrun/features/public.js
+@@ -1,6 +1,11 @@
+ // A new processing purpose requires a new version, notice and explicit consent.
+ export const policy='2.0.4';
+ export const acceptedPolicy=value=>value===policy;
++// Keep the assignment during an eligibility change, but never use it alone for access.
++export const hasPlatformRole=p=>Boolean(p && (p.admin || p.role==='platform_admin'));
++export const eligibleAdult=p=>p?.review_status==='approved' && p.age_band==='adult' &&
++  acceptedPolicy(p.policy) && p.closed_at==null;
++export const isPlatformAdmin=p=>hasPlatformRole(p) && eligibleAdult(p);
+ export const validPolicySql=column=>`${column}='${policy}'`;
+ // Check the data subject, not just the person requesting a roster or report.
+ export const regionAllowed=id=>`EXISTS(SELECT 1 FROM player_privacy pv WHERE pv.player_id=${id}
+diff --git a/cloudrun/features/community.js b/cloudrun/features/community.js
+--- a/cloudrun/features/community.js
++++ b/cloudrun/features/community.js
+@@ -1,5 +1,5 @@
+ import {numberOf,playerNo} from './official.js';
+-import {publicName,playerCity} from './public.js';
++import {publicName,playerCity,eligibleAdult,hasPlatformRole} from './public.js';
+ import {caseText,evidenceExpired,noticeDetail} from './retention.js';
+ const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
+ 
+@@ -44,7 +44,7 @@
+       if(matches.length===1) target=matches[0];
+     }
+     if(!target) fail(409,'无法唯一匹配球友，请核对球员编号');
+-    if(isPlatformAdmin(target)||target.id===me.id) fail(403,'不能对本人或平台管理员发起复核');
++    if(hasPlatformRole(target)||target.id===me.id) fail(403,'不能对本人或平台管理员发起复核');
+     if(target.review_status!=='approved') fail(409,'请先查看球友当前的登记状态');
+     await db.execute("UPDATE players SET review_status='pending',review_reason=?,reviewed_by=?,reviewed_at=NOW(3) WHERE id=?",[reason,me.id,target.id]);
+     await db.execute("INSERT INTO operations(actor,action,target,detail) VALUES (?,'review-flag',?,?)",[me.id,target.id,JSON.stringify({role:target.role})]);
+@@ -78,8 +78,9 @@
+          (? OR w.author=? OR w.kind='handover' AND w.payload->>'$.target'=? OR w.kind='nominate' AND c.owner_id=?)
+          ORDER BY w.id DESC`,[admin,me.id,String(me.id),me.review_status==='approved'?me.id:null]);
+       const grants=admin?await rows(pool,`SELECT g.*,${publicName('p')} nickname FROM city_grants g JOIN players p ON p.id=g.player_id WHERE g.expires_at>NOW(3)`):[];
+-      const admins=admin?await rows(pool,`SELECT id,${publicName('p')} nickname FROM players p WHERE admin=1 OR role='platform_admin'`):[];
+-      return {admins:admins.map(p=>({...p,number:numberOf(p.id)})),cases:cases.map(w=>{w.payload=w.payload?JSON.parse(w.payload):{};return ({...w,number:numberOf(w.author),canAct:w.status==='pending'&&w.author!==me.id&&
++      const admins=admin?await rows(pool,`SELECT p.id,${publicName('p')} nickname,p.admin,p.role,p.review_status,v.age_band,v.policy,v.closed_at
++        FROM players p LEFT JOIN player_privacy v ON v.player_id=p.id WHERE p.admin=1 OR p.role='platform_admin'`):[];
++      return {admins:admins.map(p=>({id:p.id,nickname:p.nickname,number:numberOf(p.id),suspended:!isPlatformAdmin(p)})),cases:cases.map(w=>{w.payload=w.payload?JSON.parse(w.payload):{};return ({...w,number:numberOf(w.author),canAct:w.status==='pending'&&w.author!==me.id&&
+         (w.kind==='handover'?w.payload.target===me.id&&me.review_status==='approved':admin||w.kind==='nominate')})}),grants:grants.map(g=>({...g,number:numberOf(g.player_id)}))};
+     }
+     if(action==='evidence') {
+@@ -102,12 +103,18 @@
+     if(action==='add-admin'||action==='remove-admin'){
+       if(!admin) fail(403,'仅平台管理员可操作');
+       const id=playerNo(data.number,fail),add=action==='add-admin';
+-      const admins=await rows(db,"SELECT id FROM players WHERE admin=1 OR role='platform_admin' ORDER BY id FOR UPDATE");
+-      if(!admins.some(p=>p.id===me.id)) fail(403,'权限已变更');
+-      const target=await row(db,'SELECT id,review_status,wechat_openid FROM players WHERE id=? FOR UPDATE',[id]);
+-      if(!target||add&&(!target.wechat_openid||target.review_status!=='approved')) fail(409,'请使用已登记的微信账号');
+-      if(add===admins.some(p=>p.id===id)) fail(409,'管理员名单已变更，请刷新');
+-      if(!add&&!await row(db,"SELECT 1 FROM players WHERE id<>? AND wechat_openid IS NOT NULL AND (role='platform_admin' OR admin=1) AND review_status='approved' FOR SHARE",[id])) fail(409,'请先设置另一位有效的微信管理员');
++      // Serialize transfers, including simultaneous resignations, before counting replacements.
++      const locked=await rows(db,`SELECT p.id,p.admin,p.role,p.review_status,
++        (p.wechat_openid IS NOT NULL AND p.wechat_openid<>'') linked,v.age_band,v.policy,v.closed_at
++        FROM players p LEFT JOIN player_privacy v ON v.player_id=p.id
++        WHERE p.admin=1 OR p.role='platform_admin' OR p.id=? ORDER BY p.id FOR UPDATE`,[id]);
++      if(!isPlatformAdmin(locked.find(p=>p.id===me.id)) ||
++          !await row(db,'SELECT 1 FROM sessions WHERE player_id=? AND token_hash=? AND expires_at>NOW(3) FOR SHARE',[me.id,ctx.sessionHash]))
++        fail(403,'权限已变更');
++      const target=locked.find(p=>p.id===id);
++      if(!target||add&&(!target.linked||!eligibleAdult(target))) fail(409,'请使用已完成登记、同意当前协议的成年微信账号');
++      if(add===hasPlatformRole(target)) fail(409,'管理员名单已变更，请刷新');
++      if(!add&&!locked.some(p=>p.id!==id&&p.linked&&isPlatformAdmin(p))) fail(409,'请先设置另一位有效的微信管理员');
+       const reason=clean(data.reason,'原因',200);
+       await db.execute(`UPDATE players SET admin=?,role=IF(?,'platform_admin',IF(
+         EXISTS(SELECT 1 FROM clubs WHERE owner_id=?) OR EXISTS(SELECT 1 FROM club_admins WHERE player_id=?),'club_admin','player')) WHERE id=?`,
+diff --git a/cloudrun/features/event.js b/cloudrun/features/event.js
+--- a/cloudrun/features/event.js
++++ b/cloudrun/features/event.js
+@@ -255,7 +255,9 @@
+       if (!target && role==='lead') fail(409,'请指定新负责人');
+       if (target && role==='desk' && +e.starts_at+86400000<=+now) fail(409,'已过临时前台授权时限');
+       if (target) {
+-        const player=await row(db,"SELECT id,role,admin,review_status FROM players WHERE id=? AND review_status='approved' FOR SHARE",[target]);
++        const player=await row(db,`SELECT p.id,p.role,p.admin,p.review_status,v.policy,v.age_band,v.closed_at
++          FROM players p LEFT JOIN player_privacy v ON v.player_id=p.id
++          WHERE p.id=? AND p.review_status='approved' FOR SHARE`,[target]);
+         if (!player) fail(409,'请指定已完成登记的球友');
+         if (role!=='desk' && !await canOrganizeEvent(db,player,e.club_id,e.id)) fail(403,'当班及替班人员需已有本场管理权限');
+         if (role!=='desk' && await row(db,"SELECT 1 FROM event_duty WHERE event_id=? AND player_id=? AND duty IN ('lead','backup') AND duty<>?",[id,target,role])) {
+diff --git a/cloudrun/features/privacy.js b/cloudrun/features/privacy.js
+--- a/cloudrun/features/privacy.js
++++ b/cloudrun/features/privacy.js
+@@ -1,6 +1,6 @@
+ import {checkSample,bindNicknameReview} from './moderation.js';
+ import {randomBytes} from 'node:crypto';
+-import {numberOf,policy,acceptedPolicy,validPolicySql} from './public.js';
++import {numberOf,policy,acceptedPolicy,validPolicySql,hasPlatformRole} from './public.js';
+ 
+ export {policy};
+ export const active=p=>acceptedPolicy(p?.policy) && (p.age_band==='adult'||(p.age_band==='teen'&&!!p.guardian));
+@@ -28,9 +28,9 @@
+   await log(db,id,'accept',id,data.age,p.policy);
+ }
+ 
+-async function erase(db,id,close,{row,fail,isPlatformAdmin}){
++async function erase(db,id,close,{row,fail}){
+   const player=await row(db,'SELECT admin,role FROM players WHERE id=? FOR UPDATE',[id]);
+-  if(isPlatformAdmin(player)||await row(db,'SELECT 1 FROM clubs WHERE owner_id=? FOR UPDATE',[id]))
++  if(hasPlatformRole(player)||await row(db,'SELECT 1 FROM clubs WHERE owner_id=? FOR UPDATE',[id]))
+     fail(409,'请先移交平台或俱乐部负责人权限，无法移交请联系隐私邮箱');
+   if(await row(db,`SELECT 1 FROM events e LEFT JOIN event_control ec ON ec.event_id=e.id LEFT JOIN live_sessions ls ON ls.event_id=e.id
+     WHERE ec.cancelled_at IS NULL AND COALESCE(ec.ended_at,ls.ended_at) IS NULL AND (
+@@ -60,7 +60,7 @@
+   if(path==='/api/privacy/status'&&method==='GET')return policyStatus(me);
+   if(method==='GET'&&path==='/api/privacy'){
+     const p=await row(pool,'SELECT * FROM player_privacy WHERE player_id=?',[id]);
+-    const admin=active(p)&&p.age_band==='adult'&&isPlatformAdmin(me)&&me.review_status==='approved';
++    const admin=isPlatformAdmin({...me,policy:p?.policy,age_band:p?.age_band,closed_at:p?.closed_at});
+     return {number:numberOf(id),age:p?.age_band,acceptedVersion:p?.policy,accepted:acceptedPolicy(p?.policy),ready:active(p),
+       published:!!p?.published && acceptedPolicy(p?.policy),admin,
+       children:(await rows(pool,'SELECT player_id FROM player_privacy WHERE guardian=?',[id])).map(r=>numberOf(r.player_id)),
+@@ -113,7 +113,10 @@
+       return {ok:true};
+     }
+     if(action==='review'){
+-      if(!active(p)||p.age_band!=='adult'||!isPlatformAdmin(user)||user.review_status!=='approved')fail(403,'仅平台审核人员可操作');
++      if(!isPlatformAdmin({...user,policy:p.policy,age_band:p.age_band,closed_at:p.closed_at}))fail(403,'仅平台审核人员可操作');
++      // A request queued behind another operation may outlive the original login.
++      if(!await row(db,'SELECT 1 FROM sessions WHERE player_id=? AND token_hash=? AND expires_at>NOW(3) FOR SHARE',[id,ctx.sessionHash]))
++        fail(403,'登录状态已变化，请刷新后重新审核');
+       if(!['allow','deny'].includes(data.decision))fail(400,'请选择审核结果');
+       if(data.decision==='allow'){
+         const entry=await row(db,`SELECT scope,sample,fingerprint FROM content_checks
+diff --git a/cloudrun/scripts/grant-admin.js b/cloudrun/scripts/grant-admin.js
+--- a/cloudrun/scripts/grant-admin.js
++++ b/cloudrun/scripts/grant-admin.js
+@@ -1,5 +1,6 @@
+ import { createDatabasePool } from '../database.js';
+ import { playerNo } from '../features/official.js';
++import { eligibleAdult } from '../features/public.js';
+ import { installFatalGuard } from '../features/errors.js';
+ 
+ class GrantError extends Error {}
+@@ -20,10 +21,11 @@
+       await db.execute('SELECT id FROM rating_state WHERE id=1 FOR UPDATE');
+       const [current] = await db.execute("SELECT id FROM players WHERE admin OR role='platform_admin' LIMIT 1 FOR UPDATE");
+       if (current.length) throw new GrantError('已有平台管理员，请使用小程序内的平台授权。');
+-      const [matches] = await db.execute("SELECT id FROM players WHERE review_status='approved' AND " +
+-        (byEmail ? 'email=LOWER(?)' : 'id=? AND wechat_openid IS NOT NULL') + ' FOR UPDATE',
++      const [matches] = await db.execute('SELECT p.id,p.review_status,v.policy,v.age_band,v.closed_at ' +
++        'FROM players p LEFT JOIN player_privacy v ON v.player_id=p.id WHERE ' +
++        (byEmail ? 'p.email=LOWER(?)' : "p.id=? AND p.wechat_openid IS NOT NULL AND p.wechat_openid<>''") + ' FOR UPDATE',
+         [byEmail ? identifier : playerNo(identifier, () => { throw new GrantError('编号格式错误'); })]);
+-      if (matches.length !== 1) throw new GrantError('请核对已完成登记的微信球员编号。');
++      if (matches.length !== 1 || !eligibleAdult(matches[0])) throw new GrantError('请核对已完成登记、同意当前协议的成年微信球员编号。');
+       const id = matches[0].id;
+       await db.execute("UPDATE players SET admin=true,role='platform_admin' WHERE id=?", [id]);
+       await db.execute("INSERT INTO operations(actor,action,target) VALUES (?,'bootstrap-admin',?)", [id, id]);

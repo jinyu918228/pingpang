@@ -1,0 +1,609 @@
+--- a/wechat/api.js
++++ b/wechat/api.js
+@@ -1,11 +1,12 @@
+-const { apiBase, cloudEnv, cloudService } = require('./config');
++const { appId, cloudEnv, cloudService, checkAccount } = require('./config');
+ 
+ const AUTH_PATHS = ['login', 'register', 'auth/wechat'];
+ 
+-const sessionKey = cloudEnv ? 'clubSession:' + cloudEnv + ':' + cloudService : 'clubSession';
++const sessionKey = 'clubSession:' + appId + ':' + cloudEnv + ':' + cloudService;
+ const ownerKey=sessionKey+':owner';
+ let refreshing;
+ let accountRevision = 0;
++let renewalFailures = 0;
+ 
+ function changeAccount(){
+   accountRevision++;
+@@ -30,16 +31,35 @@
+ }
+ 
+ const policy='2.0.3';
+-let compatible;
++// Concurrent startup reads share one check. Cache only a verified version.
++let policyCheck;
++function verifyPolicy() {
++  if (!policyCheck) {
++    policyCheck = request('privacy/version').then(version => {
++      if (!version?.policy) throw Error('暂时无法核对隐私协议，请稍后重试');
++      if (version.policy !== policy) throw Error('隐私协议版本不匹配，请更新小程序或联系平台');
++    }).catch(error => {
++      policyCheck = null;
++      throw error;
++    });
++  }
++  return policyCheck;
++}
++
++function connectionError(message) {
++  return Object.assign(new Error(message), {temporaryConnectionFailure:true});
++}
++
+ async function request(path, data, renewed=false) {
++  checkAccount();
+   const initialRevision=accountRevision;
+-  if(path!=='privacy/version'&&!compatible){
+-    const version=await request('privacy/version').catch(()=>null);
+-    if(version?.policy!==policy)throw Error('隐私服务暂不可用，请稍后重试或联系平台');
++  const versionRead = path === 'privacy/version' && data === undefined;
++  if (!versionRead) {
++    await verifyPolicy();
+     if(initialRevision!==accountRevision)throw Error('账号已切换，请重新加载');
+-    compatible=true;
+   }
+   const revision=accountRevision;
++  const priorFailures=renewalFailures;
+   if (refreshing && path!=='privacy/version' && !AUTH_PATHS.includes(path) && path!=='logout') {
+     await refreshing;
+     if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
+@@ -49,25 +69,39 @@
+   const method = data === undefined ? 'GET' : 'POST';
+   const header = { 'content-type': 'application/json' };
+   let response;
+-  if (cloudEnv) {
+-    if (!wx.cloud || !wx.cloud.callContainer) throw new Error('请更新微信后再访问赛事服务');
+-    header['X-WX-SERVICE'] = cloudService;
+-    header['X-Club-Client'] = 'miniprogram';
+-    if (session) header.Authorization = 'Bearer ' + session;
++  if (!wx.cloud || !wx.cloud.callContainer) throw new Error('请更新微信后再访问赛事服务');
++  header['X-WX-SERVICE'] = cloudService;
++  header['X-Club-Client'] = 'miniprogram';
++  if (session) header.Authorization = 'Bearer ' + session;
++  // Only replay startup reads, never an action or an explicit business error.
++  const currentEvents = /^events\?view=current(?:&focus=\d+)?$/.test(path);
++  const retryRead = method === 'GET' && (versionRead || path === 'me' || currentEvents);
++  for (let attempt = 0; attempt < 2; attempt++) {
++    if (attempt) {
++      await new Promise(resolve => setTimeout(resolve, 800));
++      checkAccount();
++      if (!versionRead && (revision !== accountRevision || session !== wx.getStorageSync(sessionKey))) {
++        throw Error('登录状态已更新，请重新加载');
++      }
++    }
+     try {
+       response = await wx.cloud.callContainer({
+         config: { env: cloudEnv }, path: '/api/' + path, method, header, data
+       });
+     } catch {
+-      throw new Error('云端赛事服务连接失败，请下拉刷新重试');
+-    }
+-  } else {
+-    header['X-Club-Client'] = 'miniprogram';
+-    if (session) header.Authorization = 'Bearer ' + session;
+-    response = await new Promise((resolve, reject) => wx.request({
+-      url: apiBase + path, method, header, data, success: resolve,
+-      fail() { reject(new Error('连接失败，请检查服务地址和网络后下拉刷新')); }
+-    }));
++      response = null;
++    }
++    const unavailable = !response?.statusCode || [502,503,504].includes(response.statusCode);
++    if (!unavailable) break;
++    if (retryRead && !attempt && !response?.data?.error) continue;
++    if (versionRead && response?.statusCode) throw Error('暂时无法核对隐私协议，请稍后重试');
++    const reason = versionRead ? '未能核对隐私协议' : path === 'me' ? '未能读取账号信息' :
++      currentEvents ? '未能加载近期赛事' : '请检查网络';
++    throw connectionError(response?.data?.error || '云端连接失败，' + reason + '，请稍后重试');
++  }
++  if (versionRead && response?.statusCode !== 200) {
++    if ([401,403].includes(response?.statusCode)) throw Error('隐私服务访问受限，请联系平台');
++    throw Error('暂时无法核对隐私协议，请稍后重试');
+   }
+   // Renew only a session that was already present. Never repeat a write
+   // implicitly, especially after changing the signed-in WeChat account.
+@@ -75,14 +109,17 @@
+   if (session && expired && !AUTH_PATHS.includes(path) && path!=='logout' && path!=='identity/link') {
+     if (revision!==accountRevision) throw Error('账号已切换，请重新加载');
+     if (wx.getStorageSync(sessionKey)===session) {
+-      if (renewed || (!cloudEnv && !wx.login)) {
++      if (renewed) {
+         expireSession(session,revision);
+         throw Error('登录已过期，请重新登录');
+       }
+       if (!refreshing) {
++        // A slower 401 from the same page must not start a second failed renewal.
++        if (priorFailures !== renewalFailures) throw connectionError('登录状态暂时无法核对，请重新加载');
+         const resumePlayer=wx.getStorageSync(ownerKey)||0;
+         refreshing=request.wechatLogin({resumePlayer}).catch(err=>{
+-          expireSession(session,revision);
++          if (err.temporaryConnectionFailure && revision===accountRevision) renewalFailures++;
++          else expireSession(session,revision);
+           throw err;
+         }).finally(()=>{if (revision===accountRevision) refreshing=null;});
+       }
+@@ -120,13 +157,7 @@
+       delete safe.sessionToken;
+       return safe;
+     }
+-    if (cloudEnv) {
+-      throw new Error('登录会话无效，请核对云端服务版本');
+-    }
+-    const headers = response.header || {};
+-    const cookies = [].concat(response.cookies || [], headers['Set-Cookie'] || headers['set-cookie'] || []);
+-    const cookie = cookies.join('; ').match(/(?:^|[;,]\s*)club_session=([a-f0-9]{64})/);
+-    if (cookie) wx.setStorageSync(sessionKey, 'club_session=' + cookie[1]);
++    throw new Error('登录会话无效，请核对云端服务版本');
+   }
+ 
+   if(revision!==accountRevision && !AUTH_PATHS.includes(path)) throw Error('账号已切换，请重新加载');
+@@ -144,25 +175,15 @@
+ request.currentPlayerId = () => (wx.getStorageSync(sessionKey) && wx.getStorageSync(ownerKey)) || null;
+ 
+ request.wechatLogin = async function wechatLogin(extra = {}) {
++  checkAccount();
+   if(extra.resumePlayer==null&&!extra.rightsOnly){
++    const revision = accountRevision;
++    await verifyPolicy();
++    if (revision !== accountRevision) throw Error('账号已切换，请重新加载');
+     extra=await request.agreement();
+-  }
+-  if (cloudEnv) return request('auth/wechat', extra);
+-  const revision=accountRevision;
+-  const code = await new Promise((resolve, reject) => {
+-    if (!wx.login) return reject(new Error('当前环境不支持微信登录'));
+-    wx.login({
+-      success(res) {
+-        if (res && res.code) resolve(res.code);
+-        else reject(new Error('未能获取微信登录凭证'));
+-      },
+-      fail() {
+-        reject(new Error('微信登录调起失败，请重试'));
+-      },
+-    });
+-  });
+-  if(revision!==accountRevision) throw Error('账号已切换，请重新加载');
+-  return request('auth/wechat', { code, ...extra });
++    if (revision !== accountRevision) throw Error('账号已切换，请重新加载');
++  }
++  return request('auth/wechat', extra);
+ };
+ 
+ request.agreement=async function(){
+--- a/cloudrun/features/core.sql
++++ b/cloudrun/features/core.sql
+@@ -24,6 +24,13 @@
+  intro VARCHAR(240), cover MEDIUMTEXT, FOREIGN KEY(club_id) REFERENCES clubs(id)
+ ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+ INSERT IGNORE INTO club_details(club_id,kind) SELECT id,IF(org_type='partner','association',org_type) FROM clubs;
++-- The first release seeded only clubs.verified. Revocation and moves clear it.
++UPDATE club_details d JOIN clubs c ON c.id=d.club_id
++SET d.certified=1
++WHERE c.verified=1 AND d.certified=0 AND c.owner_id IS NULL
++  AND c.org_type='venue' AND d.kind='venue' AND c.name='广盛家具城 · 卡派球台旗舰馆'
++  AND c.province='江苏省' AND c.city='徐州市' AND c.district='睢宁县'
++  AND c.address='广盛家具城乒乓球中心' AND c.table_count=12;
+ CREATE TABLE IF NOT EXISTS city_grants (
+  player_id INT NOT NULL, province VARCHAR(64) NOT NULL, city VARCHAR(64) NOT NULL, expires_at DATETIME(3) NOT NULL,
+  PRIMARY KEY(player_id,province,city), FOREIGN KEY(player_id) REFERENCES players(id)
+--- a/cloudrun/database.js
++++ b/cloudrun/database.js
+@@ -1,7 +1,8 @@
+ import mysql from 'mysql2/promise';
+ 
+-// Both Cloud Hosting's internal address and a local mysql:// URL use the same driver.
++import {checkDatabase} from './guard.js';
+ export function createDatabasePool(env = process.env) {
++  checkDatabase(env);
+   let host, port, user, password, database;
+   if (env.DATABASE_URL) {
+     const url = new URL(env.DATABASE_URL);
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -48,6 +48,8 @@
+   ratingGuide,
+ } from './rules.js';
+ 
++import {checkServer, checkGateway} from './guard.js';
++checkServer(process.env);
+ const pool = createDatabasePool();
+ const derive = promisify(scrypt);
+ const digest = value => createHash('sha256').update(value).digest('hex');
+@@ -863,6 +865,7 @@
+   const token =
+     req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1] ??
+     req.headers.cookie?.match(/(?:^|;\s*)club_session=([a-f0-9]{64})(?:;|$)/)?.[1];
++  checkGateway(req.headers, path, token, fail);
+   // Only the configured private gateway can attest to the active WeChat identity.
+   // Account linking verifies the source and destination inside its own transaction.
+   const cloudIdentity = process.env.WECHAT_TRUST_CLOUD_IDENTITY==='true'
+--- a/wechat/pages/auth/index.js
++++ b/wechat/pages/auth/index.js
+@@ -6,6 +6,8 @@
+   data: {
+     largeFont: false,
+     busy: false,
++    loading: true,
++    loadError: '',
+     me: null,
+     reviewStatusText: '',
+     error: '',
+@@ -25,21 +27,30 @@
+   },
+ 
+   onLoad() {
+-    this.loadInit();
++    return this.loadInit();
+   },
+ 
+   onShow() {
+     theme.apply(this);
+-    if(this.data.me?.privacyReady===false)this.loadInit();
+-  },
+-
+-  async loadInit(keepDraft = false) {
++    const { loading, me } = this.data;
++    if (!loading && (me?.privacyReady === false || (me?.id || null) !== api.currentPlayerId())) {
++      return this.loadInit();
++    }
++  },
++
++  retryLoad() {
++    if (!this.data.loading) return this.loadInit();
++  },
++
++  async loadInit() {
++    this.setData({ loading: true, loadError: '', error: '', me: null });
+     try {
+       const [me, meta, clubsRaw] = await Promise.all([
+-        api('me').catch(() => null),
++        api('me'),
+         api('meta'),
+         api('clubs').catch(() => []),
+       ]);
++      if ((me?.id || null) !== api.currentPlayerId()) throw Error('账号状态已变化，请重新加载');
+       const levels = (meta.startingLevels || []).map(l => ({
+         points: l.points,
+         shortTitle: String(l.label || '').split(' · ')[0] || l.label,
+@@ -50,10 +61,6 @@
+       if (me) {
+         next.me = me;
+         next.reviewStatusText = reviewLabels[me.review_status] || '';
+-        if (keepDraft && me.review_status !== 'approved') {
+-          this.setData(next);
+-          return;
+-        }
+         if (me.nickname && me.nickname!==me.real_name && !String(me.nickname).startsWith('微信球友')) next.nickname = me.nickname;
+         if (me.real_name) next.real_name = me.real_name;
+         if (me.phone) next.phone = me.phone;
+@@ -73,7 +80,9 @@
+       }
+       this.setData(next);
+     } catch (err) {
+-      this.setData({ error: err.message });
++      this.setData({ loadError: err.message || '登录状态加载失败' });
++    } finally {
++      this.setData({ loading: false });
+     }
+   },
+ 
+@@ -104,19 +113,19 @@
+     wx.switchTab({ url: '/pages/events/index' });
+   },
+ 
+-  async ensureWechatSession() {
+-    const extra = this.data.nickname.trim() ? { nickname: this.data.nickname.trim() } : {};
+-    const authRes = await api.wechatLogin(extra);
+-    await this.loadInit(true);
+-    return authRes;
+-  },
+-
+   async handleWechatLogin() {
+-    if (this.data.busy) return;
++    const { busy, loading, loadError, me } = this.data;
++    if (busy || loading || loadError || me) return;
++    if (api.currentPlayerId()) return this.loadInit();
+     this.setData({ busy: true, error: '' });
+     try {
+-      const authRes = await this.ensureWechatSession();
+-      if(this.data.me?.privacyReady===false){wx.navigateTo({url:'/pages/privacy/index'});return;}
++      const authRes = await api.wechatLogin();
++      await this.loadInit();
++      if (!this.data.me) return;
++      if (!this.data.me.privacyReady) {
++        wx.navigateTo({ url: '/pages/privacy/index' });
++        return;
++      }
+       if (!authRes.needsProfile) {
+         wx.showToast({ title: '微信登录成功', icon: 'none' });
+         wx.switchTab({ url: '/pages/events/index' });
+@@ -130,7 +139,13 @@
+     }
+   },
+ 
++  canEditProfile() {
++    const { busy, me } = this.data;
++    return !busy && me?.privacyReady && me.id === api.currentPlayerId();
++  },
++
+   async onGetPhoneNumber(e) {
++    if (!this.canEditProfile()) return;
+     const code = e && e.detail && e.detail.code;
+     if (!code) {
+       wx.showToast({ title: '请直接输入 11 位手机号', icon: 'none' });
+@@ -138,7 +153,6 @@
+     }
+     this.setData({ busy: true, error: '' });
+     try {
+-      if (!this.data.me) await this.ensureWechatSession();
+       const res = await api('auth/wechat-phone', { code });
+       if (res && res.phone) {
+         this.setData({ phone: res.phone });
+@@ -152,7 +166,7 @@
+   },
+ 
+   async submitProfile() {
+-    if (this.data.busy) return;
++    if (!this.canEditProfile()) return;
+     const nickname = this.data.nickname.trim();
+     const realName = this.data.real_name.trim();
+     const phone = this.data.phone.trim();
+@@ -163,9 +177,6 @@
+ 
+     this.setData({ busy: true, error: '' });
+     try {
+-      if (!this.data.me) {
+-        await this.ensureWechatSession();
+-      }
+       const entry = {
+         nickname: nickname || undefined,
+         real_name: realName,
+--- a/wechat/pages/auth/index.json
++++ b/wechat/pages/auth/index.json
+@@ -1,4 +1,4 @@
+ {
+-  "navigationBarTitleText": "登录球台",
++  "navigationBarTitleText": "球台 · 参赛资料",
+   "enablePullDownRefresh": false
+ }
+--- a/wechat/pages/auth/index.wxml
++++ b/wechat/pages/auth/index.wxml
+@@ -5,14 +5,21 @@
+       <view class="brand-ball"></view>
+     </view>
+     <view class="brand-title">球台</view>
+-    <view class="sub-text">登录前请阅读政策与协议。14至17周岁需监护人确认。</view>
++    <view wx:if="{{loading}}" class="sub-text">正在核对登录状态…</view>
++    <block wx:elif="{{loadError}}">
++      <view class="error">{{loadError}}</view>
++      <button class="plain full-btn" bindtap="retryLoad">重新加载</button>
++    </block>
++    <view wx:elif="{{me}}" class="authed-strip">微信已登录 · {{me.nickname}}（{{reviewStatusText}}）</view>
++    <view wx:else class="sub-text">登录前请阅读政策与协议。14至17周岁需监护人确认。</view>
+     <navigator class="recover-account" url="/pages/privacy/index">隐私中心与服务协议 ›</navigator>
+-    <button class="wx-btn full-btn" disabled="{{busy}}" bindtap="handleWechatLogin">{{me ? '已授权微信登录' : '微信一键登录'}}</button>
+-    <navigator wx:if="{{!me || me.review_status==='incomplete'}}" url="/pages/identity/index" class="recover-account">以前在电脑端注册过？找回原账号{{!me ? "（需微信登录）" : ""}} ›</navigator>
+-    <view wx:if="{{me}}" class="authed-strip">已登录账号：{{me.nickname}}（{{reviewStatusText}}）</view>
++    <block wx:if="{{!loading && !loadError}}">
++      <button wx:if="{{!me}}" class="wx-btn full-btn" disabled="{{busy}}" bindtap="handleWechatLogin">微信一键登录</button>
++      <navigator wx:if="{{!me || me.review_status==='incomplete'}}" url="/pages/identity/index" class="recover-account">以前在电脑端注册过？找回原账号{{!me ? "（需微信登录）" : ""}} ›</navigator>
++    </block>
+   </view>
+ 
+-  <view wx:if="{{error}}" class="error">{{error}}</view>
++  <view wx:if="{{error && !me}}" class="error">{{error}}</view>
+ 
+   <navigator wx:if="{{me && !me.privacyReady}}" class="card" url="/pages/privacy/index">前往隐私中心完成协议或监护确认 ›</navigator>
+   <view wx:elif="{{me && me.review_status === 'approved'}}" class="card approved-card">
+@@ -34,6 +41,7 @@
+     <view class="field">
+       <view class="field-label">球场昵称（公开需单独授权，可留空）</view>
+       <input class="control" maxlength="30" placeholder="新用户留空使用系统昵称" placeholder-class="control-placeholder" value="{{nickname}}" data-key="nickname" bindinput="onInput"/>
++      <view wx:if="{{me.review_status === 'incomplete'}}" class="sub-text">自填昵称可能需要人工审核。留空也能完成登记。</view>
+     </view>
+ 
+     <view class="field">
+@@ -86,6 +94,7 @@
+       <view class="sub-text">不入会也可报公开单打。{{club_id ? '首次实际代表俱乐部参加团体赛后，换主战须满 90 天。' : ''}}</view>
+     </view>
+ 
++    <view wx:if="{{error}}" class="error">{{error}}</view>
+     <button class="full-btn" disabled="{{busy}}" bindtap="submitProfile">{{me && me.review_status === 'rejected' ? '重新提交复核' : '保存参赛资料'}}</button>
+   </view>
+ </view>
+--- a/wechat/pages/identity/index.js
++++ b/wechat/pages/identity/index.js
+@@ -17,21 +17,26 @@
+   }));
+ }
+ Page({
+-  data:{largeFont:false,loading:true,ready:false,busy:false,error:'',linked:false,number:'',eligible:false},
++  data:{largeFont:false,loading:true,ready:false,busy:false,error:'',linked:false,number:'',eligible:false,showLogin:false},
+   onShow(){theme.apply(this);if(!this.data.ready)this.load();},
+   onHide(){if(!this.data.busy)this.setData({ready:false,eligible:false});},
+-  login(){return this.load(true);},
++  login(){
++    if(this.data.loading||!this.data.showLogin)return;
++    return this.load(true);
++  },
++  retry(){if(!this.data.loading)return this.load();},
+   async load(login=false){
+-    this.setData({loading:true,error:''});
++    this.setData({loading:true,showLogin:false,error:''});
+     try{
+       let me=await api('me');
+-      if(!me && !login){this.setData({ready:false,eligible:false});return;}
++      if(!me && api.currentPlayerId())throw Error('请重新加载账号状态');
++      if(!me && !login){this.setData({ready:false,eligible:false,showLogin:true});return;}
+       if(!me){await api.wechatLogin();me=await api('me');}
+       if(!me)throw new Error('请先完成微信登录');
+       if(me.privacyReady===false)throw Error('请先在隐私中心完成协议或监护确认');
+       this.setData({eligible:me.review_status==='incomplete',number:me.number,ready:true});
+     }catch(e){
+-      this.setData({error:e.message});
++      this.setData({error:e.message,showLogin:login&&!api.currentPlayerId()});
+     }finally{this.setData({loading:false});}
+   },
+   async submit(e){
+--- a/wechat/pages/identity/index.wxml
++++ b/wechat/pages/identity/index.wxml
+@@ -1,7 +1,7 @@
+ <view class="shell {{largeFont?'large-font':''}}">
+   <view class="card top">
+     <view class="heading">用微信找回电脑端账号</view>
+-    <view class="intro">继续使用原球员编号、积分、战绩和管理权限。</view>
++    <view class="intro">仅可关联本服务内的电脑账号，不会导入其他小程序的账号、战绩或权限。</view>
+   </view>
+   <view wx:if="{{error}}" class="error">{{error}}</view>
+   <view wx:if="{{loading}}" class="empty">正在核实当前微信账号…</view>
+@@ -11,9 +11,10 @@
+     <button bindtap="enter" disabled="{{busy}}">重新微信登录</button>
+   </view>
+   <view wx:elif="{{!ready}}" class="card">
+-    <view>请先用本人的微信登录，再核验原账号。</view>
++    <view wx:if="{{showLogin}}">请先用本人的微信登录，再核验原账号。</view>
+     <navigator class="sub-text note" url="/pages/privacy/index">隐私中心与服务协议 ›</navigator>
+-    <button bindtap="login">微信登录后继续</button>
++    <button wx:if="{{showLogin}}" bindtap="login">微信登录后继续</button>
++    <button wx:else class="plain" bindtap="retry">重新加载</button>
+   </view>
+   <view wx:elif="{{eligible}}" class="card">
+     <view class="heading">核验原账号</view>
+--- a/wechat/pages/privacy/index.js
++++ b/wechat/pages/privacy/index.js
+@@ -20,16 +20,17 @@
+ }
+ Page({
+   data:{largeFont:false,canOpenGuide:typeof wx.openPrivacyContract==='function',state:null,error:'',busy:false,
+-    code:'',number:'',challenge:'',tab:'policy'},
++    code:'',number:'',challenge:'',tab:'policy',showLogin:false},
+   onShow(){theme.apply(this);return this.refresh();},
+-  onHide(){this.serial=(this.serial||0)+1;this.setData({state:null,code:'',challenge:'',number:'',busy:false,error:''});},
++  onHide(){this.serial=(this.serial||0)+1;this.setData({state:null,showLogin:false,code:'',challenge:'',number:'',busy:false,error:''});},
+   onUnload(){this.serial=(this.serial||0)+1;},
+   select(e){this.setData({tab:e.currentTarget.dataset.tab});},
+   field(e){this.setData({[e.currentTarget.dataset.key]:e.detail.value.trim()});},
+   async refresh(){
++    if(this.data.busy)return;
+     const rev=this.serial=(this.serial||0)+1;
+     const owner=api?.currentPlayerId?.();
+-    this.setData({state:null,error:'',code:''});
++    this.setData({state:null,showLogin:!owner,error:'',code:''});
+     if(!owner)return;
+     try{
+       const state=await api('privacy');
+@@ -43,6 +44,9 @@
+   async act(e){
+     if(this.data.busy)return;
+     const {action,id,decision,child}=e.currentTarget.dataset;
++    if(action==='login'||action==='rights'){
++      if(!this.data.showLogin||api.currentPlayerId())return this.refresh();
++    }else if(!this.data.state || (action==='accept' && this.data.state.accepted))return;
+     const rev=this.serial;
+     this.setData({busy:true,error:''});
+     let code='';
+--- a/wechat/pages/privacy/index.wxml
++++ b/wechat/pages/privacy/index.wxml
+@@ -14,7 +14,7 @@
+       <view>本版自启用时生效。无需登录即可浏览公开赛事、俱乐部和榜单。使用账号服务前，请阅读收集清单和服务协议。拒绝不影响游客浏览。</view>
+       <view>微信提供身份和可选取号服务。云网关可能附带微信标识，游客浏览不建球员账号。微信云托管处理和存储业务数据。提交昵称、队名、赛事和组织资料时，可将公开文案与微信身份标识交由微信内容安全接口检查。头像、公开封面和待核实文案由平台人工审核。请勿填写他人隐私。</view>
+       <view>公开赛事名单、对阵和正式赛比分。未单独授权、已撤回或未满18周岁的球员使用本场匿名编号。同一赛事内编号一致，不同赛事编号不同。往期赛事及他人战绩中的对手也按此显示，隐藏固定 QT 编号、昵称和头像。团体赛仍展示队名和参赛馆，熟悉赛况的人可能据此辨认球员。</view>
+-      <view>仅成年人单独同意后，才公开个人卡片、昵称、头像、QT 编号、个人主战馆、正式战绩与排名。已在 2.0.2 或 2.0.3 作出的公开选择和监护确认继续有效。撤回后，重新查看赛事会显示本场匿名编号，正式赛比分保留。已被他人保存的副本无法远程收回。</view>
++      <view>仅成年人单独同意后，才公开个人卡片、昵称、头像、QT 编号、个人主战馆、正式战绩与排名。本小程序单独记录授权和监护确认，不沿用其他小程序的选择。撤回后，重新查看赛事会显示本场匿名编号，正式赛比分保留。已被他人保存的副本无法远程收回。</view>
+       <view>仅向满14周岁的用户开放账号。14至17周岁须经监护人独立确认后才能登记和参赛，不公开个人卡片或排名。年龄与监护关系按声明记录，有误请联系平台。发现未满14周岁资料请通知我们核实删除。</view>
+       <view>账号资料保存至删除、注销或不再需要时。人工审核样本作出决定后清除，未处理样本七天到期并定期清理。编号、赛果、授权及操作记录仅在维护排名、处理争议或履行法定义务所需期间保存，期满删除或匿名化。备份按轮换周期清理。</view>
+       <view>「我的」可查改昵称、头像和地区，登记资料可申请更正。可在下方管理授权、删除资料和注销。查阅、复制、更正、投诉、监护变更或无法登录，请发邮件提供球员编号与诉求，核验后处理。请勿发送密码、验证码或证件照片。处理目的、方式或种类变更时将重新告知并按需征得同意。</view>
+@@ -42,12 +42,12 @@
+     <view class="heading">授权与账号管理 {{state.number}}</view>
+     <view wx:if="{{state.accepted}}" class="sub-text">已同意 {{state.acceptedVersion}} 隐私政策与服务协议 · {{state.age==='teen'?'14 至 17 周岁':'已满 18 周岁'}}</view>
+     <view wx:if="{{error}}" class="error">{{error}}</view>
+-    <button class="plain" bindtap="refresh">刷新状态</button>
+-    <block wx:if="{{!state}}">
++    <button class="plain" disabled="{{busy}}" bindtap="refresh">刷新状态</button>
++    <block wx:if="{{showLogin}}">
+       <button bindtap="act" data-action="login">微信登录</button>
+       <button class="plain" bindtap="act" data-action="rights">仅核验已有微信账号，管理原资料</button>
+     </block>
+-    <block wx:else>
++    <block wx:elif="{{state}}">
+       <button wx:if="{{!state.accepted}}" bindtap="act" data-action="accept">选择年龄并确认政策与协议</button>
+       <block wx:elif="{{state.age==='teen'}}">
+         <view>{{state.ready?'监护人已确认，可继续登记和参赛。':'请将本人编号和确认码私下交给监护人，由其登录隐私中心确认后刷新。'}}</view>
+--- a/wechat/pages/profile/index.js
++++ b/wechat/pages/profile/index.js
+@@ -53,7 +53,9 @@
+   },
+ 
+   async wechatLogin() {
+-    if (this.data.busy) return;
++    const { busy, loading, loadError, me } = this.data;
++    if (busy || loading || loadError || me) return;
++    if (api.currentPlayerId()) return this.refresh();
+     this.setData({ busy: true });
+     try {
+       const res = await api.wechatLogin();
+--- a/wechat/pages/profile/index.wxml
++++ b/wechat/pages/profile/index.wxml
+@@ -28,7 +28,7 @@
+       <view class="error">{{loadError}}</view>
+       <button class="plain" bindtap="refresh">重新加载</button>
+     </view>
+-    <view wx:elif="{{loading && !loaded}}" class="empty">正在加载个人战绩…</view>
++    <view wx:elif="{{loading && (!loaded || !me)}}" class="empty">正在加载个人战绩…</view>
+ 
+     <block wx:elif="{{loaded}}">
+       <view wx:if="{{!me}}" class="card guest-card">
+--- a/wechat/pages/events/index.wxml
++++ b/wechat/pages/events/index.wxml
+@@ -219,16 +219,16 @@
+   </view>
+ 
+   <block wx:else>
+-    <view wx:if="{{featured}}" class="card ev-hero" data-id="{{featured.id}}" bindtap="focusGame">
++    <view wx:if="{{loaded && !loadError && featured}}" class="card ev-hero" data-id="{{featured.id}}" bindtap="focusGame">
+       <view class="ev-kicker">我的比赛　›</view>
+       <view class="ev-title">{{featured.title}}</view>
+       <view>{{featured.info}}</view>
+     </view>
+-    <view wx:if="{{managedEventId}}" class="card status-card" data-id="{{managedEventId}}" bindtap="focusGame">
++    <view wx:if="{{loaded && !loadError && managedEventId}}" class="card status-card" data-id="{{managedEventId}}" bindtap="focusGame">
+       <view class="status-main"><text class="heading">赛事管理</text><text class="sub-text">{{managedTitle}}</text></view>
+       <text class="status-link">{{managerCount ? managerCount + ' 场待处理' : '查看赛事'}} ›</text>
+     </view>
+-    <view wx:if="{{!featured && !managedEventId}}" class="card status-card">
++    <view wx:if="{{loaded && !loadError && (me || !loading) && !featured && !managedEventId}}" class="card status-card">
+       <block wx:if="{{me}}">
+         <view class="status-main">
+           <view class="sub-text">{{seasonName}}</view>
+@@ -263,7 +263,7 @@
+       </view>
+     </navigator>
+ 
+-    <button wx:if="{{me && me.canPublish}}" class="plain publish-btn" data-action="publish" bindtap="act">+ 发布新比赛</button>
++    <button wx:if="{{loaded && !loadError && me && me.canPublish}}" disabled="{{loading}}" class="plain publish-btn" data-action="publish" bindtap="act">+ 发布新比赛</button>
+ 
+     <input class="control ev-search" type="text" placeholder="搜索赛事、城市、主办方或场地" placeholder-class="control-placeholder" value="{{search}}" bindinput="searchEvents" confirm-type="search"/>
+     <view class="filters">
+--- a/wechat/pages/draw/index.js
++++ b/wechat/pages/draw/index.js
+@@ -192,10 +192,10 @@
+       a:score[0],b:score[1],pending:!!m.reported,playerId,reason:'',partial:''}});
+   },
+   judgeInput(e){this.setData({['judge.'+e.currentTarget.dataset.key]:e.detail.value});},
+-  cancelJudge(){this.setData({judge:null});},
++  cancelJudge(){this.setData({judge:null,error:''});},
+   submitJudge() {
+     const j=this.data.judge;
+-    const payload={table:j.table,playerId:j.playerId,matchId:j.match};
++    const payload={table:j.table,playerId:j.playerId,matchId:j.matchId};
+     if(j.tie) {
+       if (j.a===''||j.b==='') return wx.showToast({title:'请填写双方比分',icon:'none'});
+       payload.score=[Number(j.a),Number(j.b)];

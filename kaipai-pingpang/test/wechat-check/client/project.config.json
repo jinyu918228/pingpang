@@ -1,0 +1,12 @@
+{
+  "appid": "wxbeb5aa45e6b25ae6",
+  "projectname": "qt-ugc-check",
+  "compileType": "miniprogram",
+  "miniprogramRoot": "./",
+  "setting": {
+    "urlCheck": true,
+    "es6": true,
+    "minified": true,
+    "uploadWithSourceMap": false
+  }
+}

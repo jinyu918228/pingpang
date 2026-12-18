@@ -1,0 +1,10 @@
+.rule-head {
+  padding-bottom: 12rpx;
+  border-bottom: 1px solid var(--line);
+}
+.guide-line {
+  margin-top: 14rpx;
+  color: var(--text-sub);
+  font-size: var(--fs-base);
+  line-height: 1.6;
+}

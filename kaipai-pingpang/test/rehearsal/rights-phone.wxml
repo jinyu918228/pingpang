@@ -1,0 +1,17 @@
+<view class="page">
+  <view class="line"><text class="tag">本机演练 · 虚拟账号</text><text class="count">{{rows.length}} / 6</text></view>
+  <view class="title">{{done?'三项流程验证通过':next}}</view>
+  <view class="meter"><view style="width:{{rows.length*100/6}}%"></view></view>
+  <view class="subtitle">青少年 QT-91000001　·　成人 QT-91000002</view>
+  <view wx:if="{{!done}}" class="intro">仅模拟监护关系、协议撤回和注销。所有选择只在本页有效，不会改变真实账号。</view>
+  <view wx:if="{{error}}" class="warning">{{error}}。请从头重试。</view>
+  <view wx:if="{{!done}}" class="hint">本步请选择「{{button}}」</view>
+  <button wx:if="{{waiting}}" bindtap="run">{{rows.length?'继续本机演练':error?'重新演练':'开始本机演练'}}</button>
+  <view class="list">
+    <view wx:for="{{rows}}" wx:key="label" class="item">
+      <view class="line"><text>{{index+1}}　{{item.label}}</text><text class="ok">✓ {{item.button}}</text></view>
+      <view class="result">{{item.result}}</view>
+    </view>
+  </view>
+  <view wx:if="{{done}}" class="end">6 次弹窗均已核对 · 未连接业务服务</view>
+</view>

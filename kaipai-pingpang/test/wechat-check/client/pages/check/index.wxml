@@ -1,0 +1,34 @@
+<view class="page">
+  <view class="heading">
+    <view>
+      <view class="eyebrow">独立测试环境</view>
+      <view class="title">微信内容安全检测</view>
+    </view>
+    <button class="refresh" bindtap="refresh" loading="{{busy === 'refresh'}}" disabled="{{!!busy}}">刷新状态</button>
+  </view>
+  <view class="intro">仅检测合成样例，不发布、不写入业务库。需复核、证据不足或回执冲突时不计入通过。</view>
+  <view wx:if="{{error}}" class="notice warning">{{error}}</view>
+  <view wx:elif="{{!ready}}" class="notice">正在读取检测状态…</view>
+  <block wx:else>
+    <view wx:if="{{!imageEnabled}}" class="notice">等待开通图片回调。开通后请刷新状态。</view>
+    <view wx:for="{{sections}}" wx:key="group" wx:for-item="section" class="card">
+      <view class="card-title">{{section.label}}检测</view>
+      <view class="hint" wx:if="{{section.group === 'fields'}}">与完整文案使用相同样例，另传昵称或赛事标题字段。</view>
+      <button class="send" bindtap="run" data-group="{{section.group}}"
+        loading="{{busy === section.group}}"
+        disabled="{{!!busy || section.waiting || (section.group === 'image' && !imageEnabled)}}">
+        {{section.group === 'image' && !imageEnabled ? '等待开通图片回调' : '检测' + section.label + '样例'}}
+      </button>
+      <view class="hint" wx:if="{{section.waiting}}">检测请求已发送，请稍后刷新状态。</view>
+      <view wx:for="{{section.rows}}" wx:key="id" wx:for-item="row" class="row">
+        <view class="name"><text class="kind">{{row.kind}}</text>{{row.name}}</view>
+        <view class="result">
+          <text>预期{{row.expected}}</text>
+          <text>微信结果 · {{row.verdict}}</text>
+          <text wx:if="{{row.evidence}}" class="attention">{{row.evidence}}</text>
+          <text wx:if="{{row.comparison}}" class="{{row.tone}}">{{row.comparison}}</text>
+        </view>
+      </view>
+    </view>
+  </block>
+</view>

@@ -1,0 +1,308 @@
+diff --git a/cloudrun/features/community.js b/cloudrun/features/community.js
+--- a/cloudrun/features/community.js
++++ b/cloudrun/features/community.js
+@@ -1,11 +1,6 @@
+ import {numberOf,playerNo} from './official.js';
+ import {publicName,playerCity} from './public.js';
+ import {caseText,evidenceExpired,noticeDetail} from './retention.js';
+-const img=(v,fail)=>{
+-  if(typeof v==='string' && v.length<=84000 && /^data:image\/(?:jpeg;base64,\/9j\/|png;base64,iVBORw0KGgo)[A-Za-z0-9+/]{8,}={0,2}$/.test(v))return v;
+-  if(!/^cloud:\/\/[\w./-]{5,380}$/.test(v)) fail(400,'请上传图片');
+-  return v;
+-};
+ const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
+ 
+ // Use the player's stable number for the final action. Search results contain
+@@ -212,7 +207,7 @@
+       return {ok:true};
+     }
+     if(action==='avatar'){
+-      await db.execute('UPDATE player_details SET avatar_url=? WHERE player_id=?',[img(data.url,fail),me.id]);return {ok:true};
++      await db.execute('UPDATE player_details SET avatar_url=? WHERE player_id=?',[ctx.publicImage,me.id]);return {ok:true};
+     }
+     const id=integer(data.club_id);
+     const club=await row(db,'SELECT * FROM clubs WHERE id=? FOR UPDATE',[id]);
+@@ -261,7 +256,7 @@
+     } else if(action==='edit') {
+       if(club.org_type==='venue'&&!data.table_count)fail(400,'实体球馆请填写实际可用球台数');
+       await db.execute('UPDATE clubs SET table_count=? WHERE id=?',[data.table_count===0?0:integer(data.table_count),id]);
+-      await db.execute('UPDATE club_details SET intro=?,cover=COALESCE(?,cover) WHERE club_id=?',[clean(data.intro,'简介',240),data.cover?img(data.cover,fail):null,id]);
++      await db.execute('UPDATE club_details SET intro=?,cover=COALESCE(?,cover) WHERE club_id=?',[clean(data.intro,'简介',240),ctx.publicImage??null,id]);
+     } else if(action==='certify') {
+       if(await row(db,'SELECT 1 FROM club_closures WHERE club_id=?',[id])) fail(409,'组织已停业');
+       const files=data.files;
+diff --git a/cloudrun/features/event.js b/cloudrun/features/event.js
+--- a/cloudrun/features/event.js
++++ b/cloudrun/features/event.js
+@@ -279,8 +279,7 @@
+       return {ok:true};
+     }
+     if (op==='poster') {
+-      const p=data.poster || null;
+-      if (p && (typeof p!=='string' || p.length>30000 || !/^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(p))) fail(400,'请选择较小的 JPG 封面');
++      const p=ctx.publicImage;
+       await db.execute(`INSERT INTO event_details(event_id,original_start,poster) VALUES(?,?,?)
+         ON DUPLICATE KEY UPDATE poster=?`,[id,e.starts_at,p,p]);
+       await log({removed:!p});
+diff --git a/cloudrun/features/moderation.js b/cloudrun/features/moderation.js
+--- a/cloudrun/features/moderation.js
++++ b/cloudrun/features/moderation.js
+@@ -1,3 +1,6 @@
++import {mobileNumber} from './public.js';
++import {validatePublicImage} from './public-image.js';
++
+ // Never forward registration, guardian, identity or private evidence fields.
+ export async function inspectText(content,openid,scene,config=process.env,send=fetch){
+   const {WECHAT_APPID:appid,WECHAT_SECRET:secret}=config;
+@@ -28,20 +31,28 @@
+   '/api/event/#/change':['venue','city','reason'],'/api/event/#/cancel':['reason'],
+   '/api/team/#/create':['name']
+ };
++// Recheck both new submissions and pending samples created under older rules.
++export function checkSample(path,sample,fail) {
++  if (!sample || typeof sample.text!=='string') fail(400,'审核内容不完整，请拒绝后重新提交');
++  if (mobileNumber.test(sample.text)) fail(400,'请勿在公开内容中填写个人手机号');
++  const poster=path.endsWith('/poster');
++  if (sample.image!=null || poster || path==='/api/community/avatar')
++    validatePublicImage(sample.image,poster,fail);
++}
++
+ export async function moderate({me,path,pool,row,digest,fail},data){
+   const route=path.replace(/\/\d+\//,'/#/');
+   const keys=fields[route];
+   if(!keys)return;
+   const image=({'/api/community/avatar':data.url,'/api/community/edit':data.cover,'/api/event/#/poster':data.poster})[route];
+-  if(image && (typeof image!=='string'||image.length>84000||!/^data:image\/(?:jpeg;base64,\/9j\/|png;base64,iVBORw0KGgo)[A-Za-z0-9+/]{8,}={0,2}$/.test(image)))
+-    fail(400,'请上传图片，使用本机 JPG 或 PNG 文件');
++  if(route==='/api/event/#/poster' && image===null)return null; // Explicit removal.
+   const text=keys.map(key=>typeof data[key]==='string'?data[key].trim():'');
+-  if(!text.some(Boolean)&&!image)return;
++  if(!text.some(Boolean)&&image==null&&keys.length)return;
+   if(text.join('').length>1600||path.length>120)fail(400,'内容过长');
+   if(text[0]&&keys[0]==='nickname'&&[me.phone,me.real_name,typeof data.phone==='string'&&data.phone.trim(),typeof data.real_name==='string'&&data.real_name.trim()].includes(text[0]))
+     fail(400,'请使用与登记姓名和手机不同的昵称');
+-  if(text.some(value=>/1[3-9]\d{9}/.test(value)))fail(400,'请勿在公开内容中填写个人手机号');
+-  const sample=JSON.stringify({text:text.filter(Boolean).join(' · '),image:image||null});
++  const sample={text:text.filter(Boolean).join(' · '),image:image??null};
++  checkSample(path,sample,fail);
+   const hash=digest(JSON.stringify([path,text,image||null]));
+   const args=[me.id,hash];
+   const past=await row(pool,'SELECT decision FROM content_checks WHERE player_id=? AND fingerprint=? AND created_at>NOW()-INTERVAL 7 DAY',args);
+@@ -54,9 +65,10 @@
+       await pool.execute('DELETE FROM content_checks WHERE player_id=? AND created_at<=NOW()-INTERVAL 7 DAY',[me.id]);
+       const {n}=await row(pool,"SELECT COUNT(*) n FROM content_checks WHERE player_id=? AND decision='pending'",[me.id]);
+       if(n>=10)fail(429,'待审内容较多，请等待平台处理');
+-      await pool.execute('INSERT IGNORE INTO content_checks(player_id,fingerprint,scope,sample) VALUES(?,?,?,?)',[...args,path,sample]);
++      await pool.execute('INSERT IGNORE INTO content_checks(player_id,fingerprint,scope,sample) VALUES(?,?,?,?)',[...args,path,JSON.stringify(sample)]);
+     }
+   }
+   if(decision==='deny')fail(400,'内容未通过安全检查，请修改后提交');
+   if(decision!=='allow')fail(423,'内容已送人工审核，尚未保存。请在「我的 → 隐私中心」查看，通过后重新提交相同内容。');
++  return sample.image;
+ }
+diff --git a/cloudrun/features/privacy.js b/cloudrun/features/privacy.js
+--- a/cloudrun/features/privacy.js
++++ b/cloudrun/features/privacy.js
+@@ -1,3 +1,4 @@
++import {checkSample} from './moderation.js';
+ import {randomBytes} from 'node:crypto';
+ import {numberOf,policy,acceptedPolicy,validPolicySql} from './public.js';
+ 
+@@ -114,6 +115,14 @@
+     if(action==='review'){
+       if(!active(p)||p.age_band!=='adult'||!isPlatformAdmin(user)||user.review_status!=='approved')fail(403,'仅平台审核人员可操作');
+       if(!['allow','deny'].includes(data.decision))fail(400,'请选择审核结果');
++      if(data.decision==='allow'){
++        const entry=await row(db,`SELECT scope,sample FROM content_checks
++          WHERE id=? AND player_id<>? AND decision='pending' AND created_at>NOW()-INTERVAL 7 DAY FOR UPDATE`,[integer(data.id),id]);
++        if(!entry)fail(409,'待审内容已变化或不能自审');
++        let sample;
++        try { sample=JSON.parse(entry.sample); } catch { fail(400,'审核内容不完整，请拒绝后重新提交'); }
++        checkSample(entry.scope,sample,fail);
++      }
+       const [r]=await db.execute(`UPDATE content_checks SET decision=?,reviewer=?,sample=NULL
+         WHERE id=? AND player_id<>? AND decision='pending' AND created_at>NOW()-INTERVAL 7 DAY`,[data.decision,id,integer(data.id),id]);
+       if(!r.affectedRows)fail(409,'待审内容已变化或不能自审');
+diff --git a/cloudrun/features/public.js b/cloudrun/features/public.js
+--- a/cloudrun/features/public.js
++++ b/cloudrun/features/public.js
+@@ -15,6 +15,16 @@
+   const ref=`IF(${column} LIKE 'data:image/%',CONCAT('photo/${kind}/',${id},'/',LEFT(SHA2(${column},256),16)),${column})`;
+   return kind==='avatar'?`IF(${visible(id)},${ref},NULL)`:ref;
+ };
+-// Legacy imports may have used the registration name or phone as nickname.
+-export const publicName=alias=>`CASE WHEN NOT ${visible(alias+'.id')} OR TRIM(${alias}.nickname)='' OR TRIM(${alias}.nickname)=TRIM(${alias}.real_name)
+-  OR TRIM(${alias}.nickname)=TRIM(${alias}.phone) THEN CONCAT('球友',${alias}.id) ELSE ${alias}.nickname END`;
++// Use the same fixed pattern for new submissions and pre-existing public
++// names. Spaces, punctuation and invisible separators may split a number.
++// Do not join digits across ordinary words such as month and day labels.
++const gap='[^0-9０-９a-zA-Zａ-ｚＡ-Ｚ一-龥]*';
++const phonePattern='[1１]'+gap+'[3-9３-９]('+gap+'[0-9０-９]){9}';
++export const mobileNumber=new RegExp(phonePattern);
++
++// The owner may edit the original nickname. Even the owner's shareable
++// scorecard must not expose a phone number or a registration name.
++export const cardName=alias=>`CASE WHEN TRIM(${alias}.nickname)='' OR TRIM(${alias}.nickname)=TRIM(${alias}.real_name)
++  OR TRIM(${alias}.nickname)=TRIM(${alias}.phone) OR REGEXP_LIKE(${alias}.nickname,'${phonePattern}','c')
++  THEN CONCAT('球友',${alias}.id) ELSE ${alias}.nickname END`;
++export const publicName=alias=>`IF(${visible(alias+'.id')},${cardName(alias)},CONCAT('球友',${alias}.id))`;
+diff --git a/cloudrun/package-lock.json b/cloudrun/package-lock.json
+--- a/cloudrun/package-lock.json
++++ b/cloudrun/package-lock.json
+@@ -8,7 +8,9 @@
+       "name": "pingpang-club",
+       "version": "2.0.4",
+       "dependencies": {
+-        "mysql2": "3.26.1"
++        "jpeg-js": "0.4.4",
++        "mysql2": "3.26.1",
++        "pngjs": "7.0.0"
+       },
+       "engines": {
+         "node": ">=22"
+@@ -64,6 +66,12 @@
+       "integrity": "sha512-Ks/IoX00TtClbGQr4TWXemAnktAQvYB7HzcCxDGqEZU6oCmb2INHuOoKxbtR+HFkmYWBKv/dOZtGRiAjDhj92g==",
+       "license": "MIT"
+     },
++    "node_modules/jpeg-js": {
++      "version": "0.4.4",
++      "resolved": "https://registry.npmjs.org/jpeg-js/-/jpeg-js-0.4.4.tgz",
++      "integrity": "sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==",
++      "license": "BSD-3-Clause"
++    },
+     "node_modules/long": {
+       "version": "5.3.2",
+       "resolved": "https://registry.npmjs.org/long/-/long-5.3.2.tgz",
+@@ -105,6 +113,15 @@
+         "@types/node": ">= 8"
+       }
+     },
++    "node_modules/pngjs": {
++      "version": "7.0.0",
++      "resolved": "https://registry.npmjs.org/pngjs/-/pngjs-7.0.0.tgz",
++      "integrity": "sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=14.19.0"
++      }
++    },
+     "node_modules/safer-buffer": {
+       "version": "2.1.2",
+       "resolved": "https://registry.npmjs.org/safer-buffer/-/safer-buffer-2.1.2.tgz",
+diff --git a/cloudrun/package.json b/cloudrun/package.json
+--- a/cloudrun/package.json
++++ b/cloudrun/package.json
+@@ -12,6 +12,8 @@
+     "grant-admin": "node --env-file-if-exists=.env scripts/grant-admin.js"
+   },
+   "dependencies": {
+-    "mysql2": "3.26.1"
++    "jpeg-js": "0.4.4",
++    "mysql2": "3.26.1",
++    "pngjs": "7.0.0"
+   }
+ }
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -5,7 +5,7 @@
+ import {purgeExpiredEvidence} from './features/retention.js';
+ import {moderate} from './features/moderation.js';
+ import {eventAlias,eventPlayer,initializeEventIdentity,maskMatch} from './features/event-identity.js';
+-import { visible as isPublic, photoRef,acceptedPolicy,regionAllowed,playerCity } from './features/public.js';
++import { visible as isPublic, cardName, photoRef,acceptedPolicy,regionAllowed,playerCity } from './features/public.js';
+ import { awardSheet, awardCases, reviewAwards, authorizeAwards } from './features/awards.js';
+ import {teamApi,hasTeamLock,resumeTeamAfterReview,settleTeamRubber} from './features/team.js';
+ import { rollingPeak, rememberMatchClubs, hostedActivity, playerActivity, clubEventTotals } from './features/club-scores.js';
+@@ -671,7 +671,7 @@
+ 
+ async function computePlayerCard(db, playerId, viewerId=playerId, detail=false) {
+   const own=viewerId===playerId;
+-  const player=await row(db,`SELECT p.id,${isPublic('p.id')} published,${own?'p.nickname':publicName('p')} nickname,p.rating,p.rd,
++  const player=await row(db,`SELECT p.id,${isPublic('p.id')} published,${own?cardName('p'):publicName('p')} nickname,p.rating,p.rd,
+     ${rollingPeak} AS peak_rating_12m,p.rating_floor,p.club_id,c.name club_name,c.star_level club_star,d.avatar_url
+     FROM players p LEFT JOIN clubs c ON c.id=p.club_id LEFT JOIN player_details d ON d.player_id=p.id
+     WHERE p.id=?`,[playerId]);
+@@ -910,7 +910,8 @@
+   const data=method==='POST'?await body(req):{};
+   if(method==='POST'&&me&&!['/api/auth/wechat','/api/logout','/api/login','/api/register'].includes(path)){
+     if(!active(me))fail(403,'请先在「我的 → 隐私中心」确认协议及监护授权');
+-    await moderate(context,data);
++    // Writers use only the bytes checked here, including on an approved retry.
++    context.publicImage=await moderate(context,data);
+     // A remote moderation call may outlive a withdrawal or account closure.
+     const current=await row(pool,`SELECT v.policy,v.age_band,v.guardian FROM player_privacy v
+       JOIN sessions s ON s.player_id=v.player_id WHERE v.player_id=? AND s.token_hash=? AND s.expires_at>NOW(3)`,[me.id,digest(token)]);
+diff --git a/wechat/media.js b/wechat/media.js
+--- a/wechat/media.js
++++ b/wechat/media.js
+@@ -18,15 +18,26 @@
+   }
+   return files;
+ }
++// Check the compressed local file, not the dimensions of the original photo.
++async function publicImage(path,poster=false) {
++  const value=wx.getFileSystemManager().readFileSync(path,'base64');
++  const jpg=value.startsWith('/9j/');
++  if (!jpg && (poster || !value.startsWith('iVBORw0KGgo'))) return null;
++  const image='data:image/'+(jpg?'jpeg':'png')+';base64,'+value;
++  if (image.length>(poster?30000:84000)) return null;
++  try {
++    const {width,height}=await wx.getImageInfo({src:path});
++    if (width>0 && height>0 && width*height<=4000000) return image;
++  } catch { /* Retry at the next smaller size if the preview cannot be read. */ }
++  return null;
++}
+ async function upload(path) {
+   const src=path||(await choose())[0];
+   for(const compressedWidth of (path?[220,160,96]:[600,420,280])){
+     const file=await wx.compressImage({src,quality:72,compressedWidth});
+-    const value=wx.getFileSystemManager().readFileSync(file.tempFilePath,'base64');
+-    if(value.length>83950)continue;
+-    if(value.startsWith('/9j/'))return 'data:image/jpeg;base64,'+value;
+-    if(value.startsWith('iVBORw0KGgo'))return 'data:image/png;base64,'+value;
++    const image=await publicImage(file.tempFilePath);
++    if(image)return image;
+   }
+   throw Error('请选择尺寸较小的 JPG 或 PNG 图片');
+ }
+-module.exports={proof,upload};
++module.exports={proof,upload,publicImage};
+diff --git a/wechat/pages/events/index.js b/wechat/pages/events/index.js
+--- a/wechat/pages/events/index.js
++++ b/wechat/pages/events/index.js
+@@ -1,5 +1,6 @@
+ const api = require('../../api');
+ const theme = require('../../theme');
++const media = require('../../media');
+ const { eventPromotion } = require('../../config');
+ const {
+   scoreEditor, readScores, readExit, labels,
+@@ -292,12 +293,12 @@
+       if (tapIndex===0) {
+         const {tempFiles}=await wxCall(wx.chooseMedia,{count:1,mediaType:['image'],sizeType:['compressed']});
+         if (!this.current(owner)) return;
+-        const fs=wx.getFileSystemManager();
+         for (const width of [480,320,180]) {
+           const {tempFilePath}=await wxCall(wx.compressImage,{src:tempFiles[0].tempFilePath,quality:65,compressedWidth:width});
+           if (!this.current(owner)) return;
+-          const content=fs.readFileSync(tempFilePath,'base64');
+-          if (content.length<29970 && content.startsWith('/9j/')) { poster='data:image/jpeg;base64,'+content; break; }
++          poster=await media.publicImage(tempFilePath,true);
++          if (!this.current(owner)) return;
++          if (poster) break;
+         }
+         if (!poster) throw new Error('请选择更小的 JPG 海报');
+       }
+diff --git a/wechat/pages/profile/index.js b/wechat/pages/profile/index.js
+--- a/wechat/pages/profile/index.js
++++ b/wechat/pages/profile/index.js
+@@ -402,7 +402,7 @@
+ 
+       const me = {
+         ...meRaw,
+-        publicName:card.nickname||meRaw.nickname,avatarChar,joinedDate:meRaw.created_at?new Date(new Date(meRaw.created_at).getTime()+28800000).toISOString().slice(0,10):'',
++        publicName:card.nickname||'球友',avatarChar,joinedDate:meRaw.created_at?new Date(new Date(meRaw.created_at).getTime()+28800000).toISOString().slice(0,10):'',
+         days:Math.max(1,Math.floor((Date.now()-new Date(meRaw.created_at).getTime())/86400000)+1),
+         progress:meRaw.nextLevel?Math.max(0,Math.round(100*(1-meRaw.pointsToNext/(meRaw.rating<1000?600:300)))):100,
+         rankHint:!meRaw.published?'个人排名未公开':card.inactive?'再打一场正式赛恢复上榜':played<5?'再打 '+(5-played)+' 场正式赛上榜':'已满足上榜条件',

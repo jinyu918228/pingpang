@@ -1,0 +1,4 @@
+<view class="frame">
+  <image wx:if="{{file}}" class="photo" mode="aspectFill" src="{{file}}"/>
+  <text wx:else>{{fallback}}</text>
+</view>

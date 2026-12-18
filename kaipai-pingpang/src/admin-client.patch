@@ -1,0 +1,490 @@
+diff --git a/wechat/pages/profile/index.js b/wechat/pages/profile/index.js
+--- a/wechat/pages/profile/index.js
++++ b/wechat/pages/profile/index.js
+@@ -97,6 +97,7 @@
+   },
+ 
+   clearAccount() {
++    this.pageOwner=this.contactLookup=null;
+     this.avatarRequest=null;
+     this.tasks=[];this.filtered=[];this.corrections=[];
+     clearTimeout(this.searchTimer);
+@@ -220,14 +221,17 @@
+   },
+ 
+   onHide() { this.contactLookup = null; },
++  canReviewPlayers(){
++    return !this.data.loading && !this.data.loadError && this.data.me?.isPlatformAdmin && this.pageOwner?.();
++  },
+   async checkContact(e) {
+     const {me, section, inbox} = this.data;
+-    if (!me?.isPlatformAdmin || section !== 'review' || this.contactLookup) return;
++    if (!this.canReviewPlayers() || section !== 'review' || this.contactLookup) return;
+     const item = inbox.find(r => r.id === Number(e.currentTarget.dataset.id));
+     if (!item?.canReview || item.kind !== 'create' || item.status !== 'pending' || item.canContact !== true) return;
+     const lookup = this.contactLookup = {};
+     const revision = this.revision;
+-    const active = () => this.contactLookup === lookup && revision === this.revision && this.data.section === 'review' && this.data.me?.id === me.id;
++    const active = () => this.canReviewPlayers() && this.contactLookup === lookup && revision === this.revision && this.data.section === 'review' && this.data.me?.id === me.id;
+     try {
+       const {real_name, phone} = await api('club-requests/'+item.id+'/contact', {});
+       if (active()) wx.showModal({title:'核实申请人',content:item.title+'\n'+real_name+' · '+phone+'\n仅供本次入驻审核，请勿转发。',showCancel:false});
+@@ -241,7 +245,8 @@
+   decideRequest(e) {
+     const { id, action } = e.currentTarget.dataset;
+     const item = this.data.requests.find(r => r.id === Number(id));
+-    if (!item) return;
++    if (!item || (action==='cancel' ? !item.mine : !item.canReview)) return;
++    if (action!=='cancel' && item.kind==='create' && !this.canReviewPlayers()) return;
+     this.openTask({
+       title: { approve: '确认通过', reject: '退回申请', cancel: '撤回申请' }[action],
+       path: 'club-requests/' + id + '/' + action,
+@@ -262,6 +267,7 @@
+   },
+ 
+   openFlagEditor() {
++    if(!this.canReviewPlayers())return;
+     this.openTask({
+       title:'查询球员',path:'reviews/search',candidates:[],
+       summary:['仅显示已登记、可发起复核的球员。遇到同名请核对完整 QT 编号。'],
+@@ -270,7 +276,7 @@
+   },
+ 
+   chooseReviewPlayer(e) {
+-    if(this.data.busy)return;
++    if(this.data.busy || !this.canReviewPlayers() || !this.data.editor?.candidates)return;
+     const player=this.data.editor.candidates[e.currentTarget.dataset.index];
+     this.openTask({
+       title:'确认发起复核',path:'reviews/flag',number:player.number,
+@@ -282,6 +288,7 @@
+   },
+ 
+   openReviewEditor(e) {
++    if(!this.canReviewPlayers())return;
+     const { id, action } = e.currentTarget.dataset;
+     const app = this.data.reviews.find(r => String(r.id) === String(id));
+     if (!app) return;
+@@ -317,8 +324,10 @@
+   },
+ 
+   async submitEditor() {
+-    if (this.data.busy || !this.data.editor) return;
++    if (this.data.busy || this.data.loading || this.data.loadError || !this.data.editor) return;
++    if(this.pageOwner && !this.pageOwner())return this.clearAccount();
+     const { path, fields } = this.data.editor;
++    if(path.startsWith('reviews/')&&!this.canReviewPlayers())return;
+     const data = {};
+     for (const f of fields) {
+       const val = String(f.value === undefined || f.value === null ? '' : f.value).trim();
+@@ -382,6 +391,7 @@
+   async refresh() {
+     clearTimeout(this.searchTimer);
+     const revision = (this.revision = (this.revision || 0) + 1);
++    if(this.pageOwner && !this.pageOwner())this.clearAccount();
+     this.setData({ loading: true, loadError: '' });
+     try {
+       const meRaw = await api('me');
+@@ -390,7 +400,11 @@
+         this.clearAccount();
+         return;
+       }
+-      if(this.data.me && this.data.me.id!==meRaw.id)this.clearAccount();
++      if(this.data.me && (this.data.me.id!==meRaw.id || (this.data.me.isPlatformAdmin && !meRaw.isPlatformAdmin))){
++        this.clearAccount();
++        this.setData({loading:true});
++      }
++      const owner=api.accountGuard(meRaw.id);
+ 
+       const [cardRes, matchesRes, reviewsRes, requestsRes, clubsRes] = await Promise.allSettled([
+         meRaw.cardSummary || api('me/card'),
+@@ -400,6 +414,8 @@
+         meRaw.isPlatformAdmin || (meRaw.managedClubIds || []).length ? api('clubs?view=management') : Promise.resolve([]),
+       ]);
+       if (revision !== this.revision) return;
++      if(!owner())return this.clearAccount();
++      this.pageOwner=owner;
+ 
+       if(cardRes.status==='rejected'||!cardRes.value) throw Error('战绩未加载成功，请刷新后再查看或分享');
+       const card=cardRes.value;
+@@ -456,7 +472,10 @@
+         hasMoreRequests:Boolean(requestsRes.value?.more),loadingRequests:false,
+         todoCount:this.tasks.length,taskError,recordsFailed:!hasFeed},()=>this.filterTasks());
+     } catch (err) {
+-      if (revision === this.revision) this.setData({ loadError: err.message });
++      if (revision === this.revision) {
++        if(this.data.me?.isPlatformAdmin)this.clearAccount();
++        this.setData({ loadError: err.message });
++      }
+     } finally {
+       if (revision === this.revision) this.setData({ loading: false });
+     }
+diff --git a/wechat/pages/profile/index.wxml b/wechat/pages/profile/index.wxml
+--- a/wechat/pages/profile/index.wxml
++++ b/wechat/pages/profile/index.wxml
+@@ -1,5 +1,6 @@
+ <view class="shell {{largeFont ? 'large-font' : ''}}">
+-  <view wx:if="{{editor}}" class="card">
++  <view wx:if="{{loading && me && me.isPlatformAdmin}}" class="empty">正在核对管理权限…</view>
++  <view wx:elif="{{editor}}" class="card">
+     <view class="heading">{{editor.title}}</view>
+     <view wx:for="{{editor.summary}}" wx:key="*this" class="sub-text">{{item}}</view>
+     <view wx:for="{{editor.fields}}" wx:key="key" class="field">
+@@ -40,6 +41,7 @@
+ 
+       <block wx:else>
+         <navigator wx:if="{{!me.privacyReady}}" class="card" url="/pages/privacy/index">请完成协议或监护确认 ›</navigator>
++        <view wx:if="{{me.platformAdminSuspended}}" class="card sub-text">平台管理员角色已保留，权限暂停。行使平台权限须年满18周岁、已完成参赛登记并同意当前协议。</view>
+         <view class="card identity">
+           <view class="prof-head">
+             <button class="avatar" disabled="{{!me.privacyReady}}" open-type="chooseAvatar" bindchooseavatar="avatar" bindtap="beginAvatar" data-owner="{{me.id}}">
+diff --git a/wechat/pages/manage/index.js b/wechat/pages/manage/index.js
+--- a/wechat/pages/manage/index.js
++++ b/wechat/pages/manage/index.js
+@@ -6,9 +6,10 @@
+ const states={pending:'待处理',answered:'主办方已答复',closed:'平台已复核',escalated:'待平台复核',approved:'已通过',rejected:'已退回'};
+ const proofNames={venue:'营业执照、场馆照片、负责人证明',club:'组织介绍、历史活动记录、负责人证明',company:'单位证明、负责人授权书',association:'登记证明、负责人授权书',training:'营业执照、教学场地照片、负责人证明'};
+ const num='number',note='detail',why='reason';
++const platformOnly=['authorize','revoke-city','add-admin','remove-admin','takeover','penalize','undo','uncertify'];
+ const actions={
+-  'add-admin':['增设平台管理员',[num,why],'将获得全平台资料审核、人员授权、赛事及处罚权限。请核对本人和编号。'],
+-  'remove-admin':['撤销平台权限',[why],'撤销后不再能操作平台管理，保留球员战绩。'],
++  'add-admin':['增设平台管理员',[num,why],'请核对本人及编号。仅限已完成参赛登记、年满18周岁且同意当前协议的微信用户。授权后可审核资料、授权人员、管理赛事及处罚。'],
++  'remove-admin':['撤销平台权限',[why],'撤销后保留球员战绩。需至少保留一名可行使平台权限的微信管理员。'],
+   authorize:['授权城市协办',[num,'province','city','days'],'仅可协办所选城市的赛事。授权到期自动失效，最长 365 天。'],
+   'revoke-city':['收回城市权限',[],'本次授权将立即失效。'],
+   feedback:['提交反馈',[note]],identity:['申请更正登记资料',[note],'请说明需要修改的内容及联系方式，平台核实归属后处理。请勿上传身份证件。'],
+@@ -44,32 +45,71 @@
+   onLoad(o){this.clubId=Number(o.club);this.appeal=Number(o.match);this.setData({tab:o.tab||'cases'});},
+   onShow(){
+     theme.apply(this);
+-    if(this.data.form && this.validForm(this.formOwner))return;
+-    this.refresh();
++    return this.refreshView();
++  },
++  refreshView(){
++    if(this.data.form && this.validForm(this.formOwner)){
++      if(!this.data.me.isPlatformAdmin || this.data.busy || this.data.status)return;
++      return this.recheckForm();
++    }
++    return this.refresh();
+   },
+   onHide(){this.closeImages();},
+   onUnload(){
+     this.disposed=true;
+     this.imageRequest=this.formOwner=this.pictureRequest=null;
+   },
++  clearPage(status='',error=''){
++    this.formOwner=this.pictureRequest=this.imageRequest=null;
++    this.pageOwner=null;
++    this.setData({form:null,busy:false,me:null,images:null,items:[],notices:[],grants:[],admins:[],
++      club:null,members:[],requests:[],penalties:[],buttons:[],canRevoke:false,status,error});
++  },
++  currentPage(){
++    if(this.disposed || !this.pageOwner)return false;
++    if(this.pageOwner())return true;
++    this.clearPage('','账号已变化，请重新打开页面');
++    return false;
++  },
+   validForm(owner){
+     if(!owner || owner!==this.formOwner || !this.data.form || this.disposed)return false;
+-    if(owner())return true;
+-    this.formOwner=this.pictureRequest=this.imageRequest=null;
+-    this.setData({form:null,busy:false,me:null,images:null,items:[],notices:[],grants:[],admins:[],
+-      club:null,members:[],requests:[],penalties:[],buttons:[],error:'账号已变化，请重新打开页面'});
++    if(owner() && (!platformOnly.includes(this.data.form.action)||this.data.me?.isPlatformAdmin))return true;
++    this.clearPage('','账号或权限已变化，请重新打开页面');
+     return false;
+   },
+-  async onPullDownRefresh(){try{if(!this.data.form) await this.refresh();}finally{wx.stopPullDownRefresh();}},
++  async recheckForm(){
++    const owner=this.formOwner;
++    this.setData({status:'正在核对管理权限…'});
++    try{
++      const me=await api('me');
++      if(!this.validForm(owner))return;
++      if(!me?.isPlatformAdmin || me.id!==this.data.me.id)return this.refresh();
++      this.setData({status:''});
++    }catch(e){if(this.validForm(owner))this.clearPage('',e.message);}
++  },
++  async onPullDownRefresh(){try{await this.refreshView();}finally{wx.stopPullDownRefresh();}},
+   async refresh(){
++    const revision=this.revision=(this.revision||0)+1;
++    const current=()=>!this.disposed && this.revision===revision;
++    this.clearPage('加载中…');
+     try{
+       const me=await api('me');if(!me)throw Error('请先登录');
++      if(!current())return;
++      this.pageOwner=api.accountGuard(me.id);
++      const ready=()=>{
++        if(!current())return false;
++        if(!this.pageOwner?.())throw Error('账号已变化，请重新打开页面');
++        return true;
++      };
++      if(!ready())return;
+       this.setData({me,error:'',status:''});
+       if(this.appeal){this.show('appeal',{id:this.appeal},'对局 #'+this.appeal,'official/'+this.appeal+'/appeal');this.appeal=null;return;}
+       if(this.clubId){
+         const club=(await api('clubs?clubId='+this.clubId)).find(c=>c.id===this.clubId);
++        if(!ready())return;
+         if(!club)throw Error('找不到此俱乐部');
+         const [requests,roster,penalties]=await Promise.all([api('club-requests?status=pending&clubId='+club.id),api('clubs/'+club.id+'/members'),api('clubs/'+club.id+'/penalties')]);
++        if(!ready())return;
+         const owner=club.owner_id===me.id;
+         const buttons=['edit',...(!club.verified?['certify']:[]),...(owner?['handover',...(club.closed_at?['reopen']:['move','close'])]:[]),...(roster.canRevoke?['remove']:['nominate','resign']),
+           ...(me.isPlatformAdmin?['takeover','penalize',...(club.verified?['uncertify']:[])]:[])];
+@@ -80,22 +120,27 @@
+       }
+       if(this.data.tab==='notices'){
+         const rows=await api('community/notices');
++        if(!ready())return;
+         this.setData({notices:rows.map(r=>({...r,when:stamp(r.created_at)}))});
+         if(rows.length)await api('community/seen',{id:rows[0].id});
+         return;
+       }
+       const [general,official]=await Promise.all([api('community/inbox'),api('official/cases')]);
++      if(!ready())return;
+       const items=general.cases.concat(official).map(describe).sort((a,b)=>Number(b.canAct)-Number(a.canAct)||b.id-a.id);
+-      this.setData({items,grants:general.grants.map(g=>({...g,until:stamp(g.expires_at)})),admins:general.admins});
+-    }catch(e){this.setData({error:e.message,status:'',club:null,members:[],items:[],admins:[],grants:[],images:null,me:null,requests:[],notices:[],penalties:[],buttons:[]});}
++      this.setData({items,grants:me.isPlatformAdmin?general.grants.map(g=>({...g,until:stamp(g.expires_at)})):[],admins:me.isPlatformAdmin?general.admins:[]});
++    }catch(e){if(current())this.clearPage('',e.message);}
+   },
+   open(e) {
+     const {action,id,area,index}=e.currentTarget.dataset;
++    if(!this.currentPage() || this.data.status || (platformOnly.includes(action)&&!this.data.me?.isPlatformAdmin))return;
+     const {club,items,members,grants,admins}=this.data;
+     const info={};let subject=club?club.name:'',url='community/'+action;
+     if(club)info.club_id=club.id;
+     if(area==='case'){
+-      const w=items[index];info.id=w.id;subject=w.label+' · '+w.subject;
++      const w=items[index];
++      if(!(action==='escalate'?w?.canEscalate:w?.canAct))return;
++      info.id=w.id;subject=w.label+' · '+w.subject;
+       if(['appeal','correction'].includes(w.kind))url='official/'+w.id+'/'+action;
+       if(w.kind==='award')url='awards/'+w.id+'/'+action;
+       if(w.kind==='correction'&&action==='approve'&&w.payload.drawDecision){
+@@ -121,7 +166,7 @@
+     this.show(action,info,subject,url);
+   },
+   show(action,info,subject,url){
+-    if(this.disposed || this.data.busy)return;
++    if(this.disposed || this.data.busy || (platformOnly.includes(action)&&!this.data.me?.isPlatformAdmin))return;
+     this.formOwner=api.accountGuard(this.data.me?.id);
+     this.pictureRequest=null;
+     const club=this.data.club||{};
+@@ -129,7 +174,7 @@
+     const fields=keys.concat(info.identity?['real_name','phone']:[]).map(key=>({key,label:titles[key],kind:numeric.includes(key)?'number':'text',
+       value:['move','edit'].includes(action)?String(club[key]==null?'':club[key]):action==='penalize'&&numeric.includes(key)?'0':''}));
+     const proof=action==='certify'?proofNames[club.org_type]:'';
+-    this.setData({error:'',form:{action,info,subject,url,title,fields,hint:proof?'仅本人和平台管理员可查，请遮挡无关信息，按顺序选择图片。'+proof:hint||'',proofCount:proof?proof.split('、').length:1,files:[]}});
++    this.setData({status:'',error:'',form:{action,info,subject,url,title,fields,hint:proof?'仅本人和平台管理员可查，请遮挡无关信息，按顺序选择图片。'+proof:hint||'',proofCount:proof?proof.split('、').length:1,files:[]}});
+     wx.pageScrollTo({scrollTop:0,duration:0});
+   },
+   input(e){this.setData({['form.fields['+e.currentTarget.dataset.index+'].value']:e.detail.value});},
+@@ -152,13 +197,18 @@
+     }finally{if(current===this.pictureRequest)this.pictureRequest=null;}
+   },
+   async evidence(e){
++    if(!this.currentPage() || this.data.status)return;
+     const w=this.data.items[e.currentTarget.dataset.index];
+     if(!w?.hasProof)return;
+     const current=this.imageRequest={};
+     try{
+       const images=(await api(w.kind==='certify'?'community/evidence?id='+w.id:'official/'+w.id+'/evidence')).files;
+-      if(current===this.imageRequest)this.setData({images});
+-    }catch(e){if(current===this.imageRequest)this.setData({images:null,error:e.message});}
++      if(current===this.imageRequest && this.currentPage())this.setData({images});
++    }catch(e){
++      if(current!==this.imageRequest || !this.currentPage())return;
++      if(e.statusCode===403)return this.clearPage('',e.message);
++      this.setData({images:null,error:e.message});
++    }
+   },
+   closeImages(){this.imageRequest=null;this.setData({images:null});},
+   cancel(){
+@@ -169,7 +219,7 @@
+   },
+   async submit(){
+     const owner=this.formOwner;
+-    if(this.data.busy || !this.validForm(owner))return;
++    if(this.data.busy || !this.validForm(owner) || this.data.status)return;
+     if(this.pictureRequest)return this.setData({error:'正在处理图片，请稍后再提交'});
+     const f=this.data.form;
+     const payload={...f.info};
+@@ -183,7 +233,7 @@
+     if(f.action==='edit' && f.cover)payload.cover=f.cover;
+     if(f.action==='reject')payload.reason=payload.reply;
+     if(payload.drawDecision && !(await wx.showModal({title:payload.drawDecision==='redraw'?'确认重排后续对阵':'确认保留原有晋级',content:f.subject,confirmText:'确认裁定'})).confirm)return;
+-    if(this.data.busy || !this.validForm(owner))return;
++    if(this.data.busy || !this.validForm(owner) || this.data.status)return;
+     this.setData({busy:true,error:''});
+     try{
+       await api(f.url,payload);
+@@ -192,10 +242,13 @@
+       this.setData({form:null,images:null,busy:false});wx.showToast({title:'操作成功'});
+       if(f.action==='resign')wx.navigateBack();else await this.refresh();
+     }catch(e){
+-      if(this.validForm(owner))this.setData({error:e.message,busy:false});
++      if(!this.validForm(owner))return;
++      this.setData({error:e.message,busy:false});
++      if(e.statusCode===403 && this.data.me?.isPlatformAdmin)await this.recheckForm();
+     }
+   },
+   visit(e){
++    if(!this.currentPage())return;
+     if(e.currentTarget.dataset.id)wx.setStorageSync('draw-focus-event',Number(e.currentTarget.dataset.id));
+     if(this.clubId)wx.setStorageSync('publish-club-id',this.clubId);
+     wx.switchTab({url:'/pages/events/index'});
+diff --git a/wechat/pages/manage/index.wxml b/wechat/pages/manage/index.wxml
+--- a/wechat/pages/manage/index.wxml
++++ b/wechat/pages/manage/index.wxml
+@@ -48,7 +48,7 @@
+       <view class="sub-text">扣 {{item.penalty_points}} 分 · 降 {{item.star_deduction}} 星 · 停赛 {{item.suspend_days}} 天</view>
+       <view wx:if="{{item.until}}" class="sub-text">停赛至 {{item.until}}</view>
+       <view wx:if="{{item.revoked_at}}">已撤销 · {{item.revoke_reason}}</view>
+-      <button wx:if="{{item.canRevoke}}" class="plain sm" data-id="{{item.id}}" data-action="undo" bindtap="open">撤销处罚</button>
++      <button wx:if="{{me.isPlatformAdmin && item.canRevoke}}" class="plain sm" data-id="{{item.id}}" data-action="undo" bindtap="open">撤销处罚</button>
+     </view>
+   </block>
+   <block wx:elif="{{tab==='notices'}}">
+@@ -86,9 +86,10 @@
+     <block wx:if="{{me.isPlatformAdmin}}">
+       <view class="section-label">平台授权</view>
+       <view class="card stack">
++        <view class="sub-text">平台管理员须年满18周岁、已完成参赛登记并同意当前协议。已有管理员不再符合条件时保留角色，暂停平台权限。撤销后需至少保留一名可行使权限的微信管理员。</view>
+         <view class="ops"><button class="sm" data-action="authorize" bindtap="open">城市协办</button><button class="plain sm" data-action="add-admin" bindtap="open">增设平台管理员</button></view>
+         <view class="line" wx:for="{{admins}}" wx:key="number">
+-          <view>{{item.nickname}}<view class="sub-text">{{item.number}} · 平台管理员</view></view>
++          <view>{{item.nickname}}<view class="sub-text">{{item.number}} · 平台管理员{{item.suspended?' · 权限暂停':''}}</view></view>
+           <button class="plain sm" data-action="remove-admin" data-index="{{index}}" bindtap="open">撤销</button>
+         </view>
+         <view class="line" wx:for="{{grants}}" wx:key="index">
+diff --git a/wechat/pages/events/index.js b/wechat/pages/events/index.js
+--- a/wechat/pages/events/index.js
++++ b/wechat/pages/events/index.js
+@@ -205,7 +205,7 @@
+ 
+   current(owner) {
+     if(!owner||owner!==this.owner)return false;
+-    if(owner.id!==(this.data.me?.id||null)||(api.currentPlayerId&&owner.id!==api.currentPlayerId())){
++    if((owner.session&&!owner.session()) || owner.id!==(this.data.me?.id||null)||(api.currentPlayerId&&owner.id!==api.currentPlayerId())){
+       this.resetAccount();
+       return false;
+     }
+@@ -564,7 +564,7 @@
+       if (meRes.status === 'rejected') throw meRes.reason;
+       const meRaw = meRes.value;
+       const id=meRaw?.id||null;
+-      if (this.owner && this.owner.id!==id) this.resetAccount();
++      if (this.owner && (this.owner.id!==id || (this.data.me?.isPlatformAdmin && !meRaw?.isPlatformAdmin))) this.resetAccount();
+       if (api.currentPlayerId && id!==api.currentPlayerId()) throw Error('账号已变化，请重新加载');
+       if (eventsRes.status === 'rejected') throw eventsRes.reason;
+       const canPublish = Boolean(meRaw && (meRaw.isPlatformAdmin || (meRaw.managedClubIds || []).length > 0));
+@@ -722,7 +722,7 @@
+       const featured=events.find(c=>c.joined || c.offerWhen) || null;
+       const managing=events.filter(c=>c.pending || c.canManage || c.desk);
+       const manage=managing.find(c=>c.pending) || managing[0];
+-      if(!this.owner)this.owner={id};
++      if(!this.owner)this.owner={id,session:id&&api.accountGuard?.(id)};
+       // 列表只标记有无海报。完整刷新重取可见图，轮询和翻页复用仍有效的图。
+       const covers={};
+       if (!poll && !historyOnly) {
+@@ -838,6 +838,7 @@
+       return;
+     }
+     if (!this.current(owner) || !owner.id) return;
++    if (action==='publish' && !me.canPublish) return;
+ 
+     if (action === 'reviewStatus') {
+       if (me.review_status === 'pending') wx.switchTab({ url: '/pages/profile/index' });
+diff --git a/wechat/pages/privacy/index.js b/wechat/pages/privacy/index.js
+--- a/wechat/pages/privacy/index.js
++++ b/wechat/pages/privacy/index.js
+@@ -41,11 +41,13 @@
+     if(this.data.busy)return;
+     const rev=this.serial=(this.serial||0)+1;
+     const owner=api?.currentPlayerId?.();
+-    this.setData({state:null,showLogin:!owner,error:'',code:''});
++    const reset=!this.session?.();
++    this.session=owner && (api.accountGuard?.(owner)||(()=>api.currentPlayerId()===owner));
++    this.setData({state:null,showLogin:!owner,error:'',code:'',...(reset?{number:'',challenge:''}:{})});
+     if(!owner)return;
+     try{
+       const state=await api('privacy');
+-      if(rev!==this.serial||owner!==api.currentPlayerId())return;
++      if(rev!==this.serial||!this.currentSession())return;
+       state.registrationHint=state.checks.some(x=>x.scope==='/api/reapply' && ['pending','allow'].includes(x.decision));
+       state.checks=state.checks.map(myCheck);
+       // Refreshing must create a new image node, even for the same submission.
+@@ -53,13 +55,19 @@
+         const {text,image}=JSON.parse(x.sample);
+         return {id:x.id,label:title(x.scope),text,image,reviewKey:rev+'-'+x.id,imageState:image?'loading':''};
+       });
+-      this.owner=owner;
+       this.setData({state});
+-    }catch(e){if(rev===this.serial)this.setData({error:e.message});}
++    }catch(e){if(rev===this.serial && this.currentSession())this.setData({error:e.message});}
++  },
++  currentSession(){
++    if(this.session?.())return true;
++    this.session=null;
++    this.serial=(this.serial||0)+1;
++    this.setData({state:null,showLogin:!api.currentPlayerId(),code:'',number:'',challenge:'',busy:false,error:'账号已变化，请刷新状态'});
++    return false;
+   },
+   reviewItem({id,reviewKey}){
+     const state=this.data.state;
+-    if(!state?.admin||!this.owner||this.owner!==api.currentPlayerId())return;
++    if(!state?.admin||!this.currentSession())return;
+     const item=state.queue.find(x=>String(x.id)===String(id));
+     if(!item||item.reviewKey!==this.serial+'-'+id)return;
+     if((item.image||reviewKey!==undefined)&&reviewKey!==item.reviewKey)return;
+@@ -83,7 +91,7 @@
+     const {action,id,decision,child,reviewKey}=e.currentTarget.dataset;
+     if(action==='login'||action==='rights'){
+       if(!this.data.showLogin||api.currentPlayerId())return this.refresh();
+-    }else if(!this.data.state || (action==='accept' && this.data.state.accepted))return;
++    }else if(!this.data.state || !this.currentSession() || (action==='accept' && this.data.state.accepted))return;
+     const rev=this.serial;
+     this.setData({busy:true,error:''});
+     let code='';
+@@ -105,7 +113,7 @@
+           if(action==='review')this.checkReview({id,decision,reviewKey});
+           const response=await wx.showModal({title:decision?(decision==='allow'?'通过内容':'拒绝内容'):'请确认',
+             content:content+(['guardian','release'].includes(action)?' '+number:''),confirmText:'确认',cancelText:'取消'});
+-          if(!response.confirm)return;
++          if(rev!==this.serial || !this.currentSession() || !response.confirm)return;
+           data={confirm:true};
+           if(action==='guardian')Object.assign(data,{number,code:this.data.challenge});
+           if(action==='release')data.number=number;
+@@ -114,11 +122,16 @@
+             Object.assign(data,{id,decision});
+           }
+         }
+-        if(rev!==this.serial||this.owner!==api.currentPlayerId())throw Error('页面已变化，请刷新');
++        if(rev!==this.serial||!this.currentSession())return;
+         const result=await api('privacy/'+action,data);
+         code=result.code||'';
+       }
+-    }catch(err){if(rev===this.serial)this.setData({error:err.message||'操作未完成'});return;}
++    }catch(err){
++      if(rev!==this.serial || (this.session && !this.currentSession()))return;
++      if(action==='review' && err.statusCode===403)this.setData({state:{...this.data.state,admin:false,queue:[]}});
++      this.setData({error:err.message||'操作未完成'});
++      return;
++    }
+     finally{if(rev===this.serial)this.setData({busy:false});}
+     if(rev!==this.serial)return;
+     this.setData({number:'',challenge:''});
+diff --git a/wechat/api.js b/wechat/api.js
+--- a/wechat/api.js
++++ b/wechat/api.js
+@@ -216,7 +216,7 @@
+     return {ok:true};
+   }
+   if (response.statusCode < 200 || response.statusCode >= 300) {
+-    throw new Error((response.data && response.data.error) || '请求失败，请刷新重试');
++    throw Object.assign(new Error((response.data && response.data.error) || '请求失败，请刷新重试'),{statusCode:response.statusCode});
+   }
+   if (AUTH_PATHS.includes(path)) {
+     if (revision!==accountRevision) throw Error('登录状态已改变，请重新登录');

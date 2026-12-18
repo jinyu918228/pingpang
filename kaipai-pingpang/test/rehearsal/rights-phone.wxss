@@ -1,0 +1,19 @@
+.page{padding:32rpx;font-size:30rpx;line-height:1.45}
+.line{display:flex;align-items:center;justify-content:space-between;font-weight:600}
+.tag,.ok,.count,.end{font-size:26rpx}
+.tag{padding:6rpx 16rpx;background:#e2ebfa;color:#244d86;border-radius:8rpx}
+.title{font-size:42rpx;font-weight:700;margin:16rpx 0}
+.meter{height:8rpx;background:#dae3ee;border-radius:8rpx;overflow:hidden}
+.meter view{background:#128251;height:100%}
+.subtitle,.result,.intro{color:#425571;font-size:27rpx}
+.subtitle{margin:18rpx 0 12rpx}
+.intro{font-size:29rpx;margin:28rpx 0}
+.hint{font-weight:600;margin:24rpx 0}
+.warning{color:#af311f;margin-top:18rpx}
+button{color:white;background:#2d528e;font-size:32rpx;border-radius:16rpx}
+.list{margin-top:20rpx;border-radius:22rpx;background:#fff;padding:0 26rpx}
+.item{padding:18rpx 0;border-bottom:1rpx solid #e1e9f2}
+.item:last-child{border:0}
+.result{margin-top:6rpx}
+.ok,.end{color:#0f714a}
+.end{text-align:center;margin-top:28rpx}

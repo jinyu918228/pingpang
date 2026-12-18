@@ -1,0 +1,204 @@
+<view class="shell {{largeFont ? 'large-font' : ''}}">
+  <view wx:if="{{loading && me && me.isPlatformAdmin}}" class="empty">正在核对管理权限…</view>
+  <view wx:elif="{{editor}}" class="card">
+    <view class="heading">{{editor.title}}</view>
+    <view wx:for="{{editor.summary}}" wx:key="*this" class="sub-text">{{item}}</view>
+    <view wx:for="{{editor.fields}}" wx:key="key" class="field">
+      <view class="field-label">{{item.label}}</view>
+      <picker wx:if="{{item.options}}" range="{{item.options}}" range-key="nickname" value="{{item.optionIndex || 0}}" data-index="{{index}}" bindchange="pickExit">
+        <view class="control">{{item.display || '点击选择'}}</view>
+      </picker>
+      <input wx:else class="control" type="{{item.kind === 'number' ? 'number' : 'text'}}" placeholder="{{item.placeholder}}" placeholder-class="control-placeholder" value="{{item.value}}" data-index="{{index}}" bindinput="change"/>
+    </view>
+    <include src="../../score.wxml"/>
+    <view wx:if="{{error}}" class="error">{{error}}</view>
+    <view class="row editor-actions">
+      <button disabled="{{busy}}" bindtap="submitEditor">{{editor.title}}</button>
+      <button disabled="{{busy}}" class="plain" bindtap="cancelEditor">取消</button>
+    </view>
+    <view wx:for="{{editor.candidates}}" wx:key="number" class="field">
+      <view>{{item.nickname}} · {{item.number}}</view>
+      <view class="sub-text">{{item.city}} · {{item.duties}} · {{item.has_played?'已有正式计分':'尚无正式计分'}}</view>
+      <button class="plain sm" disabled="{{busy}}" bindtap="chooseReviewPlayer" data-index="{{index}}">核对并发起复核</button>
+    </view>
+  </view>
+
+  <block wx:else>
+    <navigator wx:if="{{!me}}" class="setting-row" url="/pages/privacy/index"><text>隐私中心与服务协议</text><text class="setting-val blue">查看 ›</text></navigator>
+    <view wx:if="{{loadError}}" class="card">
+      <view class="error">{{loadError}}</view>
+      <button class="plain" bindtap="refresh">重新加载</button>
+    </view>
+    <view wx:elif="{{loading && (!loaded || !me)}}" class="empty">正在加载个人战绩…</view>
+
+    <block wx:elif="{{loaded}}">
+      <view wx:if="{{!me}}" class="card guest-card">
+        <view class="heading">登录球台网</view>
+        <view class="sub-text">微信登录并完成参赛登记后即可报名。</view>
+        <button class="wx-btn" disabled="{{busy}}" bindtap="wechatLogin">微信一键登录</button>
+        <button class="plain" bindtap="goAuth">填写参赛资料</button>
+      </view>
+
+      <block wx:else>
+        <navigator wx:if="{{!me.privacyReady}}" class="card" url="/pages/privacy/index">请完成协议或监护确认 ›</navigator>
+        <view wx:if="{{me.platformAdminSuspended}}" class="card sub-text">平台管理员角色已保留，权限暂停。行使平台权限须年满18周岁、已完成参赛登记并同意当前协议。</view>
+        <view class="card identity">
+          <view class="prof-head">
+            <button class="avatar" disabled="{{!me.privacyReady}}" open-type="chooseAvatar" bindchooseavatar="avatar" bindtap="beginAvatar" data-owner="{{me.id}}">
+              <image wx:if="{{me.avatar_url}}" mode="aspectFill" src="{{me.avatar_url}}"/>
+              <text wx:else>{{me.avatarChar}}</text><text class="avatar-edit">换</text>
+            </button>
+            <view class="prof-title-col">
+              <view class="heading" bindtap="openProfileEditor">{{me.nickname}} ›</view>
+              <view class="sub-text">{{me.clubDisplay}}</view>
+              <view class="sub-text">{{me.joinedDate}} 加入 · 第 {{me.days}} 天</view>
+              <view class="sub-text">{{me.published?'已授权公开昵称与头像':'昵称与头像未公开'}}</view>
+              <view wx:if="{{me.nickname!==me.publicName}}" class="sub-text">对外展示时使用「{{me.publicName}}」，可点昵称修改或提交审核。</view>
+            </view>
+          </view>
+          <view class="id-strip"><text bindtap="copyNumber">{{me.number}}　复制</text><text>{{me.masked}}</text></view>
+          <view wx:if="{{me.review_reason}}" class="warn-strip">{{me.review_status==='rejected'?'退回说明':'复核说明'}}　{{me.review_reason}}</view>
+        </view>
+        <view class="card rating">
+          <view class="prof-head"><text>我的水平分</text><text class="rating-value">{{me.rating}}</text></view>
+          <view><text class="level">{{me.level}}</text>　{{me.rankHint}}</view>
+          <view class="track"><view class="progress" style="width:{{me.progress}}%"></view></view>
+          <view wx:if="{{me.nextLevel}}">距「{{me.nextLevel}}」还差 {{me.pointsToNext}} 分</view>
+          <view>{{me.wins}} 胜 {{me.losses}} 负 · 胜率 {{me.winRateText}} · 连胜 {{me.streak}} 场</view>
+          <view>赛季分 {{me.seasonQp}} · 近一年最高 {{me.peak_rating_12m}} · 报名核定 {{me.entryRating}}</view>
+        </view>
+        <view class="panel-list">
+          <navigator class="setting-row" url="/pages/player/index"><text class="setting-label">我的战绩与积分曲线</text><text class="setting-val">正式 / 练习 ›</text></navigator>
+          <view class="setting-row" bindtap="myEvents"><text class="setting-label">我的赛事</text><text class="setting-val">查看 ›</text></view>
+          <view class="setting-row" bindtap="myClubs"><text class="setting-label">我的俱乐部</text><text class="setting-val">{{me.memberClubIds.length}} 家 ›</text></view>
+          <navigator url="/pages/manage/index?tab=notices" class="setting-row"><text class="setting-label">消息通知</text><text class="setting-val blue">{{me.unread?me.unread+' 条未读':'查看'}} ›</text></navigator>
+          <navigator class="setting-row" url="/pages/manage/index"><text class="setting-label">{{me.isPlatformAdmin?'平台管理与审核':'反馈与申诉进度'}}</text><text class="setting-val">查看 ›</text></navigator>
+          <view wx:if="{{me.published}}" class="setting-row last" bindtap="copyBattleCard"><text class="setting-label">分享战绩</text><text class="setting-val">复制到微信群 ›</text></view>
+        </view>
+        <view class="panel-list">
+          <view class="setting-row" bindtap="handleReviewTap">
+            <text class="setting-label">参赛登记</text>
+            <text class="setting-val {{me.needProfileAction ? 'blue' : ''}}">{{me.reviewActionText}}</text>
+          </view>
+          <navigator wx:if="{{me.review_status==='incomplete'}}" class="setting-row" url="/pages/identity/index">关联原电脑账号 ›</navigator>
+          <view class="setting-row" bindtap="openProfileEditor">
+            <text class="setting-label">修改球场昵称</text>
+            <text class="setting-val">修改 ›</text>
+          </view>
+          <picker mode="region" value="{{me.region}}" bindchange="changeRegion">
+            <view class="setting-row"><text class="setting-label">常住地区</text><text class="setting-val">{{me.district?me.city+me.district:'未填写'}} ›</text></view>
+          </picker>
+          <view class="setting-row" bindtap="toggleFont">
+            <text class="setting-label">大字显示</text>
+            <text class="tag {{largeFont ? 'blue' : ''}}">{{fontLabel}}</text>
+          </view>
+          <navigator url="/pages/rules/index" class="setting-row">
+            <text class="setting-label">计分与分组说明</text>
+            <text class="setting-val">查看 ›</text>
+          </navigator>
+          <navigator class="setting-row" url="/pages/privacy/index"><text class="setting-label">隐私中心与服务协议</text><text class="setting-val">查看 ›</text></navigator>
+          <view class="setting-row last" bindtap="logout">
+            <text class="setting-label danger">退出登录</text>
+            <text class="setting-val">›</text>
+          </view>
+        </view>
+
+        <view class="section-label">申请与赛务</view>
+        <view class="panel-list">
+          <view wx:if="{{me.isPlatformAdmin || managedClubs.length}}" class="setting-row" bindtap="toggleSection" data-key="review">
+            <text class="setting-label">{{me.isPlatformAdmin ? '建部与入会审核' : '入会审核'}}</text>
+            <text class="setting-val blue">{{inbox.length}} 待处理 {{section === 'review' ? '收起' : '›'}}</text>
+          </view>
+          <view wx:if="{{managedClubs.length}}" class="setting-row" bindtap="toggleSection" data-key="members">
+            <text class="setting-label">俱乐部管理员</text><text class="setting-val blue">{{section === 'members' ? '收起' : '管理 ›'}}</text>
+          </view>
+          <view wx:if="{{me.canScore}}" class="setting-row" bindtap="toggleSection" data-key="score">
+            <text class="setting-label">比赛记分</text><text class="setting-val blue">{{todoCount}} 待处理 {{section === 'score' ? '收起' : '›'}}</text>
+          </view>
+          <view class="setting-row" bindtap="toggleSection" data-key="mine">
+            <text class="setting-label">我的申请</text><text class="setting-val">{{section === 'mine' ? '收起' : '查看进度 ›'}}</text>
+          </view>
+        </view>
+        <view wx:if="{{taskError}}" class="error">{{taskError}}</view>
+        <block wx:if="{{section === 'mine' || section === 'review'}}">
+          <view wx:if="{{section === 'mine' ? !outbox.length : !inbox.length}}" class="card sub-text">暂无申请</view>
+          <view wx:for="{{section === 'mine' ? outbox : inbox}}" wx:key="id" class="card">
+            <view class="heading">{{item.title}}</view>
+            <view class="sub-text">{{item.applicant}} · {{item.state}}</view>
+            <view wx:if="{{item.detail}}" class="sub-text">{{item.detail}}</view>
+            <view wx:if="{{item.reason}}" class="warn-strip">退回原因：{{item.reason}}</view>
+            <view wx:if="{{section === 'review' && item.canReview}}" class="row admin-actions">
+              <button wx:if="{{me.isPlatformAdmin && item.kind==='create' && item.status==='pending' && item.canContact===true}}" class="plain sm" bindtap="checkContact" data-id="{{item.id}}">核实申请人</button>
+              <button class="sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="approve">通过</button>
+              <button class="plain sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="reject">退回</button>
+            </view>
+            <button wx:if="{{section === 'mine' && item.status === 'pending'}}" class="plain sm" bindtap="decideRequest" data-id="{{item.id}}" data-action="cancel">撤回申请</button>
+          </view>
+          <button wx:if="{{section==='mine' && hasMoreRequests}}" bindtap="moreRequests" disabled="{{loadingRequests}}" loading="{{loadingRequests}}" class="plain sm">更多已处理申请</button>
+        </block>
+        <view wx:if="{{section === 'members'}}" class="panel-list">
+          <navigator wx:for="{{managedClubs}}" wx:key="id" class="setting-row" url="/pages/manage/index?club={{item.id}}">{{item.name}} ›</navigator>
+        </view>
+        <block wx:if="{{section === 'score'}}">
+          <view class="card">
+            <input class="control" placeholder="搜索场馆、赛事、球员或对局编号" value="{{taskQuery}}" bindinput="taskSearch"/>
+            <view class="row admin-actions">
+              <button class="sm {{taskFilter==='pending'?'':'plain'}}" bindtap="taskToggle" data-key="pending">待处理</button>
+              <button class="sm {{taskFilter==='scheduled'?'':'plain'}}" bindtap="taskToggle" data-key="scheduled">待录分</button>
+              <button class="sm {{taskFilter==='reported'?'':'plain'}}" bindtap="taskToggle" data-key="reported">待确认</button>
+              <button class="sm {{taskFilter==='done'?'':'plain'}}" bindtap="taskToggle" data-key="done">已确认 / 更正</button>
+            </view>
+          </view>
+          <view wx:if="{{!loadingScores && !scoreError && !scoreRows.length}}" class="empty">没有符合条件的对阵</view>
+          <view wx:for="{{scoreRows}}" wx:key="id" class="card">
+            <view class="sub-text">{{item.clubName}} · {{item.event_title}} · #{{item.id}}</view>
+            <view class="heading"><text wx:if="{{item.table_no}}">{{item.table_no}} 号台 · </text>{{item.a_name}} 对阵 {{item.b_name}}</view>
+            <view class="sub-text">{{item.state}}　{{item.score}}</view>
+            <view wx:if="{{item.reporter_name}}" class="sub-text">录入人　{{item.reporter_name}}</view>
+            <view class="row admin-actions">
+              <button wx:for="{{item.buttons}}" wx:for-item="btn" wx:key="key" class="plain sm" data-id="{{item.id}}" data-action="{{btn.key}}" bindtap="editScore">{{btn.label}}</button>
+            </view>
+          </view>
+          <view wx:if="{{scoreError}}" class="error">{{scoreError}}</view>
+          <button wx:if="{{taskTotal>scoreRows.length || scoreError || loadingScores}}" class="plain sm" loading="{{loadingScores}}" disabled="{{loadingScores}}" bindtap="moreTasks">{{scoreError?'重新加载':'加载更多'}}</button>
+        </block>
+
+        <block wx:if="{{me.isPlatformAdmin}}">
+          <view class="section-label">异常资料复核</view>
+          <button class="plain sm" bindtap="openFlagEditor">发起复核</button>
+          <view wx:if="{{!reviews.length}}" class="card sub-text">暂无待复核资料</view>
+          <view wx:for="{{reviews}}" wx:key="id" class="card">
+            <view class="heading">{{item.real_name}} · {{item.nickname}}</view>
+            <view class="sub-text">{{item.number}} · {{item.duties}}</view>
+            <view class="sub-text">{{item.phone}} · 自评起步 {{item.initial_rating}} 分</view>
+            <view class="sub-text">{{item.has_played?'已有正式计分，不能校准起点分':'尚无正式计分'}}</view>
+            <view wx:if="{{item.review_reason}}" class="warn-strip">复核说明　{{item.review_reason}}</view>
+            <view class="row admin-actions">
+              <button class="sm" data-id="{{item.id}}" data-action="approve" bindtap="openReviewEditor">审核通过</button>
+              <button class="plain sm" data-id="{{item.id}}" data-action="reject" bindtap="openReviewEditor">退回修改</button>
+            </view>
+          </view>
+        </block>
+
+        <view class="section-label">近期战绩</view>
+        <view wx:if="{{records.length}}" class="panel-list">
+          <view wx:for="{{records}}" wx:key="id" class="rec-row {{index === records.length - 1 ? 'last' : ''}}">
+            <view class="rec-left">
+              <view class="rec-top">
+                <text class="tag {{item.won ? 'green' : 'red'}}">{{item.won ? '胜' : '负'}}</text>
+                <text class="rec-opp">{{item.opponentName}}</text>
+                <text class="sub-text">{{item.scoreDisplay}}</text>
+              </view>
+              <view class="sub-text">{{item.when}} · {{item.tierDisplay}}</view>
+            </view>
+            <navigator wx:if="{{item.canAppeal}}" class="tag blue" url="/pages/manage/index?match={{item.id}}">成绩申诉</navigator>
+            <view class="rec-delta {{item.won ? 'pos' : 'neg'}}">{{item.deltaText}}</view>
+          </view>
+        </view>
+        <view wx:elif="{{recordsFailed}}" class="error">近期战绩未加载，请下拉刷新</view>
+        <view wx:else class="empty">暂无已确认的比赛记录</view>
+        <button wx:if="{{hasMoreRecords}}" bindtap="moreRecords" loading="{{loadingRecords}}" disabled="{{loadingRecords}}" class="plain sm">更多战绩</button>
+      </block>
+    </block>
+  </block>
+</view>

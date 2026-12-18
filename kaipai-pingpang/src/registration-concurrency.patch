@@ -1,0 +1,75 @@
+diff --git a/cloudrun/features/identity.js b/cloudrun/features/identity.js
+--- a/cloudrun/features/identity.js
++++ b/cloudrun/features/identity.js
+@@ -12,14 +12,26 @@
+   return (await row(db,'SELECT attempts FROM identity_rate WHERE key_hash=?',[key])).attempts<=limit;
+ }
+ 
++// Acquire before the transaction's first non-locking read (including attempt).
++// An upsert holds a single exclusive row lock through commit, even when the
++// number has never been registered. A locking read on players.phone would
++// lock a whole index gap. The 4096 fixed slots have no number or activity time.
++export async function lockPhoneSlot(db,digest,phone){
++  const slot=digest('phone-slot:'+digest(phone).slice(0,3));
++  await db.execute(`INSERT INTO identity_rate(key_hash,since_at,attempts) VALUES(?,'2000-01-01',0)
++    ON DUPLICATE KEY UPDATE key_hash=key_hash`,[slot]);
++}
++
+ // Leave a duplicate phone uncommitted until the user decides which account
+ // to keep. Bound repeated lookups per applicant, without logging the number.
+ export async function needsPhoneConfirmation(db,ctx,current,phone,confirmed){
+-  if(phone===current.phone || confirmed===true) return false;
++  if(phone===current.phone) return false;
+   const {row,me,digest,fail}=ctx;
++  await lockPhoneSlot(db,digest,phone);
++  if(confirmed===true) return false;
+   if(!await attempt(db,row,digest('registration:'+me.id),5))
+     fail(429,'登记核对次数过多，请 15 分钟后重试');
+-  return Boolean(await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? LIMIT 1 FOR UPDATE',[phone,me.id]));
++  return Boolean(await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? LIMIT 1',[phone,me.id]));
+ }
+ 
+ // A sign-in placeholder is never merged with an established player. Keep the
+diff --git a/cloudrun/features/community.js b/cloudrun/features/community.js
+--- a/cloudrun/features/community.js
++++ b/cloudrun/features/community.js
+@@ -1,5 +1,6 @@
+ import {numberOf,playerNo} from './official.js';
+ import {publicName,playerCity,eligibleAdult,hasPlatformRole} from './public.js';
++import {lockPhoneSlot} from './identity.js';
+ import {caseText,evidenceExpired,noticeDetail} from './retention.js';
+ const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
+ 
+@@ -166,7 +167,11 @@
+         const player=await row(db,'SELECT phone,gender FROM players WHERE id=? FOR UPDATE',[w.author]);
+         const gender=data.gender??player.gender;
+         if(!['M','F'].includes(gender)) fail(400,'请核实登记性别');
+-        if(player.phone!==phone&&await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? FOR UPDATE',[phone,w.author])) fail(409,'已有其他账号使用该手机，请核实身份');
++        if(player.phone!==phone){
++          await lockPhoneSlot(db,ctx.digest,phone);
++          if(await row(db,'SELECT 1 FROM players WHERE phone=? AND id<>? LIMIT 1',[phone,w.author]))
++            fail(409,'已有其他账号使用该手机，请核实身份');
++        }
+         await db.execute('UPDATE players SET real_name=?,phone=?,gender=? WHERE id=?',[name,phone,gender,w.author]);
+       }
+       if(ok && ['handover','nominate'].includes(w.kind)) {
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -1593,9 +1593,13 @@
+     return transaction(async db => {
+       const current=await row(db,'SELECT review_status,phone FROM players WHERE id=? FOR UPDATE',[me.id]);
+       if(!['incomplete','rejected'].includes(current.review_status)) fail(409,'当前状态无法修改申请，请刷新个人资料');
+-      if(await needsPhoneConfirmation(db,context,current,details.phone,data.confirm_separate)) {
+-        return {needsPhoneConfirmation:true};
+-      }
++      const duplicate=await needsPhoneConfirmation(db,context,current,details.phone,data.confirm_separate);
++      // Registration may have waited for another writer after the request-level check.
++      const privacy=await row(db,'SELECT policy,age_band,guardian,closed_at FROM player_privacy WHERE player_id=? FOR SHARE',[me.id]);
++      if(!active(privacy)||privacy.closed_at||!await row(db,
++        'SELECT 1 FROM sessions WHERE player_id=? AND token_hash=? AND expires_at>NOW(3) FOR SHARE',[me.id,sessionHash]))
++        fail(403,'授权已变更，请刷新隐私中心');
++      if(duplicate) return {needsPhoneConfirmation:true};
+       const approval=await nicknameApproval(db,{...context,active,sessionHash:digest(token)},nickname);
+       const [updated] = await db.execute(
+         `UPDATE players

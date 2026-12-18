@@ -1,0 +1,22 @@
+.page {padding:30rpx;line-height:1.4;font-size:28rpx}
+.line,.pictures,.tiles {display:flex;align-items:center;justify-content:space-between}
+.tag,.count,.caption {font-size:25rpx}
+.tag {color:#224e85;background:#dfebfd;border-radius:10rpx;padding:7rpx 16rpx}
+.count {font-weight:700}
+.title {font-size:40rpx;font-weight:700;margin:18rpx 0}
+.track {height:8rpx;background:#dbe5f4;border-radius:8rpx;overflow:hidden}
+.track view {background:#087953;height:100%}
+.caption {color:#495f78;margin:20rpx 0;text-align:center}
+.pictures {margin:22rpx 0}
+.tiles {gap:12rpx}
+.av {width:108rpx;height:108rpx;border-radius:54rpx}
+.po {width:192rpx;height:108rpx;border-radius:10rpx}
+.stage image {display:block;margin:12rpx auto;width:200rpx}
+.list {background:white;border-radius:22rpx;padding:0 18rpx}
+.row {border-bottom:1rpx solid #e5edf4;padding:19rpx 0}
+.row:last-child {border:0}
+.label {font-weight:600}
+.result {flex:1;text-align:right;color:#415676;font-size:25rpx}
+.mark {font-weight:700;color:#00794f;margin-left:14rpx}
+.warn,.warn .result,.warn .mark {color:#b83b19}
+button {color:white;background:#2D528E;font-size:30rpx}

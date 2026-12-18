@@ -1,0 +1,19 @@
+<view class="page">
+  <view class="tag">本机演练 · 原生选图</view>
+  <view class="head">相册手动选图</view>
+  <view class="note">只选测试图。图片只在本页处理，不提交球台网。审核结果由本机模拟。</view>
+  <view class="panel" wx:for="{{rows}}" wx:key="kind">
+    <view class="line"><text class="name">{{item.name}}</text><text class="count">已加载 {{item.count}} 次</text></view>
+    <view class="status">{{item.status}} <text wx:if="{{item.count}}">· 上次 {{item.size}}</text></view>
+    <view class="result">{{item.result||'等待核对'}}</view>
+    <block wx:if="{{item.kind==='avatar'}}">
+      <button wx:for="{{[pickKey]}}" wx:for-item="key" wx:key="*this" data-pick-key="{{key}}" open-type="chooseAvatar" bindtap="beginAvatar" bindchooseavatar="avatar" binderror="avatarError">选择蓝色头像</button>
+    </block>
+    <button class="green" wx:else bindtap="poster">选择绿色海报</button>
+  </view>
+  <view wx:if="{{state}}" class="live">
+    <view wx:for="{{state.queue}}" wx:key="reviewKey"><!-- review-image --></view>
+  </view>
+  <view class="note">{{hint}}</view>
+  <button class="reset" bindtap="reset">清空本页结果</button>
+</view>

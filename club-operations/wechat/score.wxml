@@ -1,0 +1,9 @@
+    <view wx:if="{{editor.games}}">
+      <view class="score-row score-header"><text>局次</text><text>{{editor.matchNames[0]}}</text><text>{{editor.matchNames[1]}}</text></view>
+      <view wx:for="{{editor.games}}" wx:for-item="game" wx:for-index="gameIndex" wx:key="number" class="score-row">
+        <text>第 {{gameIndex + 1}} 局</text>
+        <input class="control score-input" type="number" value="{{game.scores[0]}}" data-game="{{gameIndex}}" data-side="0" bindinput="changeScore"/>
+        <input class="control score-input" type="number" value="{{game.scores[1]}}" data-game="{{gameIndex}}" data-side="1" bindinput="changeScore"/>
+      </view>
+    </view>
+

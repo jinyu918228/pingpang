@@ -1,0 +1,275 @@
+diff --git a/cloudrun/database.js b/cloudrun/database.js
+--- a/cloudrun/database.js
++++ b/cloudrun/database.js
+@@ -25,6 +25,8 @@
+   const ca = env.MYSQL_SSL_CA?.replace(/\\n/g, '\n');
+   const pool = mysql.createPool({
+     host, port, user, password, database,
++    // mysql2 does not reap idle sockets when maxIdle equals connectionLimit.
++    connectionLimit: 10, maxIdle: 3, idleTimeout: 60_000, connectTimeout: 10_000,
+     charset: 'utf8mb4', timezone: 'Z',
+     ssl: ca || env.MYSQL_SSL === 'true' ? { ca, rejectUnauthorized: true, verifyIdentity: true } : undefined,
+     serverPublicKey: env.MYSQL_SERVER_PUBLIC_KEY?.replace(/\\n/g, '\n'),
+diff --git a/cloudrun/features/errors.js b/cloudrun/features/errors.js
+--- a/cloudrun/features/errors.js
++++ b/cloudrun/features/errors.js
+@@ -13,9 +13,21 @@
+   throw new BusinessError(status, message);
+ }
+ 
++// Only emit fixed codes. Never log the message, stack, address, request or SQL.
++const transient = new Set(['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE',
++  'EAI_AGAIN', 'PROTOCOL_CONNECTION_LOST', 'PROTOCOL_SEQUENCE_TIMEOUT']);
++export function connectionFailure(error) {
++  return transient.has(error?.code) ? error.code : null;
++}
++
+ export function publicError(error) {
+   if (error instanceof BusinessError) return {status: error.status, message: error.message};
+   if (error?.code === 'ER_DUP_ENTRY') return {status: 409, message: '记录已存在或重复操作'};
++  const code = connectionFailure(error);
++  if (code) {
++    console.error('请求连接异常', code);
++    return {status:503, code:'TEMPORARY_CONNECTION', message:'服务连接中断，请刷新核对当前状态'};
++  }
+   console.error('处理请求失败');
+   return {status: 500, message: '服务器暂时无法处理请求'};
+ }
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -52,7 +52,7 @@
+ } from './rules.js';
+ 
+ import {checkServer, checkGateway} from './guard.js';
+-import { fail, publicError, installFatalGuard } from './features/errors.js';
++import { fail, publicError, installFatalGuard, connectionFailure } from './features/errors.js';
+ let pool;
+ const derive = promisify(scrypt);
+ const digest = value => createHash('sha256').update(value).digest('hex');
+@@ -2098,14 +2098,39 @@
+     [playerId,event.id,'比分更正 · 第 '+match.id+' 场',(JSON.stringify(match.games)+' → '+JSON.stringify(games)+' '+reason).slice(0,500)]);
+ }
+ 
++// Only connection acquisition and the first read are safe to replay here.
++// Never retry the migration, a transaction or a user action.
++async function openForMigration() {
++  const started = Date.now();
++  const delays = [500, 1500];
++  for (let attempt = 0; ; attempt++) {
++    let db;
++    try {
++      db = await pool.getConnection();
++      const info = await row(db, 'SELECT VERSION() AS version, DATABASE() AS db_name');
++      return {db, info};
++    } catch (error) {
++      db?.destroy();
++      const code = connectionFailure(error);
++      if (!code) throw error;
++      const elapsed = Date.now() - started;
++      console.error('数据库初连失败', code, '第', attempt + 1, '次，累计毫秒', elapsed);
++      const delay = delays[attempt];
++      if (!delay || elapsed + delay > 12000) throw error;
++      await new Promise(resolve => setTimeout(resolve, delay));
++    }
++  }
++}
++
+ // MySQL DDL commits independently. Idempotent statements plus a per-database lock allow
+ // a restarted deployment to finish initialization without racing another container.
+ async function migrate() {
+   const schema = (await Promise.all(['schema.sql','features/core.sql','features/team.sql','features/draw.sql','features/event.sql','features/identity.sql','features/privacy.sql']
+     .map(file => readFile(new URL(file,import.meta.url),'utf8')))).join('\n');
+-  const migration = await pool.getConnection();
++  const {db:migration, info} = await openForMigration();
+   try {
+-    const { version, db_name } = await row(migration, 'SELECT VERSION() AS version, DATABASE() AS db_name');
++    const { version, db_name } = info;
++    console.log('数据库初连成功，启动后毫秒', Date.now() - bootTime);
+     const [major, minor, patch] = version.split(/[.-]/).slice(0, 3).map(Number);
+     if (/mariadb/i.test(version) || !(major > 8 || (major === 8 && (minor > 0 || patch >= 16)))) {
+       throw new Error(`当前数据库版本为 ${version}，请在微信云托管选择 MySQL 8.0.16 或以上版本`);
+@@ -2174,9 +2199,9 @@
+     res.end(JSON.stringify(await api(req, res, path, urlObj)));
+   } catch (error) {
+     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+-    const {status, message} = publicError(error);
++    const {status, message, code} = publicError(error);
+     res.statusCode = status;
+-    res.end(JSON.stringify({error: message}));
++    res.end(JSON.stringify({error: message, code}));
+   }
+ }
+ 
+@@ -2208,7 +2233,12 @@
+   let running, catchUp=true;
+   const run = () => {
+     if (!running) running=Promise.resolve().then(()=>task(catchUp))
+-      .then(()=>{catchUp=false;},()=>{catchUp=true;console.error(failure);})
++      .then(()=>{catchUp=false;},error=>{
++        catchUp=true;
++        const code=connectionFailure(error);
++        if(code) console.error(failure,code);
++        else console.error(failure);
++      })
+       .finally(()=>{running=null;});
+     return running;
+   };
+@@ -2225,10 +2255,12 @@
+ }
+ 
+ installFatalGuard();
++const bootTime = Date.now();
+ try {
+   checkServer(process.env);
+   pool = createDatabasePool();
+   await migrate();
++  console.log('数据库初始化完成，启动后毫秒', Date.now() - bootTime);
+   const purgeReviews = schedule(3600000,
+     () => pool.execute('DELETE FROM content_checks WHERE created_at<=NOW()-INTERVAL 7 DAY'), '内容审核到期清理失败');
+   const purgeEvidence = schedule(3600000, cleanEvidence, '认证及申诉材料到期清理失败');
+@@ -2249,6 +2281,7 @@
+   process.once('SIGINT', shutdown);
+   const port = Number(process.env.PORT || 3000);
+   server.listen(port, process.env.HOST || '0.0.0.0', () => {
++    console.log('服务就绪，启动后毫秒', Date.now() - bootTime);
+     console.log(`球台网 V2 全国积分竞技系统已启动，端口 ${port}`);
+   });
+ } catch {
+diff --git a/wechat/api.js b/wechat/api.js
+--- a/wechat/api.js
++++ b/wechat/api.js
+@@ -37,7 +37,14 @@
+ const policy='2.0.4';
+ const changes='手选地区还用于同城筛选、入驻核对和城市统计。搜索词发到云端查找相关内容。认证和成绩申诉原件在最终办结满30天后清理。';
+ // Concurrent startup reads share one check. Cache only a verified version.
+-let policyCheck;
++let policyCheck, lastReachable;
++// A foreground page can sit idle through a service restart. Share the anonymous
++// version read before allowing the first action, without sending its payload.
++// Three observed container init-to-listen intervals were 30s. Only a cold
++// startup shares the longer window. An active session gets one short retry.
++const readDelays = [800, 2200, 4000, 5000, 8000, 12000];
++const quietMs = 5 * 60 * 1000;
++const wakeRead = /^(?:privacy\/status|meta|me|(?:official|draw)\/\d+|matches\?eventId=\d+)$/;
+ function verifyPolicy() {
+   if (!policyCheck) {
+     policyCheck = request('privacy/version').then(version => {
+@@ -118,6 +125,11 @@
+   const initialRevision=accountRevision;
+   const versionRead = path === 'privacy/version' && data === undefined;
+   if (!versionRead) {
++    const idle = lastReachable != null && Date.now()-lastReachable >= quietMs;
++    if (idle) {
++      lastReachable = null;
++      policyCheck = null;
++    }
+     await verifyPolicy();
+     if(initialRevision!==accountRevision)throw Error('账号已切换，请重新加载');
+   }
+@@ -142,29 +154,49 @@
+   const method = data === undefined ? 'GET' : 'POST';
+   let response;
+   if (!wx.cloud || !wx.cloud.callContainer) throw new Error('请更新微信后再访问赛事服务');
+-  // Only replay startup reads, never an action or an explicit business error.
++  // Retry only named reads. Never replay a POST, even if the reply was lost.
+   const currentEvents = /^events\?view=current(?:&focus=\d+)?$/.test(path);
+-  const retryRead = method === 'GET' && (versionRead || path === 'me' || currentEvents);
+-  for (let attempt = 0; attempt < 2; attempt++) {
+-    if (attempt) {
+-      await new Promise(resolve => setTimeout(resolve, 800));
++  const retryRead = method === 'GET' && (versionRead || currentEvents || wakeRead.test(path));
++  const started = Date.now();
++  const cold = lastReachable == null || started-lastReachable >= quietMs;
++  for (let attempt = 0; ; attempt++) {
++    try {
++      response = await send(path,method,session,data);
++    } catch (err) {
++      // Only classify a known signal. Never show raw gateway or SDK messages.
++      response = /\bSERVICE_NOT_READY\b/.test(String(err?.errMsg || err?.message || ''))
++        ? {statusCode:503, data:{code:'SERVICE_NOT_READY'}} : null;
++    }
++    const unavailable = !response?.statusCode || [502,503,504].includes(response.statusCode);
++    if (!unavailable) {
++      if (response.statusCode >= 200 && response.statusCode < 300) lastReachable = Date.now();
++      break;
++    }
++    const interrupted = response?.statusCode===503 && response?.data?.code==='TEMPORARY_CONNECTION';
++    const starting = response?.data?.code==='SERVICE_NOT_READY' || response?.data?.error==='SERVICE_NOT_READY';
++    const transient = interrupted || starting || !response?.data?.error;
++    const remaining = 32000 - (Date.now()-started);
++    if (retryRead && transient && attempt < (cold || starting ? readDelays.length : 1) && remaining > 0) {
++      if (attempt===1) wx.showToast?.({title:'正在连接赛事服务，首次启动可能需要约半分钟',icon:'none',duration:3000});
++      await new Promise(resolve => setTimeout(resolve, Math.min(readDelays[attempt],remaining)));
+       checkAccount();
+-      if (!versionRead && (revision !== accountRevision || session !== wx.getStorageSync(sessionKey))) {
++      if (revision !== accountRevision || (!versionRead && session !== wx.getStorageSync(sessionKey))) {
+         throw Error('登录状态已更新，请重新加载');
+       }
+-    }
+-    try {
+-      response = await send(path,method,session,data);
+-    } catch {
+-      response = null;
+-    }
+-    const unavailable = !response?.statusCode || [502,503,504].includes(response.statusCode);
+-    if (!unavailable) break;
+-    if (retryRead && !attempt && !response?.data?.error) continue;
++      // The OS may suspend a scheduled callback while the app is in the background.
++      if (Date.now()-started < 35000) continue;
++    }
++    const stage = starting ? '服务启动中' : interrupted ? '服务连接中断' :
++      response?.statusCode ? '网关 '+response.statusCode : '未收到响应';
++    if (method==='POST' && transient) {
++      throw Object.assign(connectionError('云端连接失败（'+stage+'），提交结果未确认，请先刷新核对，勿重复提交'),{uncertainWrite:true});
++    }
++    if (starting) throw connectionError('赛事服务仍在启动，请稍后下拉刷新');
+     if (versionRead && response?.statusCode) throw Error('暂时无法核对隐私协议，请稍后重试');
+     const reason = versionRead ? '未能核对隐私协议' : path === 'me' ? '未能读取账号信息' :
+-      currentEvents ? '未能加载近期赛事' : '请检查网络';
+-    throw connectionError(response?.data?.error || '云端连接失败，' + reason + '，请稍后重试');
++      currentEvents ? '未能加载近期赛事' : path.startsWith('official/') ? '未能读取现场分工' :
++      path.startsWith('draw/') ? '未能读取赛程' : '请检查网络';
++    throw connectionError(response?.data?.error || '云端连接失败（'+stage+'），' + reason + '，请稍后重试');
+   }
+   if (versionRead && response?.statusCode !== 200) {
+     if ([401,403].includes(response?.statusCode)) throw Error('隐私服务访问受限，请联系平台');
+diff --git a/wechat/pages/official/index.js b/wechat/pages/official/index.js
+--- a/wechat/pages/official/index.js
++++ b/wechat/pages/official/index.js
+@@ -7,24 +7,32 @@
+   onShow(){theme.apply(this);this.refresh();},
+   async onPullDownRefresh(){await this.refresh(); wx.stopPullDownRefresh();},
+   async refresh(){
++    const revision=this.revision=(this.revision||0)+1;
+     try {
+       const c=await api('official/'+this.id);
++      if(revision!==this.revision)return;
+       const staff=c.staff.map(o=>({...o,role:o.duty==='score'?'记分员':'裁判',range:o.scope==='event'?'整场':o.scope==='table'?o.target+' 号台':'对局 #'+o.target}));
+       this.setData({...c,staff,mode:modes.indexOf(c.mode),error:''});
+-    }catch(e){this.setData({error:e.message,title:'',staff:[],ended:true,number:'',target:''});}
++    }catch(e){if(revision===this.revision)this.setData({error:e.message,title:'',staff:[],ended:true,number:'',target:''});}
+   },
+   input(e){const key=e.currentTarget.dataset.key;this.setData({[key]:['scope','mode','duty'].includes(key)?Number(e.detail.value):e.detail.value});},
+   async save(e){
+-    if(this.data.busy)return;
++    if(this.data.busy||this.data.ended||!this.data.title)return;
+     const {action,id}=e.currentTarget.dataset;
+     const {mode,double_check,duty,scope,target,number}=this.data;
+     if(action==='revoke'&&!(await wx.showModal({title:'撤销现场授权',content:'撤销后立即失效，已确认成绩保留。'})).confirm)return;
+     const payload=action==='mode'?{mode:modes[mode],double_check}:action==='grant'?{number,duty:duty?'ref':'score',scope:scopes[scope],target}:{staffId:id};
++    this.revision=(this.revision||0)+1;
+     this.setData({busy:true});
+     try{
+       await api('official/'+this.id+'/'+action,payload);
+       this.setData({number:'',target:''});
+       await this.refresh();wx.showToast({title:'已保存'});
+-    }catch(e){this.setData({error:e.message});}finally{this.setData({busy:false});}
++    }catch(e){
++      if(e.uncertainWrite){
++        this.revision++;
++        this.setData({error:e.message,title:'',staff:[],ended:true,number:'',target:''});
++      }else this.setData({error:e.message});
++    }finally{this.setData({busy:false});}
+   },
+ });

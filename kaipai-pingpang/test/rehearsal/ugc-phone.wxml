@@ -1,0 +1,26 @@
+<view class="page">
+  <view class="line"><text class="tag">本机演练 · 虚拟账号</text><text class="count">{{passed}} / 9</text></view>
+  <view class="title">{{phase}}</view>
+  <view class="track"><view style="width:{{passed*100/9}}%"></view></view>
+  <view class="caption">内置样图 · 本机压缩与显示 · 模拟选图和审核</view>
+  <view wx:if="{{state && state.queue.length}}" class="stage">
+    <view wx:for="{{state.queue}}" wx:key="reviewKey">
+      <!-- review-image -->
+    </view>
+  </view>
+  <view wx:if="{{avatar || poster}}" class="pictures">
+    <view wx:if="{{avatar}}" class="tiles">
+      <image class="av" src="{{avatar}}"/><image wx:if="{{avatarB}}" class="av" src="{{avatarB}}"/>
+    </view>
+    <view wx:if="{{poster}}" class="tiles">
+      <image class="po" src="{{poster}}"/><image wx:if="{{posterB}}" class="po" src="{{posterB}}"/>
+    </view>
+  </view>
+  <view class="list">
+    <view wx:for="{{rows}}" wx:key="label" class="line row {{item.ok?'':'warn'}}">
+      <text class="label">{{item.label}}</text><text class="result">{{item.detail}}</text><text class="mark">{{item.ok?'✓':'!'}}</text>
+    </view>
+  </view>
+  <view class="caption">不读取相册 · 不上传图片 · 不连接业务服务</view>
+  <button wx:if="{{done}}" bindtap="start">重新演练</button>
+</view>

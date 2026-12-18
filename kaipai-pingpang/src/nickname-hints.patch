@@ -1,0 +1,54 @@
+diff --git a/wechat/pages/auth/index.wxml b/wechat/pages/auth/index.wxml
+--- a/wechat/pages/auth/index.wxml
++++ b/wechat/pages/auth/index.wxml
+@@ -41,7 +41,7 @@
+     <view class="field">
+       <view class="field-label">球场昵称（公开需单独授权，可留空）</view>
+       <input class="control" maxlength="30" placeholder="新用户留空使用系统昵称" placeholder-class="control-placeholder" value="{{nickname}}" data-key="nickname" bindinput="onInput"/>
+-      <view wx:if="{{me.review_status === 'incomplete'}}" class="sub-text">自填昵称可能需要人工审核。留空也能完成登记。</view>
++      <view class="sub-text">昵称如需审核，通过后请回本页重新提交相同昵称。也可先留空提交资料，之后若要使用该昵称，请在「我的」点击昵称重新送审。</view>
+     </view>
+ 
+     <view class="field">
+diff --git a/wechat/pages/privacy/index.js b/wechat/pages/privacy/index.js
+--- a/wechat/pages/privacy/index.js
++++ b/wechat/pages/privacy/index.js
+@@ -18,6 +18,17 @@
+   if(scope.includes('team'))return '队伍名称';
+   return '球场昵称';
+ }
++// The same nickname needs separate approval for registration and profile edits.
++function myCheck({id,scope,decision}){
++  const registration=scope==='/api/reapply', profile=scope==='/api/profile';
++  const label=registration?'参赛登记昵称':profile?'「我的」修改昵称':title(scope);
++  let status=labels[decision];
++  if(decision==='allow'){
++    if(registration)status='已通过。若登记表仍可编辑，请回参赛登记页重新提交相同昵称';
++    if(profile)status='已通过。请在「我的」点击昵称，重新提交相同昵称';
++  }
++  return {id,label,status};
++}
+ Page({
+   data:{largeFont:false,canOpenGuide:typeof wx.openPrivacyContract==='function',state:null,error:'',busy:false,
+     code:'',number:'',challenge:'',tab:'policy',showLogin:false},
+@@ -35,7 +46,8 @@
+     try{
+       const state=await api('privacy');
+       if(rev!==this.serial||owner!==api.currentPlayerId())return;
+-      state.checks=state.checks.map(x=>({id:x.id,label:title(x.scope),status:labels[x.decision]}));
++      state.registrationHint=state.checks.some(x=>x.scope==='/api/reapply' && ['pending','allow'].includes(x.decision));
++      state.checks=state.checks.map(myCheck);
+       // Refreshing must create a new image node, even for the same submission.
+       state.queue=state.queue.map(x=>{
+         const {text,image}=JSON.parse(x.sample);
+diff --git a/wechat/pages/privacy/index.wxml b/wechat/pages/privacy/index.wxml
+--- a/wechat/pages/privacy/index.wxml
++++ b/wechat/pages/privacy/index.wxml
+@@ -75,6 +75,7 @@
+       </block>
+       <navigator wx:if="{{state.ready}}" url="/pages/auth/index">前往参赛登记 ›</navigator>
+       <view wx:if="{{state.checks.length}}" class="heading">近七天的内容审核</view>
++      <view wx:if="{{state.registrationHint}}" class="sub-text">登记页的审核结果只在该页有效。若登记时没填昵称，之后想用送审的昵称，请在「我的」点击昵称重新送审。</view>
+       <view wx:for="{{state.checks}}" wx:key="id">{{item.label}} #{{item.id}} · {{item.status}}</view>
+       <button wx:if="{{state.acceptedVersion}}" class="plain" bindtap="act" data-action="withdraw">撤回协议同意并退出</button>
+       <button class="plain danger" bindtap="act" data-action="delete">删除个人资料，保留微信关联</button>

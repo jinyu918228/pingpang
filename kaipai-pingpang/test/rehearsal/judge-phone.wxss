@@ -1,0 +1,15 @@
+.safe { color:var(--accent); margin:6rpx 0 22rpx; font-size:var(--fs-sm); }
+.safe text:first-child, .success { font-weight:600; }
+.safe text:first-child { background:var(--accent-soft); border-radius:12rpx; padding:8rpx 18rpx; }
+.draw-hero { padding:30rpx; }
+.draw-name { margin-bottom:16rpx; }
+.instruction { margin:8rpx 0 24rpx; color:var(--text-sub); }
+.draw-row button { flex:1; }
+.draw-game { margin:8rpx 0 0; }
+.draw-game .control { background:var(--surface); }
+.done { background:var(--wx-green-soft); }
+.done .heading { margin-bottom:12rpx; }
+.done .heading,.success { color:var(--wx-green); }
+.receipt { border-top:1px solid var(--line-strong); margin-top:16rpx; padding-top:16rpx; }
+.receipt view + view { margin-top:6rpx; }
+#reset { width:100%; }

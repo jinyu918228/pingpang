@@ -1,0 +1,85 @@
+diff --git a/wechat/pages/events/index.js b/wechat/pages/events/index.js
+--- a/wechat/pages/events/index.js
++++ b/wechat/pages/events/index.js
+@@ -96,16 +96,18 @@
+   },
+ 
+   onShareAppMessage({ target } = {}) {
+-    const id = target && target.dataset.id;
++    const id = target?.dataset?.id;
++    const imageUrl = '/assets/share.png';
+     const event = [...this.data.events,...this.data.history].find(ev => ev.id === Number(id));
+-    return event ? { title: event.title + ' · ' + (event.live ? '随到随打' : event.city || '球台网'), path: '/pages/events/index?event=' + event.id }
+-      : { title: '球台网 · 赛事', path: '/pages/events/index' };
++    return event ? { imageUrl, title: event.title + ' · ' + (event.live ? '随到随打' : event.city || '球台网'), path: '/pages/events/index?event=' + event.id }
++      : { imageUrl, title: '球台网 · 赛事', path: '/pages/events/index' };
+   },
+ 
+   onLoad(options = {}) {
+     const id=Number(options.event);
+     if (Number.isSafeInteger(id) && id>0) {
+       this.invitedId=id;
++      this.freshInvite=true;
+       this.setData({expandedEvent:id});
+     }
+     this.onKeyboardHeight = ({ height }) => {
+@@ -118,6 +120,11 @@
+   onShow() {
+     theme.apply(this);
+     this.current(this.owner);
++    // An explicit invitation wins once. Later tab changes use their own navigation state.
++    if (this.freshInvite) {
++      this.freshInvite=false;
++      for (const key of ['my-events','draw-focus-event','publish-club-id']) wx.removeStorageSync(key);
++    }
+     if (wx.getStorageSync('my-events')) {
+       wx.removeStorageSync('my-events');
+       this.invitedId=null;
+diff --git a/wechat/pages/team/index.js b/wechat/pages/team/index.js
+--- a/wechat/pages/team/index.js
++++ b/wechat/pages/team/index.js
+@@ -43,7 +43,7 @@
+   onUnload() { clearInterval(this.timer); },
+   onPullDownRefresh() { this.refresh().finally(() => wx.stopPullDownRefresh()); },
+   onShareAppMessage() {
+-    return {title:this.data.event ? this.data.event.title : '球台网 · 团体赛',path:'/pages/team/index?eventId=' + this.id};
++    return {imageUrl:'/assets/share.png',title:this.data.event ? this.data.event.title : '球台网 · 团体赛',path:'/pages/team/index?eventId=' + this.id};
+   },
+   login() { wx.navigateTo({url:'/pages/auth/index'}); },
+   async refresh() {
+diff --git a/wechat/pages/auth/index.js b/wechat/pages/auth/index.js
+--- a/wechat/pages/auth/index.js
++++ b/wechat/pages/auth/index.js
+@@ -110,7 +110,13 @@
+   },
+ 
+   backToEvents() {
+-    wx.switchTab({ url: '/pages/events/index' });
++    const events = () => wx.switchTab({ url: '/pages/events/index' });
++    const stack = typeof getCurrentPages === 'function' ? getCurrentPages() : [];
++    // Reuse the actual originating page. Never accept a redirect URL from a link.
++    if (stack[stack.length-2]?.route === 'pages/team/index') {
++      return wx.navigateBack({ delta: 1, fail: events });
++    }
++    return events();
+   },
+ 
+   async handleWechatLogin() {
+@@ -128,7 +134,7 @@
+       }
+       if (!authRes.needsProfile) {
+         wx.showToast({ title: '微信登录成功', icon: 'none' });
+-        wx.switchTab({ url: '/pages/events/index' });
++        this.backToEvents();
+         return;
+       }
+       wx.showToast({ title: '已微信登录，请补填资料', icon: 'none' });
+@@ -205,7 +211,7 @@
+         }
+       }
+       wx.showToast({ title: result.review_status === 'approved' ? '已登记，可报名' : '资料已提交复核', icon: 'none' });
+-      wx.switchTab({ url: '/pages/events/index' });
++      this.backToEvents();
+     } catch (err) {
+       this.setData({ error: err.message });
+     } finally {

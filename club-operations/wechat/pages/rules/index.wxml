@@ -1,0 +1,8 @@
+<view class="shell {{largeFont ? 'large-font' : ''}}">
+  <view wx:if="{{error}}" class="error">{{error}}<button class="plain sm" bindtap="load">重试</button></view>
+  <view wx:elif="{{!sections.length}}" class="empty">正在加载计分说明…</view>
+  <view wx:for="{{sections}}" wx:key="title" class="card">
+    <view class="heading rule-head">{{item.title}}</view>
+    <view wx:for="{{item.lines}}" wx:for-item="line" wx:key="*this" class="guide-line">{{line}}</view>
+  </view>
+</view>

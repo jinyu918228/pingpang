@@ -1,0 +1,89 @@
+diff --git a/wechat/pages/events/index.js b/wechat/pages/events/index.js
+--- a/wechat/pages/events/index.js
++++ b/wechat/pages/events/index.js
+@@ -173,7 +173,8 @@
+     this.openMatches=[];
+     this.currentRaw=null;
+     this.allHistory=[];
+-    this.setData({loaded:false,events:[],visibleEvents:[],history:[],featured:null,detailId:null,roster:[],
++    this.loadingPosters=null;
++    this.setData({loaded:false,events:[],visibleEvents:[],history:[],posters:{},featured:null,detailId:null,roster:[],
+       accounts:[],receipts:[],assignments:[],waitlist:[],matchRows:[],matchLoading:false,matchMore:false});
+   },
+ 
+@@ -263,28 +264,32 @@
+       const history=this.data.showHistory ? (this.allHistory || []).filter(includes) : [];
+       patch.history=history;
+     }
+-    const owner=this.owner;
++    const owner=this.owner, revision=this.revision;
+     this.setData(patch,()=>{
+-      if (owner!==this.owner) return;
++      if (owner!==this.owner || revision!==this.revision) return;
+       this.loadPosters(visibleEvents);
+-      if (patch.history) this.loadPosters(patch.history);
++      this.loadPosters(patch.history || this.data.history);
+     });
+   },
+ 
+   async loadPosters(events) {
+-    const owner=this.owner;
+-    if (!this.loadingPosters) this.loadingPosters=new Set();
++    const owner=this.owner, revision=this.revision;
++    if (!this.loadingPosters) this.loadingPosters=new Map();
+     const loading=this.loadingPosters;
+     const missing = events.filter(e=>e.has_poster && !this.data.posters[e.id]);
+     for (const event of missing) {
+-      if (owner!==this.owner) return;
+-      if (loading.has(event.id) || this.data.posters[event.id]) continue;
+-      loading.add(event.id);
++      if (owner!==this.owner || revision!==this.revision) return;
++      const id=String(event.id);
++      if (loading.has(id) || this.data.posters[id]) continue;
++      // 撤下又重发时，同一赛事的旧请求不能覆盖新图或解除新请求的占用。
++      const request={};
++      loading.set(id,request);
+       try {
+-        const {poster} = await api('event/'+event.id+'/poster');
+-        if (poster && this.current(owner)) this.setData({['posters.'+event.id]:poster});
++        const {poster} = await api('event/'+id+'/poster');
++        if (poster && this.loadingPosters?.get(id)===request && this.current(owner))
++          this.setData({['posters.'+id]:poster});
+       } catch { /* No cover: keep event facts readable. */ }
+-      finally { loading.delete(event.id); }
++      finally { if (loading.get(id)===request) loading.delete(id); }
+     }
+   },
+ 
+@@ -314,6 +319,7 @@
+       if (!this.canSubmit(owner)) return;
+       await api('event/'+id+'/poster',{poster});
+       if (!this.current(owner)) return;
++      this.loadingPosters?.delete(String(id));
+       this.setData({['posters.'+id]:poster});
+       await this.refresh();
+     } catch(err) {
+@@ -717,7 +723,22 @@
+       const managing=events.filter(c=>c.pending || c.canManage || c.desk);
+       const manage=managing.find(c=>c.pending) || managing[0];
+       if(!this.owner)this.owner={id};
+-      this.setData({ me, seasonName, events, loaded: true, loadError: '',
++      // 列表只标记有无海报。完整刷新重取可见图，轮询和翻页复用仍有效的图。
++      const covers={};
++      if (!poll && !historyOnly) {
++        this.loadingPosters=null;
++        covers.posters={};
++      } else {
++        const retained=poll || historyPage>1 ? events.concat(this.allHistory) : events;
++        const ids=new Set(retained.filter(c=>c.has_poster).map(c=>String(c.id)));
++        for (const id of Object.keys(this.data.posters)) {
++          if (!ids.has(id) && this.data.posters[id]) covers['posters.'+id]=null;
++        }
++        for (const id of this.loadingPosters?.keys() || []) {
++          if (!ids.has(id)) this.loadingPosters.delete(id);
++        }
++      }
++      this.setData({ ...covers, me, seasonName, events, loaded: true, loadError: '',
+         featured:featured && {id:featured.id,title:featured.title,info:featured.offerWhen?'候补确认至 '+featured.offerWhen:featured.confirmWhen?'重新确认至 '+featured.confirmWhen:featured.myInfo},
+         managerCount:managing.reduce((n,c)=>n+c.pending,0), managedEventId:manage?manage.id:0,managedTitle:manage?manage.title:'',
+         showHistory:showHistory||history.length>0,

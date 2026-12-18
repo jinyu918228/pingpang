@@ -8,12 +8,12 @@ import {purgeExpiredEvidence} from './features/retention.js';
 import {moderate,nicknameApproval} from './features/moderation.js';
 import {eventAlias,eventPlayer,initializeEventIdentity,maskMatch} from './features/event-identity.js';
 import { visible as isPublic, cardName, photoRef,acceptedPolicy,regionAllowed,playerCity,hasPlatformRole,isPlatformAdmin } from './features/public.js';
-import { awardSheet, awardCases, reviewAwards, authorizeAwards } from './features/awards.js';
-import {teamApi,hasTeamLock,resumeTeamAfterReview,settleTeamRubber} from './features/team.js';
+import { awardSheet, awardCases, reviewAwards, authorizeAwards, checkPlacementLimits, reconcileManualAwards } from './features/awards.js';
+import {teamApi,hasTeamLock,resumeTeamAfterReview,settleTeamRubber,teamResultSql} from './features/team.js';
 import { rollingPeak, rememberMatchClubs, hostedActivity, playerActivity, clubEventTotals } from './features/club-scores.js';
 import { changePenalty, penaltyList } from './features/club-penalties.js';
 import {drawApi,refreshDrawResults} from './features/draw.js';
-import {eventApi,releaseExpired,eventReminders,saveAccess,checkAccess,publication,recordPublisher,advanceWaitlist} from './features/event.js';
+import {eventApi,releaseExpired,eventReminders,saveAccess,checkAccess,checkHostOpen,publication,recordPublisher,advanceWaitlist,eventFee} from './features/event.js';
 import {settings as drawSettings} from './features/draw-engine.js';
 import {communityApi,flagReview,reviewPlayers} from './features/community.js';
 import {scoreContexts,numberOf,officialApi,scoreRights,scoreContext,applyScore,manualExitActions,applyManualExit} from './features/official.js';
@@ -105,18 +105,25 @@ function application(data) {
 
 async function transaction(run, borrowed) {
   const db = borrowed ?? await pool.getConnection();
+  let reusable = true;
   try {
     await db.beginTransaction();
     const result = await run(db);
     await db.commit();
     return result;
   } catch (error) {
-    await db.rollback();
+    // A closed connection may reject rollback as well. Preserve the original
+    // failure so the client knows a commit may have reached the database.
+    try { await db.rollback(); }
+    catch { reusable = false; }
     if (['ER_LOCK_DEADLOCK','ER_LOCK_WAIT_TIMEOUT'].includes(error?.code))
       fail(409,'有其他操作正在处理，本次未完成，请刷新后重试');
     throw error;
   } finally {
-    if (!borrowed) db.release();
+    if (!borrowed) {
+      if (reusable) db.release();
+      else db.destroy();
+    }
   }
 }
 
@@ -400,6 +407,7 @@ async function awardSeasonPoints(db,event,live,data,actor,approved=false) {
   if (team && podium.has('champion') && podium.get('champion') === podium.get('runner_up')) {
     fail(409, '同队不能同时登记为冠军和亚军');
   }
+  if (!team) checkPlacementLimits(standings,fail);
   const outcome=await authorizeAwards(db,{event,live,prior,changes,data,actor,approved,fail,clean,rows,row,digest});
   if(outcome)return outcome;
 
@@ -1170,7 +1178,8 @@ async function api(req, res, path, urlObj) {
       const events = await rows(
         pool,
         `SELECT e.*, COALESCE(eh.name,c.name) AS club_name, c.star_level AS club_star, c.org_type AS club_type,
-                ${compact?`${elapsed} AS elapsed,
+                EXISTS(SELECT 1 FROM club_closures cc WHERE cc.club_id=e.club_id) AS host_closed,
+                ${compact?`${elapsed} AS elapsed,${teamResultSql} AS team_result,
                   (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id) AS pairing_count,
                   (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id AND m.status<>'void') AS nonvoid_count,
                   (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id AND m.status='void' AND m.dispute='manual-exit') AS exit_count,
@@ -1725,7 +1734,7 @@ async function api(req, res, path, urlObj) {
     const format = data.format === 'team' ? 'team' : 'singles';
     if (format==='team' && data.team_mode!==true) fail(400,'新团体赛请按队报名，请更新小程序并确认队数');
     const bestOf = Number(data.best_of) === 5 ? 5 : 3;
-    const feeYuan = nonNegInt(data.fee_yuan, 0);
+    const feeYuan = eventFee(data.fee_yuan ?? 0, fail);
     const rewardType = ['honor', 'supplies', 'tickets', 'sponsored_cash'].includes(data.reward_type)
       ? data.reward_type
       : 'supplies';
@@ -1821,6 +1830,7 @@ async function api(req, res, path, urlObj) {
       const closed = event.deadline <= new Date();
       const status = await row(db, 'SELECT cancelled_at,ended_at FROM event_control WHERE event_id=?', [id]);
       if (status?.cancelled_at || (status?.ended_at && action !== 'award-qp')) fail(409,'赛事已取消或结束');
+      if (['join','waitlist','accept-seat','open-live'].includes(action)) await checkHostOpen(db,event.club_id,row,fail);
       await releaseExpired(db,id);
       const standby=await advanceWaitlist(db,id);
       if(action==='drop-seat') {
@@ -2096,6 +2106,7 @@ async function applyCorrection(db,event,match,games,reason,actor,decision) {
   for(const playerId of [match.a,match.b]) await db.execute(
     'INSERT INTO notices(player_id,event_id,title,detail) VALUES (?,?,?,?)',
     [playerId,event.id,'比分更正 · 第 '+match.id+' 场',(JSON.stringify(match.games)+' → '+JSON.stringify(games)+' '+reason).slice(0,500)]);
+  return reconcileManualAwards(db,{event,match,games,actor,row,rows});
 }
 
 // Only connection acquisition and the first read are safe to replay here.

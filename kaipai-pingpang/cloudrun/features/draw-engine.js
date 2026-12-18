@@ -417,6 +417,8 @@ export function correctionPlan(draw,results) {
         const same=fresh?.stage===old.stage && candidate?.a===g.a && candidate.b===g.b && !!candidate.bronze===!!g.bronze;
         if (same) {
           if (g.match) candidate.match=g.match;
+          if (g.reported) candidate.reported=g.reported;
+          if (g.reportedBy) candidate.reportedBy=g.reportedBy;
           continue;
         }
         affected.push({wave:i+1,table:t+1,match:g.match});
@@ -449,6 +451,20 @@ export function correctionPlan(draw,results) {
 }
 
 const bronzePoints={T1:[20,16],T2:[50,40],T3:[120,100],T4:[290,230],T5:[500,400]};
+// A correction at an earlier event can replay the ledger after this draw ended.
+// Refresh only the QR totals, leaving the signed-off ranks and season points intact.
+export function withRatingDeltas(table,results) {
+  const totals=new Map();
+  for (const m of results) {
+    if (m.status!=='confirmed') continue;
+    for (const side of ['a','b']) {
+      const id=m[side];
+      totals.set(id,(totals.get(id)??0)+Number(m[side+'_delta']??0));
+    }
+  }
+  return table.map(p=>({...p,delta:totals.get(p.id)??0}));
+}
+
 export function finalTable(sheet,results,c,tier) {
   const placed=new Map();
   const {ranks}=resolveGroups(sheet,results,c);
@@ -466,7 +482,7 @@ export function finalTable(sheet,results,c,tier) {
       placed.set(bronze.a===bronze.win?bronze.b:bronze.a,4);
     }
   }
-  return sheet.ids.map(id=>{
+  const table=sheet.ids.map(id=>{
     const rank=placed.get(id)??null;
     const actual=results.filter(r=>r.status==='confirmed' && (r.a===id||r.b===id));
     const wins=actual.filter(r=>r.win===id).length;
@@ -475,7 +491,7 @@ export function finalTable(sheet,results,c,tier) {
     let points=qpForPlacement(tier,placement);
     if ([3,4].includes(rank) && (c.mode==='league'||results.some(m=>m.bronze))) points=bronzePoints[tier]?.[rank-3]??0;
     if (!actual.length || sheet.withdrawn.includes(id)) points=0;
-    const delta=actual.reduce((sum,r)=>sum+Number((r.a===id?r.a_delta:r.b_delta)??0),0);
-    return {id,rank,placement,points,wins,losses:actual.length-wins,delta,withdrawn:sheet.withdrawn.includes(id)};
+    return {id,rank,placement,points,wins,losses:actual.length-wins,withdrawn:sheet.withdrawn.includes(id)};
   }).sort((x,y)=>(x.rank??Infinity)-(y.rank??Infinity)||x.id-y.id);
+  return withRatingDeltas(table,results);
 }

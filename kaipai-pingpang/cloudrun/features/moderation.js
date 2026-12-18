@@ -46,12 +46,12 @@ async function withCheckLock({pool,row,fail},key,run){
       fail(409,'内容正在检测，请勿重复提交');
     }
     if(lock?.acquired!==1)throw Error('审核锁不可用');
-    try{
-      return await run(db);
-    }finally{
-      const result=await row(db,'SELECT RELEASE_LOCK(?) AS released',[key]);
-      reusable=result?.released===1;
-    }
+    // On failure discard this session and its named lock. A second query on
+    // a broken connection would hide the transaction's original error.
+    const value=await run(db);
+    const result=await row(db,'SELECT RELEASE_LOCK(?) AS released',[key]);
+    reusable=result?.released===1;
+    return value;
   }finally{
     // Never return a connection with an uncertain lock state to the pool.
     if(reusable)db.release(); else db.destroy();

@@ -20,7 +20,7 @@ const choice = (key,label,items,selected) => {
   return {...select(key,label,options),value:opt.id,display:opt.nickname};
 };
 const duration = (key,label,hours,selected) => choice(key,label,hours.map(n=>[n,n+' 小时']),selected);
-const feeField = value => field('fee_yuan', '赛务费（元，免费填 0）', 'number', value);
+const feeField = value => field('fee_yuan', '赛务费（0 至 2000 元，免费填 0）', 'number', value);
 const playerOption = p => p.alias ? p : {...p,nickname:p.nickname+' · QT-'+String(p.id).padStart(8,'0')};
 const bib = (eventId,id)=>eventId+'-'+String(id).padStart(3,'0');
 const withBib = (m, me) => decorateMatch({...m,aBib:m.a_alias?'':bib(m.event_id,m.a),bBib:m.b_alias?'':bib(m.event_id,m.b)},me);
@@ -377,9 +377,7 @@ Page({
         if (!answer.confirm || !this.canSubmit(owner)) return;
         const number=String(answer.content || '').trim().toUpperCase();
         if (!/^QT-\d{8,10}$/.test(number)) throw new Error('请填写完整编号，例如 QT-00000001');
-        const player=await api('players/'+Number(number.slice(3)));
-        if (!this.current(owner)) return;
-        const check=await wxCall(wx.showModal,{title:'确认'+slot.label,content:player.nickname+' '+player.number+'\n'+
+        const check=await wxCall(wx.showModal,{title:'确认'+slot.label,content:'请与本人核对完整球员编号 '+number+'，确认无误后再指定。\n'+
           (duty==='desk'?'仅核对本场报名和签到，不含记分或收款。':'须已具备本场管理权限。')});
         if (!check.confirm || !this.canSubmit(owner)) return;
         data.number=number;
@@ -609,15 +607,15 @@ Page({
 
         let action = '';
         if ((ev.team_mode || (ev.format==='team' && closed)) && !ev.cancelled_at) action='team';
-        else if (ev.confirm_until && !ev.cancelled_at) action='reconfirm';
+        else if (ev.confirm_until && !ev.cancelled_at && !ev.host_closed) action='reconfirm';
         else if (!closed) {
           if (ev.joined) {
             if (!live) action = 'leave';
             else if (!ev.checked_in) action = 'check-in';
             else if (!active.some(m=>m.mine)) action = 'pause';
           }
-          else if (waitingMine) action=ev.offer_until?'accept-seat':'';
-          else if (!full || standby) {
+          else if (waitingMine && !ev.host_closed) action=ev.offer_until?'accept-seat':'';
+          else if (!ev.host_closed && (!full || standby)) {
             if (me && me.review_status !== 'approved') action = 'reviewStatus';
             else if (ev.eligible !== false && !restricted) action = full?'waitlist':'join';
           }
@@ -637,6 +635,9 @@ Page({
         } else if (ev.ended_at) {
           statusText = '已结束';
           tagClass = '';
+        } else if (ev.host_closed) {
+          statusText='主办方已停业';
+          tagClass='amber';
         } else if (waitingMine && !closed) {
           statusText=ev.offer_until?'候补待确认':'候补中';
           tagClass='amber';
@@ -665,13 +666,13 @@ Page({
         const quotaAmber = !closed && !ev.joined && remaining > 0 && remaining <= 4;
         const quotaText = (ev.team_mode ? '已占 ' : '已报 ') + ev.enrolled + '/' + ev.capacity + ' ' + unit + (quotaAmber ? ' · 余' + remaining + (ev.team_mode?'队':'位') : '');
         const mine=active.find(m=>m.mine);
-        const canChange=canManage && !ev.ended_at && !ev.cancelled_at && !live && ev.draw_phase!=='playing' && !nonvoid;
+        const canChange=canManage && !ev.ended_at && !ev.cancelled_at && !live && ev.draw_phase!=='playing' && !nonvoid && !ev.team_result;
 
         return {
           ...ev,
           live, active:live?active:[], awaitingScore: active.some(m=>m.status==='reported'),
           waitingForPlayer: ev.ready_count < 2, completed,
-          canOpen: canChange && !ev.draw_phase && !ev.wait_confirm && ev.ready_count !== undefined && ev.format === 'singles' && !pairingCount && !ev.qp_awarded_count,
+          canOpen: canChange && !ev.host_closed && !ev.draw_phase && !ev.wait_confirm && ev.ready_count !== undefined && ev.format === 'singles' && !pairingCount && !ev.qp_awarded_count,
           canChange,
           canDraw:Boolean(ev.format==='singles' && !ev.cancelled_at && !ev.opened_at && (ev.draw_phase || (!ev.ended_at && !pairingCount))),
           canWithdraw:ev.draw_phase!=='playing' && !ev.cancelled_at && !ev.ended_at && ev.format==='singles' && ev.joined && ev.changed_at && !live && !started && !nonvoid,
@@ -1074,6 +1075,11 @@ Page({
 
       if (data.startDay) data.starts_at = instant(data, 'start');
       if (data.endDay) data.deadline = instant(data, 'end');
+      if (['publish','change'].includes(action)) {
+        const fee=Number(data.fee_yuan);
+        if (!Number.isSafeInteger(fee) || fee<0 || (fee>2000 && !(action==='change' && fee===Number(event.fee_yuan))))
+          throw new Error('赛务费须为 0 至 2000 元的整数');
+      }
       if (['publish','change'].includes(action) && data.deadline && (Date.parse(data.deadline) <= Date.now() || data.deadline > data.starts_at)) {
         throw new Error('报名截止 ' + stamp(data.deadline) + ' 须晚于当前时间，且不晚于开赛 ' + stamp(data.starts_at) + '。请调整日期或时间。');
       }

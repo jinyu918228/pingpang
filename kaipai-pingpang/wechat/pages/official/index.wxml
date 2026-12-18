@@ -13,6 +13,7 @@
       <view wx:elif="{{mode===2}}" class="sub-text">有记分权限的参赛者可录入自己的比赛。双方各确认一次后，比分才生效。</view>
       <view wx:elif="{{double_check}}" class="sub-text">记分员直接确认与强制双人复核不能同时使用。</view>
       <view wx:if="{{mode===0 && double_check}}" class="sub-text">开启强制双人复核后，录入人不能确认。</view>
+      <view wx:if="{{double_check}}" class="sub-text">固定赛程的同分加赛、弃权和伤退须由两位未参加该场对局的管理员分别录入和复核。录错可退回重录。</view>
       <button disabled="{{busy || (mode===1 && double_check)}}" bindtap="save" data-action="mode">保存确认方式</button>
     </view>
     <view class="card">

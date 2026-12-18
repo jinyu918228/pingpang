@@ -69,6 +69,7 @@
       <view class="heading">{{item.label}}</view><view>{{item.subject}}</view>
       <view wx:if="{{item.comparison}}">{{item.comparison}}</view><view>{{item.detail}}</view>
       <view wx:if="{{item.payload.drawImpact}}" class="error">{{item.payload.drawImpact}}</view>
+      <view wx:if="{{item.payload.awardImpact}}" class="error">{{item.payload.awardImpact}}</view>
       <view wx:if="{{item.reply}}" class="sub-text">处理意见　{{item.reply}}</view>
       <view class="ops">
         <button wx:if="{{item.hasProof}}" class="plain sm" data-index="{{index}}" bindtap="evidence">查看材料</button>

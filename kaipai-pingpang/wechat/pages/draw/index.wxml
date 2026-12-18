@@ -80,8 +80,9 @@
         <view class="draw-row"><text class="tag blue">{{item.table_no}} 号台</text><text wx:if="{{item.bronze}}">季军赛</text><text class="sub-text">{{item.state}}</text></view>
         <view class="heading">{{item.pair}}</view>
         <view wx:if="{{item.score}}" class="draw-score">{{item.score}}</view>
-        <block wx:if="{{page.manager && !page.early && !page.pendingRuling && !item.win && !item.skip}}">
-          <button wx:if="{{page.stage==='tie'}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">{{item.reported?'复核单局':'登记加赛结果'}}</button>
+        <block wx:if="{{page.manager && !page.early && !page.pendingRuling && !item.win && !item.skip && item.a!==page.meId && item.b!==page.meId}}">
+          <button wx:if="{{item.reported}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">{{item.reported.by===page.meId?'等待复核 · 查看或退回':page.stage==='tie'?'复核单局':'复核弃权或伤退'}}</button>
+          <button wx:elif="{{page.stage==='tie'}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">登记加赛结果</button>
           <view wx:elif="{{item.status==='scheduled'}}" class="draw-row">
             <button class="plain sm" data-index="{{index}}" data-id="{{item.a}}" bindtap="openJudge">左方弃权</button>
             <button class="plain sm" data-index="{{index}}" data-id="{{item.b}}" bindtap="openJudge">右方弃权</button>
@@ -94,11 +95,21 @@
           <input class="control" type="number" data-key="a" value="{{judge.a}}" disabled="{{judge.pending}}" placeholder="左方" bindinput="judgeInput"/> 比
           <input class="control" type="number" data-key="b" value="{{judge.b}}" disabled="{{judge.pending}}" placeholder="右方" bindinput="judgeInput"/>
         </view>
+        <view wx:elif="{{judge.pending}}">
+          <view>原因　{{judge.reason}}</view>
+          <view>中断局分　{{judge.partial||'未开打'}}</view>
+        </view>
         <block wx:else>
           <input class="control" data-key="reason" placeholder="必填 · 缺席或伤退原因" maxlength="150" bindinput="judgeInput"/>
           <input class="control" data-key="partial" placeholder="中断局分，例 11:9 3:5，未打留空" bindinput="judgeInput"/>
         </block>
-        <view class="draw-row"><button disabled="{{busy}}" bindtap="submitJudge">核对提交</button><button class="plain" bindtap="cancelJudge">取消</button></view>
+        <view wx:if="{{judge.conflict}}" class="draw-alert">本场参赛者已录入，请退回后由其他管理员重录。</view>
+        <view wx:elif="{{judge.own}}" class="sub-text">请另一位未参加本场对局的管理员复核。</view>
+        <view class="row">
+          <button wx:if="{{!judge.own && !judge.conflict}}" disabled="{{busy}}" bindtap="submitJudge">{{judge.pending?'复核通过':'核对提交'}}</button>
+          <button wx:if="{{judge.pending}}" disabled="{{busy}}" class="plain" bindtap="returnJudge">退回重录</button>
+          <button class="plain" bindtap="cancelJudge">取消</button>
+        </view>
       </view>
       <view wx:if="{{page.upNext}}" class="draw-note">我的下一场 · 第 {{page.upNext.wave}} 批　{{page.upNext.pair}}</view>
       <button wx:if="{{!page.pendingRuling && page.stage!=='tie' && !page.action}}" bindtap="score">{{page.early?'返回赛事页':'去赛事页记分或核对'}}</button>
@@ -115,7 +126,7 @@
     </view>
     <view wx:if="{{page.standings.length}}" class="card">
       <view class="heading">{{page.ended?'最终成绩单':'结算预览'}}</view>
-      <view class="sub-text">水平分变化仅作汇总，结赛时不会重复计入。</view>
+      <view class="sub-text">水平分变化按最新积分流水汇总，结赛时不会重复计入。</view>
       <view wx:for="{{page.standings}}" wx:key="id" class="line">
         <view class="draw-row"><text>{{item.rankText}} · {{item.name}}</text><text class="tag blue">赛季 {{item.points}} 分</text></view>
         <view class="sub-text">{{item.wins}} 胜 {{item.losses}} 负<text wx:if="{{item.deltaText}}"> · 水平分 {{item.deltaText}}</text></view>

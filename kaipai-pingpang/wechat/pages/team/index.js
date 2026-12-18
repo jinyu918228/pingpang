@@ -61,7 +61,7 @@ Page({
         members:s.members.map(p=>({...p,label:person(p) + (p.entry_rating==null?'':' · ' + p.entry_rating + '分')})),
         pending:s.pending.map(option), missing:Math.max(0,(event.minimum_players || 0)-s.count),
       }));
-      const available = teams.filter(s=>s.state==='confirmed');
+      const available = teams.filter(s=>s.state==='confirmed' && !s.overLimit);
       const rulings = new Map((view.rulings || []).map(r=>[r.match_id,r]));
       const duels = view.duels.map(d => {
         const rubbers = games.filter(g=>g.team_match_id===d.id)
@@ -78,7 +78,8 @@ Page({
             item.canJudge=neutral && !ruling && m.status==='scheduled' && d.status==='scheduled';
             return item;
           });
-        return {...d,rubbers,amend:!view.legacy && rubbers.length===d.total_rubbers && rubbers.some(g=>g.status==='scheduled'),
+        return {...d,rubbers,amend:!view.legacy && rubbers.length===d.total_rubbers && rubbers.some(g=>g.status==='scheduled')
+            && [d.squad_a_id,d.squad_b_id].every(id=>available.some(s=>s.id===id)),
           winner:d.status==='confirmed' ? (d.club_a_wins>d.club_b_wins ? d.a_name : d.b_name) : ''};
       });
       this.setData({...view, teams, available, duels, stopped,

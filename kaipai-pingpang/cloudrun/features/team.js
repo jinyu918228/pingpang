@@ -10,6 +10,13 @@ const demand = (condition, message, status = 409) => {
   if (!condition) fail(status, message);
 };
 
+// Awarded rubbers are void for individual results, but settle the team score.
+// Use the same test on the event card and inside the locked cancellation.
+export const teamResultSql = `(e.format='team' AND (
+  EXISTS(SELECT 1 FROM team_matches tm WHERE tm.event_id=e.id AND tm.status='confirmed')
+  OR EXISTS(SELECT 1 FROM matches m JOIN team_rulings tr ON tr.match_id=m.id
+    WHERE m.event_id=e.id AND tr.judged_at IS NOT NULL)))`;
+
 // Legacy matches used club identity as team identity. Only remove that exact
 // constraint, after the new squad-level constraint has been installed.
 export async function enableSameClubDuels(db) {
@@ -78,6 +85,13 @@ export function validateLineup(pairs, left, right, cap) {
   return totals;
 }
 
+// A duel can start with three different players. Use their locked entry
+// ratings, not the sum of the entire roster (which can include substitutes).
+export function canFieldLineup(ratings, cap) {
+  const lowest=ratings.filter(Number.isSafeInteger).sort((a,b)=>a-b).slice(0,3);
+  return lowest.length===3 && (!cap || lowest[0]+lowest[1]+lowest[2]<=cap);
+}
+
 const occupied = s => ['confirmed','filling','offered'].includes(s.state);
 const cutoff = (now, minutes, deadline) => new Date(Math.min(+now + minutes * 60000, +deadline));
 export function selectOffers(squads, capacity, perClub) {
@@ -119,16 +133,43 @@ async function withdraw(db, squad, reason) {
   await setState(db,squad,'out');
 }
 
+// Older versions admitted full but over-limit squads. Recheck before
+// assigning seats, without changing the lineups of already scheduled duels.
+async function recheckTeamLimits(db,event,squads,now) {
+  if (!event.team_rating_cap || now>=event.deadline ||
+      !squads.some(s=>['waiting','offered','confirmed'].includes(s.state))) return;
+  const entries=await result(db,`SELECT s.id,i.entry_rating FROM team_squads s
+    LEFT JOIN team_invitations i ON i.squad_id=s.id AND i.status='accepted'
+    WHERE s.event_id=? AND s.state IN ('waiting','offered','confirmed')
+      AND NOT EXISTS(SELECT 1 FROM team_duels d WHERE s.id=d.squad_a_id OR s.id=d.squad_b_id)`,[event.id]);
+  const ratings=new Map();
+  for (const row of entries) {
+    if (!ratings.has(row.id)) ratings.set(row.id,[]);
+    ratings.get(row.id).push(row.entry_rating);
+  }
+  for (const s of squads) {
+    if (!ratings.has(s.id) || canFieldLineup(ratings.get(s.id),event.team_rating_cap)) continue;
+    if (s.state==='confirmed') {
+      await setState(db,s,'filling',cutoff(now,event.fill_hours*60,event.deadline));
+      await notify(db,s,'三人阵容超限，请在期限内补人');
+    } else {
+      await setState(db,s,'forming');
+      await notify(db,s,'三人阵容超限，调整后重新报名');
+    }
+  }
+}
+
 // All state transitions for an event run under the same event row lock.
 async function advance(db, event, squads, now) {
   if (event.ended_at || event.cancelled_at) return;
+  await recheckTeamLimits(db,event,squads,now);
   for (const squad of squads) {
     if (squad.state === 'confirmed' || squad.state === 'out') continue;
     if (now >= event.deadline || (squad.until_at && now >= squad.until_at)) {
       await withdraw(db, squad, now >= event.deadline ? '报名截止，未取得参赛名额' : '确认或补人超时，名额已释放');
     }
   }
-  if (now >= event.deadline) return;
+  if (now >= event.deadline || event.host_closed) return;
   for (const squad of selectOffers(squads,event.capacity,event.per_club)) {
     await setState(db, squad, 'offered', cutoff(now,event.offer_minutes,event.deadline));
     await notify(db,squad,'候补有空位，请及时确认',squad.leader_id);
@@ -136,14 +177,17 @@ async function advance(db, event, squads, now) {
 }
 
 async function afterRosterChange(db, event, squads, squad, now) {
-  const { n } = await one(db,"SELECT COUNT(*) AS n FROM team_invitations WHERE squad_id=? AND status='accepted'",[squad.id]);
-  if (n < event.minimum_players) {
+  const active=await result(db,"SELECT entry_rating FROM team_invitations WHERE squad_id=? AND status='accepted'",[squad.id]);
+  const short=active.length<event.minimum_players;
+  const over=!short && event.team_rating_cap && !canFieldLineup(active.map(i=>i.entry_rating),event.team_rating_cap);
+  if (short || over) {
+    const reason=short?'人数不足':'三人阵容超限';
     if (squad.state === 'confirmed') {
       await setState(db,squad,'filling',cutoff(now,event.fill_hours*60,event.deadline));
-      await notify(db,squad,'人数不足，请在期限内补人');
+      await notify(db,squad,reason+'，请在期限内补人');
     } else if (squad.state === 'waiting' || squad.state === 'offered') {
       await setState(db,squad,'forming');
-      await notify(db,squad,'人数不足，重新凑齐后排队');
+      await notify(db,squad,reason+'，重新凑齐后排队');
     }
   } else if (squad.state === 'filling') {
     await setState(db,squad,'confirmed');
@@ -163,12 +207,15 @@ async function afterRosterChange(db, event, squads, squad, now) {
     }
   }
   await advance(db,event,squads,now);
+  if (over) return '三人阵容超出 '+event.team_rating_cap+' 分，请继续补人';
 }
 
 async function eventInfo(db,id) {
   return one(db,`SELECT e.*, t.minimum_players,t.per_club,t.fill_hours,t.offer_minutes,t.next_position,
-    c.ended_at,c.cancelled_at,c.double_check,EXISTS(SELECT 1 FROM team_resumptions r WHERE r.event_id=e.id) AS resumed
+    c.ended_at,c.cancelled_at,c.double_check,EXISTS(SELECT 1 FROM team_resumptions r WHERE r.event_id=e.id) AS resumed,
+    cc.club_id IS NOT NULL AS host_closed
     FROM events e JOIN team_settings t ON t.event_id=e.id
+    LEFT JOIN club_closures cc ON cc.club_id=e.club_id
     LEFT JOIN event_control c ON c.event_id=e.id WHERE e.id=? AND e.format='team' FOR UPDATE`,[id]);
 }
 
@@ -192,7 +239,8 @@ export async function sweepTeamTimers(pool, transaction, catchUp=false) {
   do {
     const due = await result(pool,`SELECT DISTINCT s.event_id FROM team_squads s JOIN events e ON e.id=s.event_id
       LEFT JOIN event_control c ON c.event_id=e.id WHERE s.event_id>? AND c.ended_at IS NULL AND c.cancelled_at IS NULL AND
-      (s.until_at<=NOW(3) OR (s.state IN ('forming','waiting') AND e.deadline<=NOW(3)))
+      (s.until_at<=NOW(3) OR (s.state IN ('forming','waiting') AND e.deadline<=NOW(3))
+       ${catchUp?"OR (e.team_rating_cap>0 AND e.deadline>NOW(3) AND s.state IN ('confirmed','waiting','offered'))":""})
       ORDER BY s.event_id LIMIT 100`,[after]);
     for (const {event_id} of due) await transaction(async db => {
       const event = await eventInfo(db,event_id);
@@ -295,7 +343,7 @@ function teamMembers(people,eventId,viewer,canManage) {
 
 async function rosterView(db,event,squads,ctx,clubs,manager,now) {
   const id = ctx.me?.id;
-  const open = !event.cancelled_at && !event.ended_at && now < event.deadline;
+  const open = !event.host_closed && !event.cancelled_at && !event.ended_at && now < event.deadline;
   const roster = await result(db,`SELECT i.squad_id,i.player_id,i.status,${visible('p.id')} published,i.entry_rating,${publicName('p')} AS nickname
     FROM team_invitations i JOIN team_squads s ON s.id=i.squad_id JOIN players p ON p.id=i.player_id
     WHERE s.event_id=? AND i.status IN ('pending','accepted') ORDER BY i.player_id`,[event.id]);
@@ -312,7 +360,9 @@ async function rosterView(db,event,squads,ctx,clubs,manager,now) {
     const leaderId=leader_published?leader_id:eventAlias(event.id,leader_id);
     const canView=leader || manager || admin || mine==='accepted' || s.state==='confirmed';
     const canInvite=leader && open;
-    teams.push({...squad,leader_id:leaderId,leader:leader_published?leaderName:anonymousName(leaderId),
+    const overLimit=Boolean((leader || manager || admin || mine==='accepted') && event.team_rating_cap && active.length>=event.minimum_players &&
+      !canFieldLineup(active.map(i=>i.entry_rating),event.team_rating_cap));
+    teams.push({...squad,overLimit,leader_id:leaderId,leader:leader_published?leaderName:anonymousName(leaderId),
       mine, leaderAccess:leader, admin, count:active.length, fullClub,
       members:canView ? teamMembers(active,event.id,id,manager || canInvite) : [],
       pending:canInvite ? teamMembers(invitations.filter(i=>i.status==='pending'),event.id,id,true) : []});
@@ -471,6 +521,7 @@ export async function teamApi(ctx) {
     }
 
     demand(now<event.deadline,'已过报名截止时间，无法变更名单');
+    demand(!event.host_closed || ['decline','leave','withdraw','pass'].includes(action),'主办方已停业，暂停组队报名');
     if (action==='candidates') return candidates(db,ctx,clubs,squads);
     if (action==='create') {
       const club = integer(data.club), leader = integer(data.leader);
@@ -516,7 +567,8 @@ export async function teamApi(ctx) {
         await member(db,squad.club_id,me.id);
       }
       await updateInvitation(db,event,squad,action,ctx);
-      await afterRosterChange(db,event,squads,squad,now);
+      const message=await afterRosterChange(db,event,squads,squad,now);
+      return {ok:true,state:squad.state,message};
     }
     return {ok:true,state:squad.state};
   });

@@ -88,7 +88,7 @@
       </view>
       <view wx:if="{{waitlist.length}}" class="section-label">候补名单 · 未计入报名</view>
       <view wx:for="{{waitlist}}" wx:for-item="p" wx:key="id" class="ev-ledger">{{p.nickname}} · {{p.until ? '确认至 '+p.until : item.closed ? '已暂停' : '排队中'}}</view>
-      <view wx:if="{{accounts.length}}" class="section-label">已退出球员账目</view>
+      <view wx:if="{{accounts.length}}" class="section-label">名单外球员账目</view>
       <view wx:for="{{accounts}}" wx:for-item="p" wx:key="id" class="ev-person">
         <text class="ev-facts">{{p.nickname}}</text>
         <button class="plain sm" data-id="{{item.id}}" data-player="{{p.id}}" bindtap="payment">{{p.payment==='paid' ? '待退费' : p.paymentText}}</button>
@@ -105,8 +105,8 @@
       <button wx:if="{{!item.ended_at}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" bindtap="replacePoster">赛事封面</button>
       <button wx:if="{{item.canChange && !item.closed && !item.wait_confirm}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="close" bindtap="act">提前截止报名</button>
       <button wx:if="{{item.closed && !item.started && !item.live && !item.ended_at && !item.wait_confirm}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="start-now" bindtap="act">提前开赛</button>
-      <button wx:if="{{item.canChange && !item.wait_confirm}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="change" bindtap="act">调整安排</button>
-      <button wx:if="{{item.canChange && item.format==='singles' && item.closed && !item.started && item.changed_at && !item.wait_confirm && !item.full}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="reopen" bindtap="act">重开报名</button>
+      <button wx:if="{{item.canChange && !item.host_closed && !item.wait_confirm}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="change" bindtap="act">调整安排</button>
+      <button wx:if="{{item.canChange && !item.host_closed && item.format==='singles' && item.closed && !item.started && item.changed_at && !item.wait_confirm && !item.full}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="reopen" bindtap="act">重开报名</button>
       <button wx:if="{{item.canChange}}" class="plain sm" disabled="{{busy}}" data-id="{{item.id}}" data-action="cancel-event" bindtap="act">取消赛事</button>
     </view>
 

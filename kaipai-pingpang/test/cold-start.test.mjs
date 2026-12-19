@@ -65,14 +65,14 @@ test('并发冷启动共享匿名探测，持续失败到上限就停止，不�
   const {api,sent}=phone({readyAt:90000});
   const results=await Promise.allSettled([api('me'),api('official/4/mode',{}),api('auth/wechat',{})]);
   assert.ok(results.every(r=>r.status==='rejected'));
-  assert.equal(sent.length,7);
+  assert.equal(sent.length,8);
   assert.ok(sent.every(r=>r.path===version&&r.method==='GET'&&!r.header.Authorization&&!r.data));
 });
 
 test('网关请求本身耗时也占用等待窗口，不叠加完整延时',async()=>{
   const c=phone({reply:(r,{advance})=>{advance(10500);return {statusCode:504};}});
   await assert.rejects(c.api('me'));
-  assert.deepEqual(c.sent.map(r=>r.at),[0,11300,24000]);
+  assert.deepEqual(c.sent.map(r=>r.at),[0,11300,24000,38500]);
   assert.ok(c.sent.every(r=>r.path===version));
 });
 
@@ -145,6 +145,32 @@ test('长时间停留后两个操作共用一次探测，服务未恢复时不�
   quiet=true;
   const attempts=await Promise.allSettled([c.api('official/4/mode',{}),c.api('draw/4/finish',{})]);
   assert.ok(attempts.every(r=>r.status==='rejected'));
-  assert.equal(c.sent.filter(r=>r.path===version).length,8);
+  assert.equal(c.sent.filter(r=>r.path===version).length,9);
   assert.ok(c.sent.every(r=>r.method==='GET'));
+});
+
+test('首访匿名核对遇网关错误可恢复，拒绝和业务错误立即停止',async()=>{
+  for(const statusCode of [500,502,503,504]){
+    let first=true;
+    const c=phone({reply:(r,{advance})=>{
+      if(r.path!==version||!first)return;
+      first=false;advance(20000);
+      return {statusCode,data:{error:'模拟网关启动失败'}};
+    }});
+    await c.api('me');
+    assert.deepEqual(c.sent.map(r=>r.path),[version,version,'/api/me']);
+    assert.equal(c.sent[1].at,20800);
+  }
+  for(const statusCode of [401,403,429,503]){
+    const c=phone({reply:()=>({statusCode,data:{code:'BUSINESS',error:'private'}})});
+    await assert.rejects(c.api('me'),error=>!error.message.includes('private'));
+    assert.equal(c.sent.length,1);
+  }
+});
+
+test('续期遇 500 保留本地会话，不重放登录',async()=>{
+  const c=phone({reply:r=>r.path==='/api/me'?{statusCode:401}:r.path==='/api/auth/wechat'?{statusCode:500}:null});
+  await assert.rejects(c.api('me'),/暂时无法核对/);
+  assert.equal(c.api.currentPlayerId(),3);
+  assert.equal(c.sent.filter(r=>r.method==='POST').length,1);
 });

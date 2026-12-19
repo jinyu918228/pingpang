@@ -174,7 +174,7 @@ function requestTransaction(me,sessionHash,method,path) {
 // A suspended assignment still exists and still requires handover before leaving.
 async function clubAuthority(db, clubId, me, lock = false) {
   const suffix = lock ? ' FOR SHARE' : '';
-  const club = await row(db, 'SELECT owner_id FROM clubs WHERE id=?' + suffix, [clubId]);
+  const club = await row(db, 'SELECT owner_id,name FROM clubs WHERE id=?' + suffix, [clubId]);
   if (!club) fail(404, '俱乐部不存在');
   const delegates = await rows(db, 'SELECT player_id FROM club_admins WHERE club_id=?' + suffix, [clubId]);
   const assigned=club.owner_id===me.id || delegates.some(d=>d.player_id===me.id);
@@ -185,6 +185,7 @@ async function clubAuthority(db, clubId, me, lock = false) {
     canRevoke: (club.owner_id === me.id && enabled) || isPlatformAdmin(me),
     vacant: club.owner_id == null && !delegates.length,
     ownerId: club.owner_id,
+    clubName: club.name,
   };
 }
 
@@ -232,6 +233,12 @@ async function changeDelegate(db, me, clubId, playerId, grant) {
     if (target.review_status !== 'approved' || !await row(db,'SELECT 1 FROM club_members WHERE club_id=? AND player_id=? FOR SHARE',[clubId,playerId])) fail(409, '只能指定本俱乐部已登记的成员');
     if (await row(db, 'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=? FOR UPDATE',[clubId,playerId])) fail(409, '该成员已是管理员');
     await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)', [clubId,playerId,me.id]);
+    const [nominations]=await db.execute(`SELECT id,author FROM casework WHERE kind='nominate'
+      AND object_id=? AND status='pending' AND payload->>'$.target'=? FOR UPDATE`,[clubId,String(playerId)]);
+    for(const n of nominations){
+      await db.execute("UPDATE casework SET status='approved',reply='已直接授权',handler=?,handled_at=NOW(3) WHERE id=?",[me.id,n.id]);
+      await db.execute("INSERT INTO notices(player_id,title,detail) VALUES (?,'提名已办结','候选人已获得管理权限')",[n.author]);
+    }
     await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player' AND admin=0", [playerId]);
   } else if (!await removeDelegate(db,clubId,playerId)) fail(409, '该成员未被指定为管理员');
   await db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',[me.id,grant?'grant':'revoke',clubId,JSON.stringify({playerId})]);
@@ -288,6 +295,7 @@ async function decideClubRequest(db, me, id, action, data) {
   let allowed = isPlatformAdmin(me);
   if (r.kind === 'join') {
     const auth = await clubAuthority(db, r.club_id, me, true);
+    r.name=auth.clubName;
     allowed = auth.manager || (auth.vacant && isPlatformAdmin(me));
   }
   if (action === 'cancel' ? player.id !== me.id : (!allowed||player.id===me.id)) fail(403, '没有权限处理此申请');
@@ -1199,6 +1207,7 @@ async function api(req, res, path, urlObj) {
                 CASE WHEN ea.scope='members' THEN EXISTS(SELECT 1 FROM club_members cm WHERE cm.club_id=e.club_id AND cm.player_id=?)
                   WHEN ea.scope='invited' THEN EXISTS(SELECT 1 FROM event_invites ei WHERE ei.event_id=e.id AND ei.player_id=?)
                   ELSE 1 END AS scope_allowed,
+                EXISTS(SELECT 1 FROM event_change_exits x WHERE x.event_id=e.id AND x.player_id=?) AS change_exit,
                 (SELECT q.confirm_until FROM event_reconfirm q WHERE q.event_id=e.id
                  AND q.player_id=? AND q.confirm_until>NOW(3)) AS confirm_until,
                 (SELECT COUNT(*) FROM event_reconfirm q WHERE q.event_id=e.id AND q.confirm_until>NOW(3)) AS wait_confirm,
@@ -1232,7 +1241,7 @@ async function api(req, res, path, urlObj) {
            ${filters.length?' AND '+filters.join(' AND '):''}
          ${filter==='joined'?'HAVING joined OR on_waitlist':''}
          ORDER BY e.starts_at DESC, e.id DESC${page?.sql||''}`,
-        [...Array(7).fill(me?.id ?? null),...(view==='current'?[focus]:[]),...filterArgs]
+        [...Array(8).fill(me?.id ?? null),...(view==='current'?[focus]:[]),...filterArgs]
       );
       if(!events.length)return page?page.result([]):[];
       const ids=events.map(e=>e.id);
@@ -1822,8 +1831,9 @@ async function api(req, res, path, urlObj) {
   if (eventAction) {
     const [, rawId, action] = eventAction;
     const id = integer(rawId);
-
-    return transaction(async db => {
+    // Let queue promotion commit before reporting a conflict to a stale caller.
+    const unavailable=Symbol('unavailable');
+    const response=await transaction(async db => {
       const event = await row(db, 'SELECT * FROM events WHERE id=? FOR UPDATE', [id]);
       if (!event) fail(404, '赛事不存在');
       const tierMeta = eventTiers[event.tier] ?? eventTiers.T1;
@@ -1841,6 +1851,10 @@ async function api(req, res, path, urlObj) {
       if (['waitlist','accept-seat'].includes(action) && !standby.enabled) fail(409,'当前未开放候补或报名已截止');
       if (action==='open-live' && standby.enabled && await row(db,'SELECT 1 FROM event_waitlist WHERE event_id=? LIMIT 1',[id]))
         fail(409,'请在候补处理完毕或报名截止后开启随到随打');
+      if (['pair','auto-pair','open-live'].includes(action) && event.starts_at>new Date()
+          && await row(db,'SELECT 1 FROM event_change_exits WHERE event_id=? LIMIT 1',[id])) {
+        fail(409,'重大变更前报名的球员仍可退出，请开赛后排阵');
+      }
       if (['pair','auto-pair','open-live'].includes(action) && await row(db,'SELECT 1 FROM event_reconfirm WHERE event_id=? LIMIT 1',[id])) {
         fail(409,'仍有报名球友待重新确认，请等待确认期限结束');
       }
@@ -2025,10 +2039,10 @@ async function api(req, res, path, urlObj) {
         return {ok:true};
       }
       if (action==='accept-seat') {
-        if(!ticket?.awarded || state.total>=event.capacity) fail(409,'候补名额未到或已失效');
+        if(!ticket?.awarded || state.total>=event.capacity) return unavailable;
         const [removed]=await db.execute('DELETE FROM event_waitlist WHERE seq=? AND offer_until>NOW(3)',[ticket.seq]);
         if (!removed.affectedRows) fail(409,'候补确认已超时');
-      } else if(ticket || state.total+standby.held>=event.capacity) fail(409,'赛事已满员或名额正在候补确认');
+      } else if(ticket || state.total+standby.held>=event.capacity) return unavailable;
 
       await db.execute(
         `INSERT INTO registrations (event_id, player_id, club_id, insurance_agreed, waiver_agreed, entry_rating)
@@ -2038,6 +2052,8 @@ async function api(req, res, path, urlObj) {
       if (data.checkIn) return checkIn(db,event,me.id);
       return { ok: true };
     });
+    if(response===unavailable)fail(409,action==='accept-seat'?'候补名额未到或已失效':'赛事已满员或名额正在候补确认');
+    return response;
   }
 
   const matchAction = path.match(/^\/api\/matches\/(\d+)\/(report|confirm|return-score|correct|void|manual-exit|approve-exit|return-exit)$/);
@@ -2168,6 +2184,17 @@ async function migrate() {
       }
       if(clubIndexes.some(i=>i.Key_name==='name' && !i.Non_unique)) await migration.query('ALTER TABLE clubs DROP INDEX name');
       await enableSameClubDuels(migration);
+      // Older versions recorded confirmations in operations but removed the
+      // pending row. Only restore a right evidenced on the *current* registration.
+      await migration.query(`INSERT INTO event_change_exits(event_id,player_id)
+        SELECT r.event_id,r.player_id FROM events e
+        JOIN registrations r ON r.event_id=e.id
+        LEFT JOIN event_control ec ON ec.event_id=e.id
+        LEFT JOIN event_change_exits x ON x.event_id=r.event_id AND x.player_id=r.player_id
+        WHERE e.format='singles' AND e.starts_at>NOW(3) AND ec.cancelled_at IS NULL
+          AND ec.ended_at IS NULL AND x.event_id IS NULL AND EXISTS (
+            SELECT 1 FROM operations o WHERE o.action='event-confirm' AND o.target=r.event_id
+              AND o.actor=r.player_id AND o.created_at>r.created_at)`);
       // Legacy first submissions have no reviewer. Never reopen flagged or returned profiles.
       // A filled-out form must never activate a suspended platform role on restart.
       const levels = startingLevels.map(level => level.points);

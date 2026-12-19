@@ -100,3 +100,15 @@ test('已结赛成绩按最新流水汇总两侧水平分，保留核定名次�
   assert.deepEqual(updated,[{...stored[0],delta:75},{...stored[1],delta:-73},stored[2]]);
   assert.equal(stored[0].delta,49);
 });
+
+test('单局加赛右方伤退录入及复核均只提交中断局分',()=>{
+  const form=open('tie','b');
+  form.input('reason','伤退');
+  form.input('partial','4:6');
+  form.confirm(true);
+  const report={table:2,playerId:205,reason:'伤退',partial:[[4,6]]};
+  assert.deepEqual(form.requests,[['judge',report]]);
+  const review=open('tie',null,{reported:{...report,by:299}});
+  review.confirm(true);
+  assert.deepEqual(review.requests,form.requests);
+});

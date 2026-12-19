@@ -69,9 +69,9 @@ test('球台网独立 MySQL 与模拟微信网关', {
   const consent = { agree: true, age: 'adult', policy: '2.0.4' };
   const a = { openid: 'synthetic-player-a' };
   const b = { openid: 'synthetic-player-b' };
-  await t.test('空库启动建好 58 张基础表，不带入旧账号或会话', async () => {
+  await t.test('空库启动建好 59 张基础表，不带入旧账号或会话', async () => {
     const [tables] = await db.query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'");
-    assert.equal(tables.length, 58);
+    assert.equal(tables.length, 59);
     for (const table of ['players', 'sessions', 'events']) assert.equal(await count(table), 0);
     assert.equal(await count('event_identity_key'), 1);
     assert.equal((await api('privacy/version')).policy, consent.policy);

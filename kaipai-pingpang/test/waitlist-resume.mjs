@@ -61,6 +61,20 @@ test('候补确认、隐私操作和服务唤醒',async t=>{
   };
   const noticeCount=async(id,p,title='候补名额已到')=>
     (await first('SELECT COUNT(*) n FROM notices WHERE event_id=? AND player_id=? AND title=?',[id,p.id,title])).n;
+  await t.test('重启按旧确认记录恢复开赛前退出资格，不带给后来重报者',async()=>{
+    const id=await create('历史改期');
+    await act(a,id,'join');
+    await act(b,id,'join');
+    await sql("UPDATE registrations SET created_at=NOW(3)-INTERVAL 2 HOUR WHERE event_id=? AND player_id=?",[id,a.id]);
+    for(const p of [a,b])await sql("INSERT INTO operations(actor,action,target,created_at) VALUES (?,'event-confirm',?,NOW(3)-INTERVAL 1 HOUR)",[p.id,id]);
+    await sql('UPDATE events SET deadline=NOW(3)-INTERVAL 1 MINUTE WHERE id=?',[id]);
+    await start();
+    assert.ok((await card(a,id)).canWithdraw);
+    assert.ok(!(await card(b,id)).canWithdraw);
+    await a.api('event/'+id+'/leave',{revision:0});
+    await start();
+    assert.equal((await first('SELECT COUNT(*) n FROM event_change_exits WHERE event_id=?',[id])).n,0);
+  });
   const queued=async(title,holder,membersOnly=false)=>{
     const id=await create(title);
     if(membersOnly) {

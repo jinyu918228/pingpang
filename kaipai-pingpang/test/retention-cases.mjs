@@ -34,7 +34,15 @@ export async function testRetention({ t, db, api, startApi, consent }) {
     const path = 'official/' + appeal + '/';
     await api(path + 'answer', reviewer, { reply });
     await api(path + 'escalate', author, {});
-    await api(path + 'answer', reviewer, { reply });
+    await api(path + 'answer', reviewer, { reply },403);
+    const pending=(await api('official/cases',reviewer)).find(w=>w.id===appeal);
+    assert.equal(pending.canAct,false);
+    assert.equal(pending.handler,undefined);
+    const finalReviewer=await createPlayer('synthetic-evidence-final',true);
+    await api(path + 'answer', finalReviewer, { reply:reply+'终审' });
+    const resolved=(await api('official/cases',author)).find(w=>w.id===appeal);
+    assert.equal(resolved.payload.firstReply,reply);
+    assert.equal(resolved.reply,reply+'终审');
     const notices = () => api('community/notices', author);
     assert.ok(!JSON.stringify(await notices()).includes(reply));
     const log = await run(`SELECT detail FROM operations WHERE target IN (?,?) AND action IN ('approve','answer')`, [cert, appeal]);
@@ -53,7 +61,7 @@ export async function testRetention({ t, db, api, startApi, consent }) {
     for (const w of await lists()) {
       assert.ok(w.hasProof);
       assert.equal(w.detail, detail);
-      assert.equal(w.reply, reply);
+      assert.equal(w.reply,w.kind==='appeal'?reply+'终审':reply);
       assert.ok(!JSON.stringify(w).includes(proof));
     }
     for (const url of downloads) {

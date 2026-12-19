@@ -119,11 +119,17 @@ Page({
     }
     if (action==='remove') content += '\n将移出 ' + person(item.members.concat(item.pending).find(p=>p.player_id===player));
     if (action==='withdraw' || action==='pass') content += '\n将撤销全队报名及邀请，释放队伍名额。';
+    const confirmUnplayed=action==='finish' ? (this.data.unplayed||[]) : undefined;
+    if(confirmUnplayed?.length){
+      const labels=confirmUnplayed.map(id=>this.data.teams.find(t=>t.id===id)?.label);
+      if(labels.some(name=>!name))return warn('队伍有变，请刷新后重新核对');
+      content+='\n以下 '+labels.length+' 支已报名队伍未出场，确认不再安排对抗？\n'+labels.join('、');
+    }
     if (action==='finish') content += '\n请先核对所有对抗已完成。结束后无法继续排阵或录分。';
     wx.showModal({
-      title:actionText[action], content, confirmText:action==='accept' ? '同意加入' : '确认',
+      title:actionText[action], content, confirmText:action==='accept' ? '同意加入' : confirmUnplayed?.length?'确认结赛':'确认',
       success:res=>{
-        if (res.confirm) this.submit(this.path + '/' + action,{squad,player:action==='remove'?player:undefined,
+        if (res.confirm) this.submit(this.path + '/' + action,{squad,confirmUnplayed,player:action==='remove'?player:undefined,
           waiver_agreed:action==='accept' && this.data.requireWaiver});
       },
     });

@@ -31,7 +31,7 @@ export async function testRestore({
     let server, clone, buf;
     const check=async(c)=>{
       const tables=(await q(c,"SELECT TABLE_NAME AS t FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME")).map(r=>r.t);
-      assert.equal(tables.length,58);
+      assert.equal(tables.length,59);
       const byTable={};
       for(const name of tables){
         const tn=id(name);

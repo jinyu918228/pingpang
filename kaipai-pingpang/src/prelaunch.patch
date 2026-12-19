@@ -1,0 +1,809 @@
+diff --git a/cloudrun/features/community.js b/cloudrun/features/community.js
+index dd0f680..59e8e9f 100644
+--- a/cloudrun/features/community.js
++++ b/cloudrun/features/community.js
+@@ -3,6 +3,16 @@ import {publicName,playerCity,eligibleAdult,hasPlatformRole} from './public.js';
+ import {lockPhoneSlot} from './identity.js';
+ import {caseText,evidenceExpired,noticeDetail} from './retention.js';
+ import {removeFromWaitlists} from './event.js';
++// Resolve pending requests at the same time as a membership ends.
++export async function retireCandidates(db,player,club=null){
++  const [pending]=await db.execute(`SELECT id,author FROM casework WHERE kind IN ('handover','nominate')
++    AND status='pending' AND payload->>'$.target'=? AND (? IS NULL OR object_id=?) FOR UPDATE`,[String(player),club,club]);
++  for(const item of pending){
++    const reason='候选人已不在本馆，请重新指定';
++    await db.execute("UPDATE casework SET status='rejected',reply=?,handled_at=NOW(3) WHERE id=?",[reason,item.id]);
++    await db.execute('INSERT INTO notices(player_id,title,detail) VALUES (?,?,?)',[item.author,'管理申请已退回',reason]);
++  }
++}
+ const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
+
+ // Use the player's stable number for the final action. Search results contain
+@@ -150,6 +160,7 @@ export async function communityApi(ctx) {
+           if(await row(db,`SELECT 1 FROM events e LEFT JOIN event_control ec ON ec.event_id=e.id
+             LEFT JOIN live_sessions l ON l.event_id=e.id WHERE e.club_id=? AND ec.cancelled_at IS NULL
+             AND COALESCE(ec.ended_at,l.ended_at) IS NULL AND (e.starts_at>=NOW(3) OR l.opened_at IS NOT NULL
++            OR EXISTS(SELECT 1 FROM registrations r WHERE r.event_id=e.id)
+             OR EXISTS(SELECT 1 FROM matches m WHERE m.event_id=e.id AND m.status IN ('scheduled','reported'))) LIMIT 1 FOR UPDATE`,[clubId])) fail(409,'请先处理未结束的赛事');
+           if(w.kind==='close') await db.execute('INSERT INTO club_closures(club_id,reason) VALUES (?,?)',[clubId,w.detail.slice(0,300)]);
+           if(w.kind==='move'){
+@@ -199,7 +210,8 @@ export async function communityApi(ctx) {
+           await transferOwner(db,club,target);
+         } else {
+           if(!await row(db,"SELECT 1 FROM club_admins a JOIN players p ON p.id=a.player_id WHERE a.club_id=? AND a.player_id=? AND p.review_status='approved' FOR SHARE",[clubId,w.author])) fail(409,'提名人当前无管理权限');
+-          await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)',[clubId,target,me.id]);
++          if(!await row(db,'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=? FOR UPDATE',[clubId,target]))
++            await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)',[clubId,target,me.id]);
+         }
+         await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player' AND admin=0",[target]);
+         await tell(target,'俱乐部权限更新',club.name);
+@@ -256,6 +268,7 @@ export async function communityApi(ctx) {
+       }
+       if(action==='leave') {
+         await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,me.id]);
++        await retireCandidates(db,me.id,id);
+         await removeFromWaitlists(db,me.id,id);
+       }
+       await record(id,{previous:player.club_id});return {ok:true};
+@@ -285,6 +298,7 @@ export async function communityApi(ctx) {
+       }
+       const [deleted]=await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,target]);
+       if(!deleted.affectedRows) fail(409,'该球员已不在本馆');
++      await retireCandidates(db,target,id);
+       await removeFromWaitlists(db,target,id);
+       await tell(target,'会员关系已解除',club.name+' · '+clean(data.reason,'清退说明',200));
+     } else if(action==='edit') {
+@@ -305,6 +319,8 @@ export async function communityApi(ctx) {
+     } else if(['handover','nominate','takeover'].includes(action)) {
+       const target=playerNo(data.number,fail);
+       if(!await row(db,"SELECT 1 FROM club_members m JOIN players p ON p.id=m.player_id WHERE m.club_id=? AND m.player_id=? AND p.review_status='approved' FOR SHARE",[id,target])||target===club.owner_id||target===me.id) fail(409,'请指定其他已登记会员');
++      if(action==='nominate' && await row(db,'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=? FOR SHARE',[id,target]))
++        fail(409,'该成员已是管理员');
+       if(action==='takeover'){
+         if(!admin) fail(403,'仅平台核实后可接管');
+         clean(data.reason,'核实说明',300);
+@@ -316,6 +332,12 @@ export async function communityApi(ctx) {
+         await tell(target,'已接管俱乐部',club.name);
+       } else {
+         if(action==='handover' && me.id!==club.owner_id) fail(403,'仅现任负责人可以发起交接');
++        // Old versions could leave an invitation pending after its target left.
++        const stale=await row(db,`SELECT w.payload->>'$.target' former FROM casework w
++          WHERE w.kind=? AND w.object_id=? AND w.status='pending'
++          AND NOT EXISTS(SELECT 1 FROM club_members m WHERE m.club_id=w.object_id
++            AND m.player_id=w.payload->>'$.target') LIMIT 1 FOR UPDATE`,[action,id]);
++        if(stale?.former)await retireCandidates(db,stale.former,id);
+         await tell(action==='handover'?target:club.owner_id||target,'俱乐部管理申请',club.name+' · 请在我的查看');
+         return submit(action,id,data.detail,{target});
+       }
+diff --git a/cloudrun/features/draw.js b/cloudrun/features/draw.js
+index 3da235f..3e0494f 100644
+--- a/cloudrun/features/draw.js
++++ b/cloudrun/features/draw.js
+@@ -181,7 +181,8 @@ async function adjudicate(db,event,draw,results,data,me,control) {
+     check(me.id!==pending.by,'请另一位管理员复核或退回重录');
+     check(![game.a,game.b].includes(pending.by),'本场参赛者已录入，请退回后由其他管理员重新提交');
+   }
+-  if (tie) {
++  if (tie && data.playerId==null) {
++    check(!pending?.playerId,'等待复核的是弃权裁定，请核对后重试');
+     check(Array.isArray(data.score)&&data.score.length===2,'请填写双方加赛比分',400);
+     const [a,b]=data.score;
+     check([a,b].every(x=>Number.isSafeInteger(x)&& x>=0 && x<10000) &&
+@@ -201,11 +202,11 @@ async function adjudicate(db,event,draw,results,data,me,control) {
+     return;
+   }
+   const id=Number(data.playerId);
+-  check(data.matchId===game.match && [game.a,game.b].includes(id),'请核对本人所在的对局');
++  check((tie ? data.score==null : data.matchId===game.match) && [game.a,game.b].includes(id),'请核对本人所在的对局');
+   const reason=String(data.reason??'').trim();
+   check(reason && reason.length<=150,'请填写缺席或伤退原因（不超过 150 字）',400);
+   const partial=data.partial??[];
+-  validatePartial(partial.length?'retired':'absent',partial,event.best_of);
++  validatePartial(partial.length?'retired':'absent',partial,tie?1:event.best_of);
+   if (pending) {
+     check(id===pending.playerId && reason===pending.reason && json(partial)===json(pending.partial),
+       '弃权方、原因或中断局分不符，请退回重录');
+@@ -213,7 +214,13 @@ async function adjudicate(db,event,draw,results,data,me,control) {
+     delete game.reported;
+   } else if (control?.double_check) {
+     game.reported={playerId:id,reason,partial,by:me.id};
+-    await exitStatus(db,m,'disputed');
++    if (!tie) await exitStatus(db,m,'disputed');
++    return;
++  }
++  if(tie){
++    // The ruling affects this playoff only. Do not create a rated match or
++    // include interrupted points in the tied group's score ratios.
++    Object.assign(game,{win:game.a===id?game.b:game.a,games:[],withdrawn_player:id,reason,partial,judge:me.id});
+     return;
+   }
+   if (wave.stage==='group') {
+@@ -353,6 +360,7 @@ export async function drawApi(ctx) {
+       return {ok:true};
+     }
+     if (action==='preview') {
++      check(data.rev===undefined||data.rev===rev,'名单、赛制或成绩已变化，请刷新后重新核对');
+       check(draw.phase==='open','赛程已生成');
+       return {...preview(event,draw,roster,draw.config),rev};
+     }
+@@ -360,6 +368,8 @@ export async function drawApi(ctx) {
+     if (action==='start') {
+       check(draw.phase==='open' && event.deadline<=new Date(),'请在报名截止后锁定赛程');
+       check(!await row(db,'SELECT 1 FROM event_reconfirm WHERE event_id=? AND confirm_until>NOW(3)',[id]),'仍有报名待确认，请先处理');
++      check(event.starts_at<=new Date() || !await row(db,'SELECT 1 FROM event_change_exits WHERE event_id=? LIMIT 1',[id]),
++        '重大变更前报名的球员仍可退出，请开赛后锁定赛程');
+       const people=roster.filter(p=>p.checked);
+       check(people.length>=2,'至少两人到场签到后才能排赛');
+       const config=settings(draw.config,people.length);
+diff --git a/cloudrun/features/event.js b/cloudrun/features/event.js
+index 5ebdf89..ceae9b8 100644
+--- a/cloudrun/features/event.js
++++ b/cloudrun/features/event.js
+@@ -451,14 +451,17 @@ export async function eventApi(ctx) {
+     if (Number(data.revision)!==controls.revision) fail(409,'赛事信息已更新，请刷新后重试');
+     if (mine) {
+       if (e.format!=='singles') fail(409,'请从团体赛管理报名');
+-      const member=await row(db,`SELECT q.confirm_until FROM registrations r LEFT JOIN event_reconfirm q
++      const member=await row(db,`SELECT q.confirm_until,EXISTS(SELECT 1 FROM event_change_exits x
++          WHERE x.event_id=r.event_id AND x.player_id=r.player_id) entitled FROM registrations r LEFT JOIN event_reconfirm q
+           ON q.event_id=r.event_id AND q.player_id=r.player_id WHERE r.event_id=? AND r.player_id=?`,[id,me.id]);
+       if (!member) fail(409,'报名已失效，请刷新');
+       if (op==='confirm') {
+         if (!member.confirm_until || member.confirm_until<=now) fail(409,'当前无需确认或已过确认期限');
++        // Include pending confirmations issued before this table was introduced.
++        await db.execute('INSERT INTO event_change_exits VALUES (?,?) ON DUPLICATE KEY UPDATE event_id=event_id',[id,me.id]);
+         await db.execute('DELETE FROM event_reconfirm WHERE event_id=? AND player_id=?',[id,me.id]);
+       } else {
+-        if (!controls.changed_at || now>=e.starts_at) fail(409,'当前不适用变更退出');
++        if ((!member.entitled && !member.confirm_until) || now>=e.starts_at) fail(409,'当前不适用变更退出');
+         await db.execute('DELETE FROM registrations WHERE event_id=? AND player_id=?',[id,me.id]);
+         await advanceWaitlist(db,id);
+       }
+@@ -519,6 +522,10 @@ export async function eventApi(ctx) {
+     await db.execute(`INSERT INTO event_details(event_id,original_start,change_reason,changed_at,revision)
+       VALUES(?,?,?,NOW(3),1) ON DUPLICATE KEY UPDATE change_reason=?,changed_at=NOW(3),revision=revision+1`,[id,original,reason,reason]);
+     if (major && n>0) {
++      await db.execute(`INSERT INTO event_change_exits(event_id,player_id)
++        SELECT r.event_id,r.player_id FROM registrations r LEFT JOIN event_change_exits x
++          ON x.event_id=r.event_id AND x.player_id=r.player_id
++        WHERE r.event_id=? AND x.event_id IS NULL`,[id]);
+       await db.execute('DELETE FROM draw_checkins WHERE event_id=?',[id]);
+       await db.execute('DELETE FROM event_roll WHERE event_id=?',[id]);
+       await db.execute(`INSERT INTO event_reconfirm(event_id,player_id,confirm_until)
+@@ -530,7 +537,7 @@ export async function eventApi(ctx) {
+       [(e.title+' · '+display(updated)+' · '+reason+'。请重新核对候补状态，候补不代表已报名。').slice(0,500),id]);
+     await advanceWaitlist(db,id);
+     await notify(db,id,major?'赛事变更，请重新确认':'赛事安排已更新',
+-      e.title+' · '+(major?'请在 '+local(until)+' 前确认，超时释放名额。':'保留原报名。')
++      e.title+' · '+(major?'请在 '+local(until)+' 前确认，超时释放名额。确认后仍可在实际开赛前无责退出。':'保留原报名。')
+       +'原安排 '+display(e)+'。新安排 '+display(updated)+'。'+reason);
+     await log({reason,from:display(e),to:display(updated),major,until:major?until:null});
+     return {ok:true,major,until:major?until:null};
+diff --git a/cloudrun/features/event.sql b/cloudrun/features/event.sql
+index 8c92dbf..f934b08 100644
+--- a/cloudrun/features/event.sql
++++ b/cloudrun/features/event.sql
+@@ -18,6 +18,13 @@ CREATE TABLE IF NOT EXISTS event_reconfirm (
+   FOREIGN KEY(event_id,player_id) REFERENCES registrations(event_id,player_id) ON DELETE CASCADE
+ ) ENGINE=InnoDB;
+
++CREATE TABLE IF NOT EXISTS event_change_exits (
++  event_id INT NOT NULL,
++  player_id INT NOT NULL,
++  PRIMARY KEY(event_id,player_id),
++  FOREIGN KEY(event_id,player_id) REFERENCES registrations(event_id,player_id) ON DELETE CASCADE
++) ENGINE=InnoDB;
++
+ CREATE TABLE IF NOT EXISTS event_payments (
+   event_id INT NOT NULL,
+   player_id INT NOT NULL,
+diff --git a/cloudrun/features/official.js b/cloudrun/features/official.js
+index 1d3ea2d..f42f3b5 100644
+--- a/cloudrun/features/official.js
++++ b/cloudrun/features/official.js
+@@ -219,7 +219,7 @@ export async function officialApi(ctx) {
+   const admin=isPlatformAdmin(me);
+   const clubActor=me.review_status==='approved'?me.id:null;
+   if(path==='/api/official/cases' && method==='GET') {
+-    const result=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,${caseText},w.status,w.created_at,w.handled_at,
++    const result=await rows(pool,`SELECT w.id,w.kind,w.author,w.handler,w.object_id,${caseText},w.status,w.created_at,w.handled_at,
+        IF(${evidenceExpired},NULL,JSON_REMOVE(w.payload,'$.proof')) payload,
+        (NOT ${evidenceExpired} AND COALESCE(LENGTH(w.payload->>'$.proof'),0)>0) hasProof,
+        m.a,m.b,e.club_id,e.id event_id,e.title,${visible('a.id')} a_public,${visible('b.id')} b_public,
+@@ -234,11 +234,13 @@ export async function officialApi(ctx) {
+        ORDER BY w.id DESC`,[me.id,admin,me.id,me.id,admin,clubActor,clubActor]);
+     return result.map(w=>{
+       const mine=w.author===me.id;
++      const firstReviewer=w.kind==='appeal' && w.status==='escalated' && w.handler===me.id;
++      delete w.handler;
+       // A stable author ID would identify an otherwise anonymous participant.
+       if(w.kind==='appeal')delete w.author;
+       // Older clients unconditionally render both score arrays, even for erased tickets.
+       if(w.kind==='correction' && !w.payload) w.payload={old:[],games:[]};
+-      const canAct=!mine && ![w.a,w.b].includes(me.id) &&
++      const canAct=!mine && !firstReviewer && ![w.a,w.b].includes(me.id) &&
+         ((w.kind==='appeal' && w.status==='pending') || (admin && (w.status==='escalated'||w.kind==='correction'&&w.status==='pending')));
+       for(const side of ['a','b']){
+         if(!w[side+'_public']){
+@@ -297,7 +299,11 @@ export async function officialApi(ctx) {
+       let status;
+       if (w.kind==='appeal') {
+         if(action!=='answer'||!(w.status==='pending'&&await canOrganizeEvent(db,me,event.club_id,event.id)||w.status==='escalated'&&admin)) fail(403,'不能处理该申诉');
++        if(w.status==='escalated' && w.handler===me.id)fail(403,'初审人不能终审，请交由另一位平台管理员');
+         status=w.status==='pending'?'answered':'closed';
++        if(status==='closed' && w.reply) {
++          await db.execute("UPDATE casework SET payload=JSON_SET(COALESCE(payload,JSON_OBJECT()),'$.firstReply',reply) WHERE id=?",[id]);
++        }
+       } else {
+         if(!admin||w.status!=='pending'||!['approve','reject'].includes(action)) fail(403,'请由另一位平台管理员审核');
+         if(action==='approve') {
+diff --git a/cloudrun/features/privacy.js b/cloudrun/features/privacy.js
+index 134f441..aac0ec3 100644
+--- a/cloudrun/features/privacy.js
++++ b/cloudrun/features/privacy.js
+@@ -1,5 +1,6 @@
+ import {checkSample,bindNicknameReview} from './moderation.js';
+ import {randomBytes} from 'node:crypto';
++import {retireCandidates} from './community.js';
+ import {removeFromWaitlists} from './event.js';
+ import {numberOf,policy,acceptedPolicy,validPolicySql,hasPlatformRole} from './public.js';
+
+@@ -43,6 +44,7 @@ async function erase(db,id,close,{row,fail}){
+     fail(409,'请先退出未结束赛事或移交职责，历史赛事未结请联系隐私邮箱');
+   if(await row(db,"SELECT 1 FROM casework WHERE author=? AND status IN ('pending','answered','escalated') LIMIT 1 FOR UPDATE",[id]))
+     fail(409,'请先办结申请或申诉，也可直接联系隐私邮箱');
++  await retireCandidates(db,id);
+   await removeFromWaitlists(db,id);
+   for(const table of ['notices','club_members','club_admins','city_grants','content_checks'])
+     await db.execute('DELETE FROM '+table+' WHERE player_id=?',[id]);
+diff --git a/cloudrun/features/team.js b/cloudrun/features/team.js
+index 985b996..24d839e 100644
+--- a/cloudrun/features/team.js
++++ b/cloudrun/features/team.js
+@@ -372,7 +372,7 @@ async function rosterView(db,event,squads,ctx,clubs,manager,now) {
+     FROM team_matches tm JOIN team_duels d ON tm.id=d.team_match_id
+     JOIN team_squads a ON a.id=d.squad_a_id JOIN team_squads b ON b.id=d.squad_b_id
+     WHERE tm.event_id=? ORDER BY tm.id`, [event.id]);
+-  return {event,teams,duels,clubs,manager,open,meId:id || null,rulings:await readRulings(db,event,id,manager),
++  return {event,teams,duels,clubs,manager,unplayed:manager?unplayed(squads,duels):[],open,meId:id || null,rulings:await readRulings(db,event,id,manager),
+     closed:now>=event.deadline, occupied:squads.filter(occupied).length,
+     requireWaiver:Boolean(eventTiers[event.tier]?.requireWaiver)};
+ }
+@@ -433,9 +433,23 @@ async function legacyTeam(db,id,ctx,action) {
+     meId:ctx.me?.id || null,closed,occupied:participants.length,rulings:await readRulings(db,event,ctx.me?.id,manager)};
+ }
+
+-async function finish(db,event,squads,legacy=false) {
++function unplayed(squads,duels){
++  const played=new Set(duels.flatMap(d=>[d.squad_a_id,d.squad_b_id]));
++  return squads.filter(s=>s.state==='confirmed'&&!played.has(s.id)).map(s=>s.id).sort((a,b)=>a-b);
++}
++
++async function finish(db,event,squads,legacy=false,ctx=null) {
+   const duels = await result(db,'SELECT * FROM team_matches WHERE event_id=? FOR UPDATE',[event.id]);
+   demand(duels.length && duels.every(d=>d.status==='confirmed'),'请先完成所有团体对抗');
++  if(!legacy){
++    const entries=await result(db,`SELECT d.squad_a_id,d.squad_b_id FROM team_duels d
++      JOIN team_matches m ON m.id=d.team_match_id WHERE m.event_id=? FOR UPDATE`,[event.id]);
++    const missing=unplayed(squads,entries);
++    const confirmed=ctx.data.confirmUnplayed??[];
++    demand(Array.isArray(confirmed)&&JSON.stringify(confirmed)===JSON.stringify(missing),'请刷新并核对未出场队伍，明确确认后再结赛');
++    if(missing.length)await db.execute("INSERT INTO operations(actor,action,target,detail) VALUES (?,'finish-unplayed',?,?)",
++      [ctx.me.id,event.id,JSON.stringify({squads:missing})]);
++  }
+   if (legacy) {
+     await db.execute(`UPDATE matches SET status='void',dispute='team-majority'
+       WHERE event_id=? AND team_match_id IS NOT NULL AND status='scheduled'`,[event.id]);
+@@ -517,7 +531,7 @@ export async function teamApi(ctx) {
+       demand(now>=event.deadline,'报名截止后才能安排对阵和结赛');
+       if (isRuling(action)) return judgeRubber(db,event,ctx,action);
+       demand(action==='finish' || !event.resumed,'补赛期间仅可完成原定盘次');
+-      return action==='schedule' ? schedule(db,event,squads,data,me.id) : finish(db,event,squads);
++      return action==='schedule' ? schedule(db,event,squads,data,me.id) : finish(db,event,squads,false,ctx);
+     }
+
+     demand(now<event.deadline,'已过报名截止时间，无法变更名单');
+diff --git a/cloudrun/rules.js b/cloudrun/rules.js
+index 6638eac..17bb9e1 100644
+--- a/cloudrun/rules.js
++++ b/cloudrun/rules.js
+@@ -384,6 +384,8 @@ export const ratingGuide = [
+     lines: [
+       '按北京时间开赛所在自然年归属赛季，取成绩最好的 8 站。周赛冠军 40 分、月赛冠军 100 分、城市赛冠军 250 分、省赛冠军 600 分。成绩更正时重新核算。',
+       '手动单打改判胜负时，只有两人一场且已发齐冠亚军，才按新胜负调整名次和赛季分。其他手动单打先撤回这两人的已发名次和赛季分，主办方核对后重新提交平台复核。只改局分且胜者不变时保留名次。',
++      '固定赛程循环排名先比总胜场。同胜场者在原同分组内依次比相互胜场、胜负局比、得失分比。三项比完仍并列的，缩小范围重算。只剩两人时看直接交手。完全相同按赛制加赛或抽签。',
++      '固定赛程即使靠轮空、对手弃权夺冠，也保留名次。整站没有已确认实战，赛季分为 0，轮空和弃权不改变水平分。',
+       '各组单独排名，每组取本组最好 8 站。「跨组汇总」从各组所有成绩中合取最好 8 站，不相加各组总分。',
+     ],
+   },
+@@ -392,6 +394,7 @@ export const ratingGuide = [
+     lines: [
+       '可加入多家俱乐部，只能选一家主战。没有团体报名限制时，首次代表出场前可自由改选，此后每 90 天可更换一次。',
+       '正式团体赛每盘计个人水平分，整场对抗分出胜负后计一次团体战力。同馆对抗不改变馆际战力。T3 以上含 T3，主办方还须通过官方认证。',
++      '近 12 个月内，每场已确认的跨馆正式对局给双方所属俱乐部各加 8 活跃分。同站同一对球员多次交手，逐场计算。球员首次正式出场另给当时所属俱乐部加 15 分。交流赛和取消的赛事不计。',
+       '限分团体赛报名时须能排出三名不同球员且总分不超限。排三盘或五盘时，再按实际上场人员的报名核定分核对。',
+     ],
+   },
+@@ -400,6 +403,8 @@ export const ratingGuide = [
+     lines: [
+       '周赛、月赛和城市赛不设现金奖池，奖励以奖牌、用球、器材、练球券和省赛门票为主；省赛与总决赛可由商业赞助方提供奖金。',
+       '参加周赛及以上正式比赛，报名时需确认健康安全声明。',
++      '个人赛每次与上一次公布的安排比较。跨日、开赛时间变动超过两小时、换城市或场地、涨价，均须重新确认。单次恰好两小时不触发。同日 9 点改至 11 点再改至 13 点，其他安排不变，无需重确认。',
++      '重大变更前已报名者，确认继续参赛后仍可在实际开赛前无责退出。退出后重新报名按新安排执行。',
+     ],
+   },
+ ];
+diff --git a/cloudrun/server.js b/cloudrun/server.js
+index e5ebc4a..66f095f 100644
+--- a/cloudrun/server.js
++++ b/cloudrun/server.js
+@@ -174,7 +174,7 @@ function requestTransaction(me,sessionHash,method,path) {
+ // A suspended assignment still exists and still requires handover before leaving.
+ async function clubAuthority(db, clubId, me, lock = false) {
+   const suffix = lock ? ' FOR SHARE' : '';
+-  const club = await row(db, 'SELECT owner_id FROM clubs WHERE id=?' + suffix, [clubId]);
++  const club = await row(db, 'SELECT owner_id,name FROM clubs WHERE id=?' + suffix, [clubId]);
+   if (!club) fail(404, '俱乐部不存在');
+   const delegates = await rows(db, 'SELECT player_id FROM club_admins WHERE club_id=?' + suffix, [clubId]);
+   const assigned=club.owner_id===me.id || delegates.some(d=>d.player_id===me.id);
+@@ -185,6 +185,7 @@ async function clubAuthority(db, clubId, me, lock = false) {
+     canRevoke: (club.owner_id === me.id && enabled) || isPlatformAdmin(me),
+     vacant: club.owner_id == null && !delegates.length,
+     ownerId: club.owner_id,
++    clubName: club.name,
+   };
+ }
+
+@@ -232,6 +233,12 @@ async function changeDelegate(db, me, clubId, playerId, grant) {
+     if (target.review_status !== 'approved' || !await row(db,'SELECT 1 FROM club_members WHERE club_id=? AND player_id=? FOR SHARE',[clubId,playerId])) fail(409, '只能指定本俱乐部已登记的成员');
+     if (await row(db, 'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=? FOR UPDATE',[clubId,playerId])) fail(409, '该成员已是管理员');
+     await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)', [clubId,playerId,me.id]);
++    const [nominations]=await db.execute(`SELECT id,author FROM casework WHERE kind='nominate'
++      AND object_id=? AND status='pending' AND payload->>'$.target'=? FOR UPDATE`,[clubId,String(playerId)]);
++    for(const n of nominations){
++      await db.execute("UPDATE casework SET status='approved',reply='已直接授权',handler=?,handled_at=NOW(3) WHERE id=?",[me.id,n.id]);
++      await db.execute("INSERT INTO notices(player_id,title,detail) VALUES (?,'提名已办结','候选人已获得管理权限')",[n.author]);
++    }
+     await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player' AND admin=0", [playerId]);
+   } else if (!await removeDelegate(db,clubId,playerId)) fail(409, '该成员未被指定为管理员');
+   await db.execute('INSERT INTO operations(actor,action,target,detail) VALUES (?,?,?,?)',[me.id,grant?'grant':'revoke',clubId,JSON.stringify({playerId})]);
+@@ -288,6 +295,7 @@ async function decideClubRequest(db, me, id, action, data) {
+   let allowed = isPlatformAdmin(me);
+   if (r.kind === 'join') {
+     const auth = await clubAuthority(db, r.club_id, me, true);
++    r.name=auth.clubName;
+     allowed = auth.manager || (auth.vacant && isPlatformAdmin(me));
+   }
+   if (action === 'cancel' ? player.id !== me.id : (!allowed||player.id===me.id)) fail(403, '没有权限处理此申请');
+@@ -1199,6 +1207,7 @@ async function api(req, res, path, urlObj) {
+                 CASE WHEN ea.scope='members' THEN EXISTS(SELECT 1 FROM club_members cm WHERE cm.club_id=e.club_id AND cm.player_id=?)
+                   WHEN ea.scope='invited' THEN EXISTS(SELECT 1 FROM event_invites ei WHERE ei.event_id=e.id AND ei.player_id=?)
+                   ELSE 1 END AS scope_allowed,
++                EXISTS(SELECT 1 FROM event_change_exits x WHERE x.event_id=e.id AND x.player_id=?) AS change_exit,
+                 (SELECT q.confirm_until FROM event_reconfirm q WHERE q.event_id=e.id
+                  AND q.player_id=? AND q.confirm_until>NOW(3)) AS confirm_until,
+                 (SELECT COUNT(*) FROM event_reconfirm q WHERE q.event_id=e.id AND q.confirm_until>NOW(3)) AS wait_confirm,
+@@ -1232,7 +1241,7 @@ async function api(req, res, path, urlObj) {
+            ${filters.length?' AND '+filters.join(' AND '):''}
+          ${filter==='joined'?'HAVING joined OR on_waitlist':''}
+          ORDER BY e.starts_at DESC, e.id DESC${page?.sql||''}`,
+-        [...Array(7).fill(me?.id ?? null),...(view==='current'?[focus]:[]),...filterArgs]
++        [...Array(8).fill(me?.id ?? null),...(view==='current'?[focus]:[]),...filterArgs]
+       );
+       if(!events.length)return page?page.result([]):[];
+       const ids=events.map(e=>e.id);
+@@ -1822,8 +1831,9 @@ async function api(req, res, path, urlObj) {
+   if (eventAction) {
+     const [, rawId, action] = eventAction;
+     const id = integer(rawId);
+-
+-    return transaction(async db => {
++    // Let queue promotion commit before reporting a conflict to a stale caller.
++    const unavailable=Symbol('unavailable');
++    const response=await transaction(async db => {
+       const event = await row(db, 'SELECT * FROM events WHERE id=? FOR UPDATE', [id]);
+       if (!event) fail(404, '赛事不存在');
+       const tierMeta = eventTiers[event.tier] ?? eventTiers.T1;
+@@ -1841,6 +1851,10 @@ async function api(req, res, path, urlObj) {
+       if (['waitlist','accept-seat'].includes(action) && !standby.enabled) fail(409,'当前未开放候补或报名已截止');
+       if (action==='open-live' && standby.enabled && await row(db,'SELECT 1 FROM event_waitlist WHERE event_id=? LIMIT 1',[id]))
+         fail(409,'请在候补处理完毕或报名截止后开启随到随打');
++      if (['pair','auto-pair','open-live'].includes(action) && event.starts_at>new Date()
++          && await row(db,'SELECT 1 FROM event_change_exits WHERE event_id=? LIMIT 1',[id])) {
++        fail(409,'重大变更前报名的球员仍可退出，请开赛后排阵');
++      }
+       if (['pair','auto-pair','open-live'].includes(action) && await row(db,'SELECT 1 FROM event_reconfirm WHERE event_id=? LIMIT 1',[id])) {
+         fail(409,'仍有报名球友待重新确认，请等待确认期限结束');
+       }
+@@ -2025,10 +2039,10 @@ async function api(req, res, path, urlObj) {
+         return {ok:true};
+       }
+       if (action==='accept-seat') {
+-        if(!ticket?.awarded || state.total>=event.capacity) fail(409,'候补名额未到或已失效');
++        if(!ticket?.awarded || state.total>=event.capacity) return unavailable;
+         const [removed]=await db.execute('DELETE FROM event_waitlist WHERE seq=? AND offer_until>NOW(3)',[ticket.seq]);
+         if (!removed.affectedRows) fail(409,'候补确认已超时');
+-      } else if(ticket || state.total+standby.held>=event.capacity) fail(409,'赛事已满员或名额正在候补确认');
++      } else if(ticket || state.total+standby.held>=event.capacity) return unavailable;
+
+       await db.execute(
+         `INSERT INTO registrations (event_id, player_id, club_id, insurance_agreed, waiver_agreed, entry_rating)
+@@ -2038,6 +2052,8 @@ async function api(req, res, path, urlObj) {
+       if (data.checkIn) return checkIn(db,event,me.id);
+       return { ok: true };
+     });
++    if(response===unavailable)fail(409,action==='accept-seat'?'候补名额未到或已失效':'赛事已满员或名额正在候补确认');
++    return response;
+   }
+
+   const matchAction = path.match(/^\/api\/matches\/(\d+)\/(report|confirm|return-score|correct|void|manual-exit|approve-exit|return-exit)$/);
+@@ -2168,6 +2184,17 @@ async function migrate() {
+       }
+       if(clubIndexes.some(i=>i.Key_name==='name' && !i.Non_unique)) await migration.query('ALTER TABLE clubs DROP INDEX name');
+       await enableSameClubDuels(migration);
++      // Older versions recorded confirmations in operations but removed the
++      // pending row. Only restore a right evidenced on the *current* registration.
++      await migration.query(`INSERT INTO event_change_exits(event_id,player_id)
++        SELECT r.event_id,r.player_id FROM events e
++        JOIN registrations r ON r.event_id=e.id
++        LEFT JOIN event_control ec ON ec.event_id=e.id
++        LEFT JOIN event_change_exits x ON x.event_id=r.event_id AND x.player_id=r.player_id
++        WHERE e.format='singles' AND e.starts_at>NOW(3) AND ec.cancelled_at IS NULL
++          AND ec.ended_at IS NULL AND x.event_id IS NULL AND EXISTS (
++            SELECT 1 FROM operations o WHERE o.action='event-confirm' AND o.target=r.event_id
++              AND o.actor=r.player_id AND o.created_at>r.created_at)`);
+       // Legacy first submissions have no reviewer. Never reopen flagged or returned profiles.
+       // A filled-out form must never activate a suspended platform role on restart.
+       const levels = startingLevels.map(level => level.points);
+diff --git a/wechat/api.js b/wechat/api.js
+index 47ead6c..8ed74d4 100644
+--- a/wechat/api.js
++++ b/wechat/api.js
+@@ -44,6 +44,7 @@ let policyCheck, lastReachable;
+ // startup shares the longer window. An active session gets one short retry.
+ const readDelays = [800, 2200, 4000, 5000, 8000, 12000];
+ const quietMs = 5 * 60 * 1000;
++const probeDelays = [...readDelays, 13000];
+ const wakeRead = /^(?:privacy\/status|meta|me|(?:official|draw)\/\d+|matches\?eventId=\d+)$/;
+ function verifyPolicy() {
+   if (!policyCheck) {
+@@ -159,32 +160,43 @@ async function request(path, data, renewed=false, afterNotice=false) {
+   const retryRead = method === 'GET' && (versionRead || currentEvents || wakeRead.test(path));
+   const started = Date.now();
+   const cold = lastReachable == null || started-lastReachable >= quietMs;
++  const probing = cold && versionRead;
++  const delays = probing ? probeDelays : readDelays;
++  const windowMs = probing ? 45000 : 32000;
+   for (let attempt = 0; ; attempt++) {
+     try {
+       response = await send(path,method,session,data);
+     } catch (err) {
+       // Only classify a known signal. Never show raw gateway or SDK messages.
+-      response = /\bSERVICE_NOT_READY\b/.test(String(err?.errMsg || err?.message || ''))
++      const sdkStart = /\bSERVICE_NOT_READY\b/.test(String(err?.errMsg || err?.message || ''));
++      response = sdkStart
+         ? {statusCode:503, data:{code:'SERVICE_NOT_READY'}} : null;
+     }
+-    const unavailable = !response?.statusCode || [502,503,504].includes(response.statusCode);
++    // Only this anonymous GET has a constant answer and no business side effects.
++    // Unknown 5xx bodies must not suppress recovery. Explicit refusals still stop.
++    const gateway = probing && [500,502,503,504].includes(response?.statusCode)
++      && !response?.data?.code;
++    if (path==='auth/wechat' && data?.resumePlayer!=null && response?.statusCode===500) {
++      throw connectionError('登录状态暂时无法核对，请重新加载');
++    }
++    const unavailable = gateway || !response?.statusCode || [502,503,504].includes(response.statusCode);
+     if (!unavailable) {
+       if (response.statusCode >= 200 && response.statusCode < 300) lastReachable = Date.now();
+       break;
+     }
+     const interrupted = response?.statusCode===503 && response?.data?.code==='TEMPORARY_CONNECTION';
+     const starting = response?.data?.code==='SERVICE_NOT_READY' || response?.data?.error==='SERVICE_NOT_READY';
+-    const transient = interrupted || starting || !response?.data?.error;
+-    const remaining = 32000 - (Date.now()-started);
+-    if (retryRead && transient && attempt < (cold || starting ? readDelays.length : 1) && remaining > 0) {
+-      if (attempt===1) wx.showToast?.({title:'正在连接赛事服务，首次启动可能需要约半分钟',icon:'none',duration:3000});
+-      await new Promise(resolve => setTimeout(resolve, Math.min(readDelays[attempt],remaining)));
++    const transient = interrupted || starting || gateway || (!response?.data?.error && !(probing && response?.data?.code));
++    const remaining = windowMs - (Date.now()-started);
++    if (retryRead && transient && attempt < (cold || starting ? delays.length : 1) && remaining > 0) {
++      if (attempt===1) wx.showToast?.({title:'正在连接赛事服务，首次启动可能需要约 45 秒',icon:'none',duration:3000});
++      await new Promise(resolve => setTimeout(resolve, Math.min(delays[attempt],remaining)));
+       checkAccount();
+       if (revision !== accountRevision || (!versionRead && session !== wx.getStorageSync(sessionKey))) {
+         throw Error('登录状态已更新，请重新加载');
+       }
+       // The OS may suspend a scheduled callback while the app is in the background.
+-      if (Date.now()-started < 35000) continue;
++      if (Date.now()-started < windowMs+3000) continue;
+     }
+     const stage = starting ? '服务启动中' : interrupted ? '服务连接中断' :
+       response?.statusCode ? '网关 '+response.statusCode : '未收到响应';
+@@ -192,6 +204,7 @@ async function request(path, data, renewed=false, afterNotice=false) {
+       throw Object.assign(connectionError('云端连接失败（'+stage+'），提交结果未确认，请先刷新核对，勿重复提交'),{uncertainWrite:true});
+     }
+     if (starting) throw connectionError('赛事服务仍在启动，请稍后下拉刷新');
++    if (probing && transient) throw connectionError('暂时无法连接赛事服务，未能核对隐私协议，请稍后重新加载');
+     if (versionRead && response?.statusCode) throw Error('暂时无法核对隐私协议，请稍后重试');
+     const reason = versionRead ? '未能核对隐私协议' : path === 'me' ? '未能读取账号信息' :
+       currentEvents ? '未能加载近期赛事' : path.startsWith('official/') ? '未能读取现场分工' :
+diff --git a/wechat/pages/draw/index.js b/wechat/pages/draw/index.js
+index 9e28d9a..4082c4f 100644
+--- a/wechat/pages/draw/index.js
++++ b/wechat/pages/draw/index.js
+@@ -34,7 +34,7 @@ function fields(config) {
+
+ function showGame(m,names) {
+   const pair=names[m.a]+'  对  '+names[m.b];
+-  const result=m.games||m.partial||[];
++  const result=m.games?.length?m.games:m.partial||[];
+   const score=result.map(g=>g.join(' : ')).join('  ');
+   const state=m.private?'交流练习':m.withdrawn_player ? names[m.withdrawn_player]+' 弃权'+(m.reason?' · '+m.reason:'') :
+     m.skip ? '退赛免打' : m.win ? '胜者 '+names[m.win] : m.reported || m.status==='reported'?'待核对':'待比赛';
+@@ -101,7 +101,11 @@ Page({
+       if (this.revision===revision) this.setData({page:null,preview:null,judge:null,loading:false,error:error.message});
+     }
+   },
+-  toggleSettings(){this.setData({editing:!this.data.editing,preview:null});},
++  toggleSettings(){
++    if(this.data.busy)return;
++    const config=this.data.page.config||this.initial||initial;
++    this.setData({editing:!this.data.editing,config,fields:fields(config),preview:null,reason:'',error:''});
++  },
+   input(e) {
+     const key=e.currentTarget.dataset.key;
+     const value=e.detail.value;
+@@ -110,8 +114,10 @@ Page({
+     if (field.kind==='picker') config[key]=field.choices[Number(value)].code;
+     if (config.mode==='knockout' && !['rating','random'].includes(config.bye)) config.bye='random';
+     if (config.mode==='group'&&config.bracket==='fixed'&&config.bye!=='fixed') {
++      const previous=this.data.config;
+       return wx.showModal({title:'固定交叉将锁定轮空位置',content:'原轮空方式将不再适用。是否同步改用固定轮空位置？',
+         success:r=>{
++          if(!this.data.editing||previous!==this.data.config)return;
+           const next=r.confirm?{...config,bye:'fixed'}:this.data.config;
+           this.setData({config:next,fields:fields(next),preview:null});
+         }});
+@@ -124,7 +130,7 @@ Page({
+   async send(action,payload={}) {
+     if (this.data.busy || !this.data.page) return;
+     const revision=this.revision;
+-    this.setData({busy:true,error:''});
++    this.setData({busy:true,error:'',...(action==='preview'?{preview:null}:{})});
+     try {
+       const response=await api(this.path+'/'+action,this.data.page.manager?{rev:this.data.page.rev,...payload}:payload);
+       if (!this.data.page) return;
+@@ -132,6 +138,9 @@ Page({
+         if (revision!==this.revision) return;
+         const names={};
+         this.data.page.roster.forEach(p=>{names[p.id]=p.title;});
++        const ids=[...response.groups.flat(),...response.byes,...response.fixtures.flatMap(m=>[m.a,m.b])];
++        if(response.rev!==this.data.page.rev || ids.some(id=>id!=null&&!names[id]))
++          throw new Error('名单或赛制已变化，请刷新后重新核对');
+         const s=response.summary;
+         response.end=shortWhen(new Date(this.data.page.event.starts_at).getTime()+s.minutes*60000);
+         response.groups=response.groups.map((g,i)=>({title:groupName(i),text:g.map(id=>names[id]).join('、')}));
+@@ -190,7 +199,7 @@ Page({
+     const playerId=report?.playerId??e.currentTarget.dataset.id;
+     const tie=page.stage==='tie';
+     const score=report?.score||['',''];
+-    this.setData({judge:{title:tie?m.pair:'确认 '+(m.a===playerId?m.an:m.bn)+' 弃权',tie,table:m.table_no,matchId:m.match,
++    this.setData({judge:{title:tie&&!playerId?m.pair:'确认 '+(m.a===playerId?m.an:m.bn)+' 弃权',tie,table:m.table_no,matchId:m.match,
+       rev:page.rev,a:score[0],b:score[1],pending:!!report,playerId,reason:report?.reason||'',
+       partial:(report?.partial||[]).map(pair=>pair.join(':')).join(' '),
+       own:!!report&&report.by===page.meId,conflict:!!report&&[m.a,m.b].includes(report.by)}});
+@@ -208,14 +217,14 @@ Page({
+     const j=this.data.judge;
+     if(!j||j.own||j.conflict)return;
+     const payload={rev:j.rev,table:j.table,playerId:j.playerId,matchId:j.matchId};
+-    if(j.tie) {
++    if(j.tie&&!j.playerId) {
+       if (j.a===''||j.b==='') return wx.showToast({title:'请填写双方比分',icon:'none'});
+       payload.score=[Number(j.a),Number(j.b)];
+     } else {
+       payload.reason=j.reason;
+       if(j.partial.trim()) payload.partial=j.partial.trim().split(/[，,、\s]+/).map(x=>x.split(/[:：-]/).map(Number));
+     }
+-    const message=j.tie?'本次只判断并列名次，不发放水平分。':'循环赛中弃权者退出循环排名，淘汰赛中对手晋级，弃权局不计水平分。';
++    const message=j.tie?(j.playerId?'本局判对方胜，未打完的比分不计入排名。':'')+'本次只判断并列名次，不发放水平分。':'循环赛中弃权者退出循环排名，淘汰赛中对手晋级，弃权局不计水平分。';
+     const review=this.data.page.doubleCheck&&!j.pending?'提交后须由另一位未参赛的管理员复核。':'';
+     wx.showModal({title:j.title,content:message+review,success:r=>{
+       if(r.confirm)this.send('judge',payload);
+diff --git a/wechat/pages/draw/index.wxml b/wechat/pages/draw/index.wxml
+index 1dcc17c..28140b4 100644
+--- a/wechat/pages/draw/index.wxml
++++ b/wechat/pages/draw/index.wxml
+@@ -81,9 +81,9 @@
+         <view class="heading">{{item.pair}}</view>
+         <view wx:if="{{item.score}}" class="draw-score">{{item.score}}</view>
+         <block wx:if="{{page.manager && !page.early && !page.pendingRuling && !item.win && !item.skip && item.a!==page.meId && item.b!==page.meId}}">
+-          <button wx:if="{{item.reported}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">{{item.reported.by===page.meId?'等待复核 · 查看或退回':page.stage==='tie'?'复核单局':'复核弃权或伤退'}}</button>
++          <button wx:if="{{item.reported}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">{{item.reported.by===page.meId?'等待复核 · 查看或退回':page.stage==='tie'&&!item.reported.playerId?'复核单局':'复核弃权或伤退'}}</button>
+           <button wx:elif="{{page.stage==='tie'}}" class="plain sm" data-index="{{index}}" bindtap="openJudge">登记加赛结果</button>
+-          <view wx:elif="{{item.status==='scheduled'}}" class="draw-row">
++          <view wx:if="{{!item.reported && (page.stage==='tie' || item.status==='scheduled')}}" class="draw-row">
+             <button class="plain sm" data-index="{{index}}" data-id="{{item.a}}" bindtap="openJudge">左方弃权</button>
+             <button class="plain sm" data-index="{{index}}" data-id="{{item.b}}" bindtap="openJudge">右方弃权</button>
+           </view>
+@@ -91,7 +91,7 @@
+       </view>
+       <view wx:if="{{judge}}" class="draw-game">
+         <view class="heading">{{judge.title}}</view>
+-        <view wx:if="{{judge.tie}}" class="draw-row">
++        <view wx:if="{{judge.tie&&!judge.playerId}}" class="draw-row">
+           <input class="control" type="number" data-key="a" value="{{judge.a}}" disabled="{{judge.pending}}" placeholder="左方" bindinput="judgeInput"/> 比
+           <input class="control" type="number" data-key="b" value="{{judge.b}}" disabled="{{judge.pending}}" placeholder="右方" bindinput="judgeInput"/>
+         </view>
+@@ -101,7 +101,7 @@
+         </view>
+         <block wx:else>
+           <input class="control" data-key="reason" placeholder="必填 · 缺席或伤退原因" maxlength="150" bindinput="judgeInput"/>
+-          <input class="control" data-key="partial" placeholder="中断局分，例 11:9 3:5，未打留空" bindinput="judgeInput"/>
++          <input class="control" data-key="partial" placeholder="{{judge.tie?'中断局分，例 3:5，未打留空':'中断局分，例 11:9 3:5，未打留空'}}" bindinput="judgeInput"/>
+         </block>
+         <view wx:if="{{judge.conflict}}" class="draw-alert">本场参赛者已录入，请退回后由其他管理员重录。</view>
+         <view wx:elif="{{judge.own}}" class="sub-text">请另一位未参加本场对局的管理员复核。</view>
+@@ -119,6 +119,7 @@
+     <view wx:if="{{page.lotText}}" class="card">同分抽签结果　{{page.lotText}}</view>
+     <view wx:if="{{page.groups.length}}" class="card">
+       <view class="heading">分组与排名</view>
++      <view class="sub-text">总胜场相同时，在原同分组内依次比相互胜场、胜负局比、得失分比。三项比完仍并列，再缩小范围重算。</view>
+       <view wx:for="{{page.groups}}" wx:key="title" class="line">
+         <text class="draw-link">{{item.title}}</text>　{{item.text}}
+         <view wx:for="{{item.players}}" wx:for-item="p" wx:key="id" class="sub-text line">第 {{p.rank}} 名　{{p.name}}　{{p.wins}}胜{{p.losses}}负 · {{p.reason}}</view>
+@@ -129,6 +130,7 @@
+       <view class="sub-text">水平分变化按最新积分流水汇总，结赛时不会重复计入。</view>
+       <view wx:for="{{page.standings}}" wx:key="id" class="line">
+         <view class="draw-row"><text>{{item.rankText}} · {{item.name}}</text><text class="tag blue">赛季 {{item.points}} 分</text></view>
++        <view wx:if="{{item.rank && !item.wins && !item.losses && !item.points}}" class="sub-text">本站没有已确认实战，保留名次，赛季分为 0。</view>
+         <view class="sub-text">{{item.wins}} 胜 {{item.losses}} 负<text wx:if="{{item.deltaText}}"> · 水平分 {{item.deltaText}}</text></view>
+       </view>
+     </view>
+diff --git a/wechat/pages/events/index.js b/wechat/pages/events/index.js
+index 2c8a202..747edda 100644
+--- a/wechat/pages/events/index.js
++++ b/wechat/pages/events/index.js
+@@ -583,8 +583,10 @@ Page({
+         const started = live || Date.parse(ev.starts_at) <= now;
+         const closed = Boolean(ev.cancelled_at || ev.ended_at || ev.draw_phase==='playing' || (!live && Date.parse(ev.deadline) <= now));
+         const held=Number(ev.held || 0);
+-        const full = Number(ev.enrolled)+held >= ev.capacity;
++        const pendingConsent=me && me.privacyReady===false;
+         const standby=Boolean(ev.offer_minutes && !ev.opened_at && !ev.ended_at && !ev.cancelled_at && ev.draw_phase!=='playing');
++        const reserved=held+(standby?Number(ev.waiting||0):0);
++        const full=Number(ev.enrolled)+reserved>=ev.capacity;
+         const waitingMine=Boolean(standby && ev.on_waitlist);
+         const pairingCount=Number(ev.pairing_count);
+         const completed=Number(ev.completed_count);
+@@ -603,7 +605,7 @@ Page({
+         const restricted=Boolean(me && Number(ev.scope_allowed)===0);
+         const needWaiver = !ev.tierMeta || ev.tierMeta.requireWaiver !== false;
+         const unit = ev.team_mode ? '队' : '人';
+-        const remaining = ev.capacity - ev.enrolled-held;
++        const remaining = Math.max(0,ev.capacity - ev.enrolled-reserved);
+
+         let action = '';
+         if ((ev.team_mode || (ev.format==='team' && closed)) && !ev.cancelled_at) action='team';
+@@ -614,6 +616,7 @@ Page({
+             else if (!ev.checked_in) action = 'check-in';
+             else if (!active.some(m=>m.mine)) action = 'pause';
+           }
++          else if (pendingConsent) action='';
+           else if (waitingMine && !ev.host_closed) action=ev.offer_until?'accept-seat':'';
+           else if (!ev.host_closed && (!full || standby)) {
+             if (me && me.review_status !== 'approved') action = 'reviewStatus';
+@@ -653,6 +656,12 @@ Page({
+         } else if (restricted) {
+           statusText = ev.scope==='members'?'仅限会员':'仅限受邀';
+           tagClass = '';
++        } else if (pendingConsent) {
++          statusText = '待隐私或监护人授权';
++          tagClass = 'amber';
++        } else if (ev.eligible===false) {
++          statusText = '不符合组别';
++          tagClass = '';
+         } else if (full) {
+           statusText = standby?'可候补':'名额已满';
+           tagClass = 'amber';
+@@ -675,7 +684,7 @@ Page({
+           canOpen: canChange && !ev.host_closed && !ev.draw_phase && !ev.wait_confirm && ev.ready_count !== undefined && ev.format === 'singles' && !pairingCount && !ev.qp_awarded_count,
+           canChange,
+           canDraw:Boolean(ev.format==='singles' && !ev.cancelled_at && !ev.opened_at && (ev.draw_phase || (!ev.ended_at && !pairingCount))),
+-          canWithdraw:ev.draw_phase!=='playing' && !ev.cancelled_at && !ev.ended_at && ev.format==='singles' && ev.joined && ev.changed_at && !live && !started && !nonvoid,
++          canWithdraw:ev.draw_phase!=='playing' && !ev.cancelled_at && !ev.ended_at && ev.format==='singles' && ev.joined && (ev.change_exit || ev.confirm_until) && !live && !started && !nonvoid,
+           confirmWhen:ev.confirm_until?stamp(ev.confirm_until):'',
+           progress:Math.min(100,Math.round((Number(ev.enrolled)+held)*100/ev.capacity)),
+           waitingMine, offerWhen:ev.offer_until?stamp(ev.offer_until):'',
+@@ -936,7 +945,7 @@ Page({
+             {...field('reason','变更说明（将通知参赛者）'),max:160},
+           ];
+           summary=event.format==='team' ? ['已有队伍的团体赛请保留原安排，或取消后重新发布。'] :
+-            ['跨日、开赛时间变动超过两小时、换场地或涨价时，原球员需重新确认，超时释放名额。',
++            ['每次对比上次公布的安排。跨日、开赛时间变动超过两小时、换城市或场地、涨价时，原球员需重新确认，超时释放名额。确认后仍可在开赛前无责退出。',
+               event.closed?'改期后报名仍关闭。原球员最晚在开赛前确认。待确认人数为 0 且有空位时，请回赛事卡片点「重开报名」。':'确认时长最晚到新报名截止时间。'];
+         } else if (action==='cancel-event') {
+           fields=[{...field('reason','取消原因（将通知参赛者）'),max:160}];
+@@ -946,7 +955,7 @@ Page({
+           const scopeText=event.scope==='invited'?'仅限受邀球友报名':event.scope==='members'?'仅限会员报名':event.scope==='public'?'公开报名':'沿用原报名范围';
+           summary=['保留已确认名额，'+scopeText+'。',event.waiting?'原有 '+event.waiting+' 人仍在候补，重开后按原排队顺序优先通知。':'暂无排队候补，仅开放空余名额。'];
+         } else if (action==='decline') summary=['退出后将立即释放名额。已缴费请联系主办方线下核对退费。'];
+-        else if (action==='reconfirm') summary=[event.change_reason,'我已核对新安排，确认继续参赛。'];
++        else if (action==='reconfirm') summary=[event.change_reason,'我已核对新安排，确认继续参赛。实际开赛前仍可无责退出。'];
+         else summary=['本场将移入往期，保留成绩，无法再排赛。'];
+       } else if (action === 'open-live' || action === 'tables') {
+         path = 'events/' + id + '/' + action;
+diff --git a/wechat/pages/manage/index.wxml b/wechat/pages/manage/index.wxml
+index 0129f88..061212b 100644
+--- a/wechat/pages/manage/index.wxml
++++ b/wechat/pages/manage/index.wxml
+@@ -70,7 +70,8 @@
+       <view wx:if="{{item.comparison}}">{{item.comparison}}</view><view>{{item.detail}}</view>
+       <view wx:if="{{item.payload.drawImpact}}" class="error">{{item.payload.drawImpact}}</view>
+       <view wx:if="{{item.payload.awardImpact}}" class="error">{{item.payload.awardImpact}}</view>
+-      <view wx:if="{{item.reply}}" class="sub-text">处理意见　{{item.reply}}</view>
++      <view wx:if="{{item.payload.firstReply}}" class="sub-text">初审意见　{{item.payload.firstReply}}</view>
++      <view wx:if="{{item.reply}}" class="sub-text">{{item.kind==='appeal'?(item.status==='closed'?'终审意见':'初审意见'):'处理意见'}}　{{item.reply}}</view>
+       <view class="ops">
+         <button wx:if="{{item.hasProof}}" class="plain sm" data-index="{{index}}" bindtap="evidence">查看材料</button>
+         <button wx:if="{{item.event_id}}" class="plain sm" data-id="{{item.event_id}}" bindtap="visit">查看赛事</button>
+diff --git a/wechat/pages/profile/index.js b/wechat/pages/profile/index.js
+index 9dc56e2..af18e76 100644
+--- a/wechat/pages/profile/index.js
++++ b/wechat/pages/profile/index.js
+@@ -434,7 +434,9 @@ Page({
+         rejected: { short: '需修改', cls: 'red', actionText: '资料被退回 · 去修改 ›', needAction: true },
+         incomplete: { short: '待完善', cls: 'amber', actionText: '去补填实名与手机号 ›', needAction: true },
+       };
+-      const st = statusMap[meRaw.review_status] || statusMap.incomplete;
++      const st = meRaw.privacyReady===false && meRaw.review_status==='approved'
++        ? { short:'待授权', cls:'amber', actionText:'已登记，需先完成隐私或监护人授权', needAction:false }
++        : statusMap[meRaw.review_status] || statusMap.incomplete;
+       const avatarChar = String(meRaw.nickname || '球').trim().slice(0, 1);
+
+       const me = {
+diff --git a/wechat/pages/rankings/index.js b/wechat/pages/rankings/index.js
+index fda02e3..a9dd2a9 100644
+--- a/wechat/pages/rankings/index.js
++++ b/wechat/pages/rankings/index.js
+@@ -74,12 +74,15 @@ Page({
+   selectRegion(e){this.saveScope(e.currentTarget.dataset.key||'district',e.detail.value,true);},
+   selectSeason(e){this.season=this.data.seasons[Number(e.detail.value)].code;this.load();},
+   search(e){
+-    this.setData({keyword:e.detail.value});
++    // Invalidate the previous result even during the debounce window.
++    this.revision=(this.revision||0)+1;
++    this.boards=null;
++    this.setData({keyword:e.detail.value,list:[],count:0,loading:true,loaded:false,ownSummary:null,loadError:''});
+     clearTimeout(this.searchTimer);
+     this.searchTimer=setTimeout(()=>this.load(),300);
+   },
+   clearSearch(){clearTimeout(this.searchTimer);this.setData({keyword:''});this.load();},
+-  more(){if(!this.data.loading&&this.data.list.length<this.data.count) this.load(true);},
++  more(){if(this.boards&&!this.data.loading&&this.data.list.length<this.data.count) this.load(true);},
+   async load(append=false){
+     if(!this.me)return;
+     clearTimeout(this.searchTimer);
+diff --git a/wechat/pages/team/index.js b/wechat/pages/team/index.js
+index 056b5d5..2c65a7c 100644
+--- a/wechat/pages/team/index.js
++++ b/wechat/pages/team/index.js
+@@ -119,11 +119,17 @@ Page({
+     }
+     if (action==='remove') content += '\n将移出 ' + person(item.members.concat(item.pending).find(p=>p.player_id===player));
+     if (action==='withdraw' || action==='pass') content += '\n将撤销全队报名及邀请，释放队伍名额。';
++    const confirmUnplayed=action==='finish' ? (this.data.unplayed||[]) : undefined;
++    if(confirmUnplayed?.length){
++      const labels=confirmUnplayed.map(id=>this.data.teams.find(t=>t.id===id)?.label);
++      if(labels.some(name=>!name))return warn('队伍有变，请刷新后重新核对');
++      content+='\n以下 '+labels.length+' 支已报名队伍未出场，确认不再安排对抗？\n'+labels.join('、');
++    }
+     if (action==='finish') content += '\n请先核对所有对抗已完成。结束后无法继续排阵或录分。';
+     wx.showModal({
+-      title:actionText[action], content, confirmText:action==='accept' ? '同意加入' : '确认',
++      title:actionText[action], content, confirmText:action==='accept' ? '同意加入' : confirmUnplayed?.length?'确认结赛':'确认',
+       success:res=>{
+-        if (res.confirm) this.submit(this.path + '/' + action,{squad,player:action==='remove'?player:undefined,
++        if (res.confirm) this.submit(this.path + '/' + action,{squad,confirmUnplayed,player:action==='remove'?player:undefined,
+           waiver_agreed:action==='accept' && this.data.requireWaiver});
+       },
+     });

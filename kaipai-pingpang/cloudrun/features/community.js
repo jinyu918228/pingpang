@@ -3,6 +3,16 @@ import {publicName,playerCity,eligibleAdult,hasPlatformRole} from './public.js';
 import {lockPhoneSlot} from './identity.js';
 import {caseText,evidenceExpired,noticeDetail} from './retention.js';
 import {removeFromWaitlists} from './event.js';
+// Resolve pending requests at the same time as a membership ends.
+export async function retireCandidates(db,player,club=null){
+  const [pending]=await db.execute(`SELECT id,author FROM casework WHERE kind IN ('handover','nominate')
+    AND status='pending' AND payload->>'$.target'=? AND (? IS NULL OR object_id=?) FOR UPDATE`,[String(player),club,club]);
+  for(const item of pending){
+    const reason='候选人已不在本馆，请重新指定';
+    await db.execute("UPDATE casework SET status='rejected',reply=?,handled_at=NOW(3) WHERE id=?",[reason,item.id]);
+    await db.execute('INSERT INTO notices(player_id,title,detail) VALUES (?,?,?)',[item.author,'管理申请已退回',reason]);
+  }
+}
 const fields=(d,clean)=>['province','city','district'].map((k,i)=>clean(d[i],['省份','城市','区县'][i],30));
 
 // Use the player's stable number for the final action. Search results contain
@@ -150,6 +160,7 @@ export async function communityApi(ctx) {
           if(await row(db,`SELECT 1 FROM events e LEFT JOIN event_control ec ON ec.event_id=e.id
             LEFT JOIN live_sessions l ON l.event_id=e.id WHERE e.club_id=? AND ec.cancelled_at IS NULL
             AND COALESCE(ec.ended_at,l.ended_at) IS NULL AND (e.starts_at>=NOW(3) OR l.opened_at IS NOT NULL
+            OR EXISTS(SELECT 1 FROM registrations r WHERE r.event_id=e.id)
             OR EXISTS(SELECT 1 FROM matches m WHERE m.event_id=e.id AND m.status IN ('scheduled','reported'))) LIMIT 1 FOR UPDATE`,[clubId])) fail(409,'请先处理未结束的赛事');
           if(w.kind==='close') await db.execute('INSERT INTO club_closures(club_id,reason) VALUES (?,?)',[clubId,w.detail.slice(0,300)]);
           if(w.kind==='move'){
@@ -199,7 +210,8 @@ export async function communityApi(ctx) {
           await transferOwner(db,club,target);
         } else {
           if(!await row(db,"SELECT 1 FROM club_admins a JOIN players p ON p.id=a.player_id WHERE a.club_id=? AND a.player_id=? AND p.review_status='approved' FOR SHARE",[clubId,w.author])) fail(409,'提名人当前无管理权限');
-          await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)',[clubId,target,me.id]);
+          if(!await row(db,'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=? FOR UPDATE',[clubId,target]))
+            await db.execute('INSERT INTO club_admins(club_id,player_id,granted_by) VALUES (?,?,?)',[clubId,target,me.id]);
         }
         await db.execute("UPDATE players SET role='club_admin' WHERE id=? AND role='player' AND admin=0",[target]);
         await tell(target,'俱乐部权限更新',club.name);
@@ -256,6 +268,7 @@ export async function communityApi(ctx) {
       }
       if(action==='leave') {
         await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,me.id]);
+        await retireCandidates(db,me.id,id);
         await removeFromWaitlists(db,me.id,id);
       }
       await record(id,{previous:player.club_id});return {ok:true};
@@ -285,6 +298,7 @@ export async function communityApi(ctx) {
       }
       const [deleted]=await db.execute('DELETE FROM club_members WHERE club_id=? AND player_id=?',[id,target]);
       if(!deleted.affectedRows) fail(409,'该球员已不在本馆');
+      await retireCandidates(db,target,id);
       await removeFromWaitlists(db,target,id);
       await tell(target,'会员关系已解除',club.name+' · '+clean(data.reason,'清退说明',200));
     } else if(action==='edit') {
@@ -305,6 +319,8 @@ export async function communityApi(ctx) {
     } else if(['handover','nominate','takeover'].includes(action)) {
       const target=playerNo(data.number,fail);
       if(!await row(db,"SELECT 1 FROM club_members m JOIN players p ON p.id=m.player_id WHERE m.club_id=? AND m.player_id=? AND p.review_status='approved' FOR SHARE",[id,target])||target===club.owner_id||target===me.id) fail(409,'请指定其他已登记会员');
+      if(action==='nominate' && await row(db,'SELECT 1 FROM club_admins WHERE club_id=? AND player_id=? FOR SHARE',[id,target]))
+        fail(409,'该成员已是管理员');
       if(action==='takeover'){
         if(!admin) fail(403,'仅平台核实后可接管');
         clean(data.reason,'核实说明',300);
@@ -316,6 +332,12 @@ export async function communityApi(ctx) {
         await tell(target,'已接管俱乐部',club.name);
       } else {
         if(action==='handover' && me.id!==club.owner_id) fail(403,'仅现任负责人可以发起交接');
+        // Old versions could leave an invitation pending after its target left.
+        const stale=await row(db,`SELECT w.payload->>'$.target' former FROM casework w
+          WHERE w.kind=? AND w.object_id=? AND w.status='pending'
+          AND NOT EXISTS(SELECT 1 FROM club_members m WHERE m.club_id=w.object_id
+            AND m.player_id=w.payload->>'$.target') LIMIT 1 FOR UPDATE`,[action,id]);
+        if(stale?.former)await retireCandidates(db,stale.former,id);
         await tell(action==='handover'?target:club.owner_id||target,'俱乐部管理申请',club.name+' · 请在我的查看');
         return submit(action,id,data.detail,{target});
       }

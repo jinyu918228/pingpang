@@ -46,7 +46,7 @@ test(
         removeStorageSync: (k) => storage.delete(k),
         pageScrollTo() {},
         showToast: ({ title }) => alerts.push(title),
-        showModal: ({ success }) => success({ confirm: true, content: wx.content }),
+        showModal: ({ success }) => success?.({ confirm: true, content: wx.content }),
         cloud: {
           async callContainer({ path, method, header, data }) {
             assert.ok(path.startsWith('/api/'));
@@ -657,6 +657,166 @@ test(
         1,
       );
       assert.ok((await p.api('community/inbox')).cases.some((w) => w.detail === detail));
+    });
+    await t.test('单局加赛伤退需独立复核且不伪造比分',async()=>{
+      const players=await group(3),id=await event({dual:true}),route='draw/'+id;
+      let view=await draw(id,players);
+      for (let i=0;i<3;i++){
+        const g=view.games[0],k=players.findIndex(p=>p.id===g.a);
+        await play(g.id,players[(k+1)%3].id===g.b ? win:lose);
+        const v=await owner.api(route);
+        await owner.api(route+'/advance',{rev:v.rev});
+        view=await owner.api(route);
+      }
+      assert.equal(view.stage,'tie');
+      const report={table:1,playerId:view.games[0].a,reason:'伤退',partial:[[4,6]]};
+      const judge=async (actor,data)=>actor.api(route+'/judge',{rev:(await owner.api(route)).rev,...data});
+      await assert.rejects(judge(owner,{...report,partial:[[11,7]]}));
+      await judge(owner,report);
+      await assert.rejects(judge(owner,report),/另一位/);
+      await assert.rejects(judge(other,{table:1,score:[11,9]}),/弃权/);
+      await judge(other,{table:1,returnReport:true});
+      await judge(owner,report);
+      await judge(other,report);
+      const done=await owner.api(route);
+      assert.equal(done.games[0].win,view.games[0].b);
+      assert.deepEqual(done.games[0].games,[]);
+      assert.equal(done.action,'wave');
+      const publicView=await players[0].api(route);
+      assert.equal(publicView.games[0].reason,undefined);
+    });
+    await t.test('收起未保存的赛制恢复原配置',async()=>{
+      const players=await group(8),id=await event({capacity:8});
+      await register(id,players);
+      await query("INSERT INTO draw_events(event_id,phase,config,seed) VALUES (?,'open',?,'0123456789abcdef0123456789abcdef')",[id,JSON.stringify(settings({mode:'league',tables:4},8))]);
+      for (const p of players) await owner.api('draw/'+id+'/check-in',{playerId:p.id});
+      const screen=owner.openDraw();screen.onLoad({eventId:id});await screen.refresh();
+      assert.ok(screen.data.page.canEdit);screen.toggleSettings();
+      screen.input({currentTarget:{dataset:{key:'tables'}},detail:{value:'1'}});
+      screen.toggleSettings();
+      assert.equal(String(screen.data.fields.find(f=>f.key==='tables').display),'4');
+      await screen.preview();
+      assert.equal(screen.data.preview.config.tables,4);
+      await screen.send('start',{rev:screen.data.preview.rev});
+      assert.equal(screen.data.page.games.length,4,screen.data.error);
+    });
+    await t.test('同人数换人后必须刷新再预览锁定',async()=>{
+      const [a,b,c]=await group(3),id=await event({future:true,capacity:2}),route='draw/'+id;
+      const attend=async p=>{
+        await p.api('events/'+id+'/join',{waiver_agreed:true});
+        await other.api(route+'/check-in',{playerId:p.id});
+      };
+      await query("INSERT INTO draw_events(event_id,phase,config,seed) VALUES (?,'open',?,'0123456789abcdef0123456789abcdef')",[id,JSON.stringify(settings({mode:'league',tables:1},2))]);
+      await attend(a);await attend(b);
+      const screen=owner.openDraw();screen.onLoad({eventId:id});await screen.refresh();
+      assert.equal(screen.data.page.roster.length,2);
+      await b.api('events/'+id+'/leave',{});
+      await attend(c);
+      await query("UPDATE events SET deadline=DATE_SUB(NOW(3),INTERVAL 1 SECOND) WHERE id=?",[id]);
+      await screen.preview();
+      assert.equal(screen.data.preview,null);
+      assert.match(screen.data.error,/刷新/);
+      await screen.refresh();
+      await screen.preview();
+      assert.ok(screen.data.preview,screen.data.error);
+      assert.ok(screen.data.preview.fixtures.every(f=>!f.pair.includes('undefined')));
+      await screen.send('start',{rev:screen.data.preview.rev});
+      const game=screen.data.page.games[0];
+      assert.ok([game.a,game.b].includes(c.id));
+    });
+    await t.test('接任会员注销后可改交另一人', async()=>{
+      const lead=await person(), c=await club('交接模拟馆',lead);
+      const [a,b]=await group(2,{club:c});
+      const give=p=>lead.api('community/handover',{club_id:c,number:numberOf(p.id),detail:'办理交接'});
+      const req=await give(a);
+      await a.api('privacy/close',{confirm:true});
+      assert.equal((await one('SELECT status FROM casework WHERE id=?',[req.id])).status,'rejected');
+      const stale=await add("INSERT INTO casework(author,kind,object_id,detail,payload) VALUES (?,'handover',?,'历史交接',?)",
+        [lead.id,c,JSON.stringify({target:a.id})]);
+      await give(b);
+      assert.equal((await one('SELECT status FROM casework WHERE id=?',[stale])).status,'rejected');
+    });
+    await t.test('过时未排赛仍有人报名时不得停业', async()=>{
+      const lead=await person(), c=await club('待办模拟馆',lead);
+      const p=await person(), id=await event({c});
+      await register(id,[p]);
+      const req=await lead.api('community/close',{club_id:c,detail:'停止营业'});
+      await assert.rejects(owner.api('community/approve',{id:req.id,reply:'确认停业'}),/未结束/);
+      assert.ok(!await one('SELECT 1 FROM club_closures WHERE club_id=?',[c]));
+      await assert.rejects(p.api('privacy/close',{confirm:true}),/未结束赛事/);
+    });
+    await t.test('馆主直接授权时同步办结提名',async()=>{
+      const lead=await person(), c=await club('授权模拟馆',lead);
+      const [a,b]=await group(2,{club:c});
+      const grant=p=>lead.api('clubs/'+c+'/admins/'+p.id+'/grant',{});
+      await grant(a);
+      const req=await a.api('community/nominate',{club_id:c,number:numberOf(b.id),detail:'提名管理员'});
+      await grant(b);
+      assert.equal((await one('SELECT status FROM casework WHERE id=?',[req.id])).status,'approved');
+      await assert.rejects(a.api('community/nominate',{club_id:c,number:numberOf(b.id),detail:'重复提名'}),/已是管理员/);
+      assert.equal((await one('SELECT COUNT(*) n FROM club_admins WHERE club_id=? AND player_id=?',[c,b.id])).n,1);
+    });
+    await t.test('更名后批准入会，通知显示新名称',async()=>{
+      const lead=await person(), c=await club('改名前的球馆',lead), p=await person();
+      const join=await p.api('me/club',{club_id:c});
+      const move=await moderated(lead,'community/move',{club_id:c,name:'改名后的球馆',address:'新址',province:'江苏省',city:'徐州市',district:'新城区',detail:'更名'});
+      await owner.api('community/approve',{id:move.id,reply:'批准更名'});
+      await lead.api('club-requests/'+join.id+'/approve',{});
+      assert.equal((await one('SELECT name FROM clubs c JOIN club_members m ON c.id=m.club_id WHERE c.id=? AND m.player_id=?',[c,p.id])).name,'改名后的球馆');
+      assert.ok(await one("SELECT 1 FROM notices WHERE player_id=? AND title='改名后的球馆' AND detail LIKE '已通过%'",[p.id]));
+    });
+    await t.test('占位过期时提示候补，旧页面报名冲突也推进队列', async()=>{
+      const c=await club('递补模拟馆'),id=await event({c,capacity:2,future:true});
+      const [a,b,p,q,r]=await group(5,{club:c});
+      await query('INSERT INTO event_wait_rules(event_id,offer_minutes) VALUES (?,120)',[id]);
+      const join=x=>x.api('events/'+id+'/join',{waiver_agreed:true});
+      await join(a); await join(b);
+      for(const x of [p,q])await x.api('events/'+id+'/waitlist',{});
+      await a.api('events/'+id+'/leave',{});
+      await query('UPDATE event_waitlist SET offer_until=NOW(3)-INTERVAL 1 SECOND WHERE event_id=? AND player_id=?',[id,p.id]);
+      const view=r.openEvents();view.onLoad();await view.refresh();
+      const card=view.data.events.find(e=>e.id===id);
+      assert.equal(card?.action,'waitlist',view.data.loadError);
+      await assert.rejects(join(r),/候补确认/);
+      assert.ok((await one('SELECT offer_until FROM event_waitlist WHERE event_id=? AND player_id=?',[id,q.id])).offer_until);
+    });
+
+    await t.test('团体结赛须逐一核对尚未出场的确认队伍',async()=>{
+      const {id,b,schedule}=await duel(0,true);
+      const c=await club('未出场队测试馆');
+      const third=await squad(id,c,await group(3,{club:c}));
+      await query('UPDATE events SET starts_at=NOW(3)-INTERVAL 1 HOUR,deadline=NOW(3)-INTERVAL 2 HOUR WHERE id=?',[id]);
+      await schedule();
+      const route='team/'+id;
+      const rows=await query('SELECT id FROM matches WHERE event_id=? ORDER BY rubber_no',[id]);
+      for(let i=0;i<2;i++)await owner.api(route+'/judge',{matchId:rows[i].id,expected:0,player:b[i].id,kind:'absent',reason:'赛前弃权'});
+      const view=await owner.api(route);
+      assert.deepEqual(view.unplayed,[third.squad]);
+      await assert.rejects(owner.api(route+'/finish',{}),/未出场/);
+      await assert.rejects(owner.api(route+'/finish',{confirmUnplayed:[-1]}),/未出场/);
+      await owner.api(route+'/finish',{confirmUnplayed:view.unplayed});
+      assert.ok((await one('SELECT ended_at FROM event_control WHERE event_id=?',[id])).ended_at);
+    });
+    await t.test('重大变更前报名者确认后仍能退出，后来加入或重新报名不继承此权利',async()=>{
+      const id=await event({future:true}), route='event/'+id;
+      const [p,q,r]=await group(3);
+      const join=x=>x.api('events/'+id+'/join',{waiver_agreed:true});
+      await join(p);await join(r);
+      const data=await one('SELECT starts_at,deadline,city,capacity,fee_yuan FROM events WHERE id=?',[id]);
+      const res=await moderated(owner,route+'/change',{...data,city:'徐州市',venue:'新场地',reason:'更换场地',revision:0});
+      assert.equal(res.major,true);
+      await p.api(route+'/confirm',{revision:1});
+      await r.api(route+'/confirm',{revision:1});
+      await q.api('events/'+id+'/join',{revision:1,waiver_agreed:true});
+      await r.api('events/'+id+'/leave',{revision:1});
+      await r.api('events/'+id+'/join',{revision:1,waiver_agreed:true});
+      await query('UPDATE events SET deadline=NOW(3)-INTERVAL 1 SECOND WHERE id=?',[id]);
+      await assert.rejects(q.api(route+'/leave',{revision:1}),/不适用/);
+      await assert.rejects(r.api(route+'/leave',{revision:1}),/不适用/);
+      await assert.rejects(owner.api('events/'+id+'/pair',{a:p.id,b:q.id}),/仍可退出/);
+      await p.api(route+'/leave',{revision:1});
+      assert.equal((await one('SELECT COUNT(*) n FROM registrations WHERE event_id=?',[id])).n,2);
+      assert.equal((await one('SELECT COUNT(*) n FROM event_change_exits WHERE event_id=?',[id])).n,0);
     });
   },
 );

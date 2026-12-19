@@ -434,7 +434,9 @@ Page({
         rejected: { short: '需修改', cls: 'red', actionText: '资料被退回 · 去修改 ›', needAction: true },
         incomplete: { short: '待完善', cls: 'amber', actionText: '去补填实名与手机号 ›', needAction: true },
       };
-      const st = statusMap[meRaw.review_status] || statusMap.incomplete;
+      const st = meRaw.privacyReady===false && meRaw.review_status==='approved'
+        ? { short:'待授权', cls:'amber', actionText:'已登记，需先完成隐私或监护人授权', needAction:false }
+        : statusMap[meRaw.review_status] || statusMap.incomplete;
       const avatarChar = String(meRaw.nickname || '球').trim().slice(0, 1);
 
       const me = {

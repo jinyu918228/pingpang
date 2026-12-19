@@ -39,7 +39,7 @@ test('首条连接 10 秒未收到握手，服务不重启也能建库并接收�
   assert.match(log,/ETIMEDOUT/);
   assert.equal((log.match(/数据库初连失败/g)||[]).length,1);
   assert.equal((log.match(/已启动/g)||[]).length,1);
-  assert.equal((await db.query("SHOW FULL TABLES WHERE Table_type='BASE TABLE'"))[0].length,58);
+  assert.equal((await db.query("SHOW FULL TABLES WHERE Table_type='BASE TABLE'"))[0].length,59);
   const response=await fetch('http://'+host+':'+apiPort+'/api/official/4',{
     headers:{'X-WX-APPID':appId},signal:AbortSignal.timeout(3000)});
   assert.ok([401,403].includes(response.status),'未登录仍须拦截');

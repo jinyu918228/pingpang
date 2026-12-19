@@ -372,7 +372,7 @@ async function rosterView(db,event,squads,ctx,clubs,manager,now) {
     FROM team_matches tm JOIN team_duels d ON tm.id=d.team_match_id
     JOIN team_squads a ON a.id=d.squad_a_id JOIN team_squads b ON b.id=d.squad_b_id
     WHERE tm.event_id=? ORDER BY tm.id`, [event.id]);
-  return {event,teams,duels,clubs,manager,open,meId:id || null,rulings:await readRulings(db,event,id,manager),
+  return {event,teams,duels,clubs,manager,unplayed:manager?unplayed(squads,duels):[],open,meId:id || null,rulings:await readRulings(db,event,id,manager),
     closed:now>=event.deadline, occupied:squads.filter(occupied).length,
     requireWaiver:Boolean(eventTiers[event.tier]?.requireWaiver)};
 }
@@ -433,9 +433,23 @@ async function legacyTeam(db,id,ctx,action) {
     meId:ctx.me?.id || null,closed,occupied:participants.length,rulings:await readRulings(db,event,ctx.me?.id,manager)};
 }
 
-async function finish(db,event,squads,legacy=false) {
+function unplayed(squads,duels){
+  const played=new Set(duels.flatMap(d=>[d.squad_a_id,d.squad_b_id]));
+  return squads.filter(s=>s.state==='confirmed'&&!played.has(s.id)).map(s=>s.id).sort((a,b)=>a-b);
+}
+
+async function finish(db,event,squads,legacy=false,ctx=null) {
   const duels = await result(db,'SELECT * FROM team_matches WHERE event_id=? FOR UPDATE',[event.id]);
   demand(duels.length && duels.every(d=>d.status==='confirmed'),'请先完成所有团体对抗');
+  if(!legacy){
+    const entries=await result(db,`SELECT d.squad_a_id,d.squad_b_id FROM team_duels d
+      JOIN team_matches m ON m.id=d.team_match_id WHERE m.event_id=? FOR UPDATE`,[event.id]);
+    const missing=unplayed(squads,entries);
+    const confirmed=ctx.data.confirmUnplayed??[];
+    demand(Array.isArray(confirmed)&&JSON.stringify(confirmed)===JSON.stringify(missing),'请刷新并核对未出场队伍，明确确认后再结赛');
+    if(missing.length)await db.execute("INSERT INTO operations(actor,action,target,detail) VALUES (?,'finish-unplayed',?,?)",
+      [ctx.me.id,event.id,JSON.stringify({squads:missing})]);
+  }
   if (legacy) {
     await db.execute(`UPDATE matches SET status='void',dispute='team-majority'
       WHERE event_id=? AND team_match_id IS NOT NULL AND status='scheduled'`,[event.id]);
@@ -517,7 +531,7 @@ export async function teamApi(ctx) {
       demand(now>=event.deadline,'报名截止后才能安排对阵和结赛');
       if (isRuling(action)) return judgeRubber(db,event,ctx,action);
       demand(action==='finish' || !event.resumed,'补赛期间仅可完成原定盘次');
-      return action==='schedule' ? schedule(db,event,squads,data,me.id) : finish(db,event,squads);
+      return action==='schedule' ? schedule(db,event,squads,data,me.id) : finish(db,event,squads,false,ctx);
     }
 
     demand(now<event.deadline,'已过报名截止时间，无法变更名单');

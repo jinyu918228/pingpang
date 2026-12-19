@@ -76,7 +76,7 @@ def prepare(stage, target):
                   'poster-cache.patch', 'public-metadata.patch', 'nickname-review.patch',
                   'nickname-hints.patch', 'admin-eligibility.patch', 'admin-client.patch',
                   'waitlist-resume.patch', 'registration-concurrency.patch', 'event-scope.patch',
-                  'score-mode-hint.patch', 'connection-recovery.patch', 'business-flow.patch']:
+                  'score-mode-hint.patch', 'connection-recovery.patch', 'business-flow.patch', 'prelaunch.patch']:
         subprocess.run(['git', 'apply', '--no-index', str(SRC / patch)],
                        cwd=stage, check=True)
     (client / 'assets/share.png').write_bytes((SRC / 'share.png').read_bytes())

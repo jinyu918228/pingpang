@@ -583,8 +583,10 @@ Page({
         const started = live || Date.parse(ev.starts_at) <= now;
         const closed = Boolean(ev.cancelled_at || ev.ended_at || ev.draw_phase==='playing' || (!live && Date.parse(ev.deadline) <= now));
         const held=Number(ev.held || 0);
-        const full = Number(ev.enrolled)+held >= ev.capacity;
+        const pendingConsent=me && me.privacyReady===false;
         const standby=Boolean(ev.offer_minutes && !ev.opened_at && !ev.ended_at && !ev.cancelled_at && ev.draw_phase!=='playing');
+        const reserved=held+(standby?Number(ev.waiting||0):0);
+        const full=Number(ev.enrolled)+reserved>=ev.capacity;
         const waitingMine=Boolean(standby && ev.on_waitlist);
         const pairingCount=Number(ev.pairing_count);
         const completed=Number(ev.completed_count);
@@ -603,7 +605,7 @@ Page({
         const restricted=Boolean(me && Number(ev.scope_allowed)===0);
         const needWaiver = !ev.tierMeta || ev.tierMeta.requireWaiver !== false;
         const unit = ev.team_mode ? '队' : '人';
-        const remaining = ev.capacity - ev.enrolled-held;
+        const remaining = Math.max(0,ev.capacity - ev.enrolled-reserved);
 
         let action = '';
         if ((ev.team_mode || (ev.format==='team' && closed)) && !ev.cancelled_at) action='team';
@@ -614,6 +616,7 @@ Page({
             else if (!ev.checked_in) action = 'check-in';
             else if (!active.some(m=>m.mine)) action = 'pause';
           }
+          else if (pendingConsent) action='';
           else if (waitingMine && !ev.host_closed) action=ev.offer_until?'accept-seat':'';
           else if (!ev.host_closed && (!full || standby)) {
             if (me && me.review_status !== 'approved') action = 'reviewStatus';
@@ -653,6 +656,12 @@ Page({
         } else if (restricted) {
           statusText = ev.scope==='members'?'仅限会员':'仅限受邀';
           tagClass = '';
+        } else if (pendingConsent) {
+          statusText = '待隐私或监护人授权';
+          tagClass = 'amber';
+        } else if (ev.eligible===false) {
+          statusText = '不符合组别';
+          tagClass = '';
         } else if (full) {
           statusText = standby?'可候补':'名额已满';
           tagClass = 'amber';
@@ -675,7 +684,7 @@ Page({
           canOpen: canChange && !ev.host_closed && !ev.draw_phase && !ev.wait_confirm && ev.ready_count !== undefined && ev.format === 'singles' && !pairingCount && !ev.qp_awarded_count,
           canChange,
           canDraw:Boolean(ev.format==='singles' && !ev.cancelled_at && !ev.opened_at && (ev.draw_phase || (!ev.ended_at && !pairingCount))),
-          canWithdraw:ev.draw_phase!=='playing' && !ev.cancelled_at && !ev.ended_at && ev.format==='singles' && ev.joined && ev.changed_at && !live && !started && !nonvoid,
+          canWithdraw:ev.draw_phase!=='playing' && !ev.cancelled_at && !ev.ended_at && ev.format==='singles' && ev.joined && (ev.change_exit || ev.confirm_until) && !live && !started && !nonvoid,
           confirmWhen:ev.confirm_until?stamp(ev.confirm_until):'',
           progress:Math.min(100,Math.round((Number(ev.enrolled)+held)*100/ev.capacity)),
           waitingMine, offerWhen:ev.offer_until?stamp(ev.offer_until):'',
@@ -936,7 +945,7 @@ Page({
             {...field('reason','变更说明（将通知参赛者）'),max:160},
           ];
           summary=event.format==='team' ? ['已有队伍的团体赛请保留原安排，或取消后重新发布。'] :
-            ['跨日、开赛时间变动超过两小时、换场地或涨价时，原球员需重新确认，超时释放名额。',
+            ['每次对比上次公布的安排。跨日、开赛时间变动超过两小时、换城市或场地、涨价时，原球员需重新确认，超时释放名额。确认后仍可在开赛前无责退出。',
               event.closed?'改期后报名仍关闭。原球员最晚在开赛前确认。待确认人数为 0 且有空位时，请回赛事卡片点「重开报名」。':'确认时长最晚到新报名截止时间。'];
         } else if (action==='cancel-event') {
           fields=[{...field('reason','取消原因（将通知参赛者）'),max:160}];
@@ -946,7 +955,7 @@ Page({
           const scopeText=event.scope==='invited'?'仅限受邀球友报名':event.scope==='members'?'仅限会员报名':event.scope==='public'?'公开报名':'沿用原报名范围';
           summary=['保留已确认名额，'+scopeText+'。',event.waiting?'原有 '+event.waiting+' 人仍在候补，重开后按原排队顺序优先通知。':'暂无排队候补，仅开放空余名额。'];
         } else if (action==='decline') summary=['退出后将立即释放名额。已缴费请联系主办方线下核对退费。'];
-        else if (action==='reconfirm') summary=[event.change_reason,'我已核对新安排，确认继续参赛。'];
+        else if (action==='reconfirm') summary=[event.change_reason,'我已核对新安排，确认继续参赛。实际开赛前仍可无责退出。'];
         else summary=['本场将移入往期，保留成绩，无法再排赛。'];
       } else if (action === 'open-live' || action === 'tables') {
         path = 'events/' + id + '/' + action;

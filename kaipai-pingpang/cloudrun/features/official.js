@@ -219,7 +219,7 @@ export async function officialApi(ctx) {
   const admin=isPlatformAdmin(me);
   const clubActor=me.review_status==='approved'?me.id:null;
   if(path==='/api/official/cases' && method==='GET') {
-    const result=await rows(pool,`SELECT w.id,w.kind,w.author,w.object_id,${caseText},w.status,w.created_at,w.handled_at,
+    const result=await rows(pool,`SELECT w.id,w.kind,w.author,w.handler,w.object_id,${caseText},w.status,w.created_at,w.handled_at,
        IF(${evidenceExpired},NULL,JSON_REMOVE(w.payload,'$.proof')) payload,
        (NOT ${evidenceExpired} AND COALESCE(LENGTH(w.payload->>'$.proof'),0)>0) hasProof,
        m.a,m.b,e.club_id,e.id event_id,e.title,${visible('a.id')} a_public,${visible('b.id')} b_public,
@@ -234,11 +234,13 @@ export async function officialApi(ctx) {
        ORDER BY w.id DESC`,[me.id,admin,me.id,me.id,admin,clubActor,clubActor]);
     return result.map(w=>{
       const mine=w.author===me.id;
+      const firstReviewer=w.kind==='appeal' && w.status==='escalated' && w.handler===me.id;
+      delete w.handler;
       // A stable author ID would identify an otherwise anonymous participant.
       if(w.kind==='appeal')delete w.author;
       // Older clients unconditionally render both score arrays, even for erased tickets.
       if(w.kind==='correction' && !w.payload) w.payload={old:[],games:[]};
-      const canAct=!mine && ![w.a,w.b].includes(me.id) &&
+      const canAct=!mine && !firstReviewer && ![w.a,w.b].includes(me.id) &&
         ((w.kind==='appeal' && w.status==='pending') || (admin && (w.status==='escalated'||w.kind==='correction'&&w.status==='pending')));
       for(const side of ['a','b']){
         if(!w[side+'_public']){
@@ -297,7 +299,11 @@ export async function officialApi(ctx) {
       let status;
       if (w.kind==='appeal') {
         if(action!=='answer'||!(w.status==='pending'&&await canOrganizeEvent(db,me,event.club_id,event.id)||w.status==='escalated'&&admin)) fail(403,'不能处理该申诉');
+        if(w.status==='escalated' && w.handler===me.id)fail(403,'初审人不能终审，请交由另一位平台管理员');
         status=w.status==='pending'?'answered':'closed';
+        if(status==='closed' && w.reply) {
+          await db.execute("UPDATE casework SET payload=JSON_SET(COALESCE(payload,JSON_OBJECT()),'$.firstReply',reply) WHERE id=?",[id]);
+        }
       } else {
         if(!admin||w.status!=='pending'||!['approve','reject'].includes(action)) fail(403,'请由另一位平台管理员审核');
         if(action==='approve') {

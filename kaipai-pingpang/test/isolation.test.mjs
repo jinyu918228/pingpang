@@ -76,14 +76,14 @@ test('首次网络连续失败，恢复后再点登录只选一次年龄，版�
     if (offline) throw Error('offline');
   });
   storage.set('clubSession:'+appId+':'+cloudEnv+':kaipai-pp-api','c'.repeat(64));
-  await assert.rejects(api.wechatLogin(),/连接失败/);
-  assert.equal(calls.length,7);
+  await assert.rejects(api.wechatLogin(),/暂时无法连接赛事服务/);
+  assert.equal(calls.length,8);
   assert.deepEqual(prompts,[]);
   offline=false;
   await api.wechatLogin();
   assert.deepEqual(prompts,['age','consent']);
-  assert.deepEqual(calls.map(c=>c.path),[...Array(8).fill(versionPath),'/api/auth/wechat']);
-  for(const c of calls.slice(0,8)){
+  assert.deepEqual(calls.map(c=>c.path),[...Array(9).fill(versionPath),'/api/auth/wechat']);
+  for(const c of calls.slice(0,9)){
     assert.equal(c.method,'GET');
     assert.equal(c.header.Authorization,undefined);
     assert.equal(c.data,undefined);

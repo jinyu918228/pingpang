@@ -181,7 +181,8 @@ async function adjudicate(db,event,draw,results,data,me,control) {
     check(me.id!==pending.by,'请另一位管理员复核或退回重录');
     check(![game.a,game.b].includes(pending.by),'本场参赛者已录入，请退回后由其他管理员重新提交');
   }
-  if (tie) {
+  if (tie && data.playerId==null) {
+    check(!pending?.playerId,'等待复核的是弃权裁定，请核对后重试');
     check(Array.isArray(data.score)&&data.score.length===2,'请填写双方加赛比分',400);
     const [a,b]=data.score;
     check([a,b].every(x=>Number.isSafeInteger(x)&& x>=0 && x<10000) &&
@@ -201,11 +202,11 @@ async function adjudicate(db,event,draw,results,data,me,control) {
     return;
   }
   const id=Number(data.playerId);
-  check(data.matchId===game.match && [game.a,game.b].includes(id),'请核对本人所在的对局');
+  check((tie ? data.score==null : data.matchId===game.match) && [game.a,game.b].includes(id),'请核对本人所在的对局');
   const reason=String(data.reason??'').trim();
   check(reason && reason.length<=150,'请填写缺席或伤退原因（不超过 150 字）',400);
   const partial=data.partial??[];
-  validatePartial(partial.length?'retired':'absent',partial,event.best_of);
+  validatePartial(partial.length?'retired':'absent',partial,tie?1:event.best_of);
   if (pending) {
     check(id===pending.playerId && reason===pending.reason && json(partial)===json(pending.partial),
       '弃权方、原因或中断局分不符，请退回重录');
@@ -213,7 +214,13 @@ async function adjudicate(db,event,draw,results,data,me,control) {
     delete game.reported;
   } else if (control?.double_check) {
     game.reported={playerId:id,reason,partial,by:me.id};
-    await exitStatus(db,m,'disputed');
+    if (!tie) await exitStatus(db,m,'disputed');
+    return;
+  }
+  if(tie){
+    // The ruling affects this playoff only. Do not create a rated match or
+    // include interrupted points in the tied group's score ratios.
+    Object.assign(game,{win:game.a===id?game.b:game.a,games:[],withdrawn_player:id,reason,partial,judge:me.id});
     return;
   }
   if (wave.stage==='group') {
@@ -353,6 +360,7 @@ export async function drawApi(ctx) {
       return {ok:true};
     }
     if (action==='preview') {
+      check(data.rev===undefined||data.rev===rev,'名单、赛制或成绩已变化，请刷新后重新核对');
       check(draw.phase==='open','赛程已生成');
       return {...preview(event,draw,roster,draw.config),rev};
     }
@@ -360,6 +368,8 @@ export async function drawApi(ctx) {
     if (action==='start') {
       check(draw.phase==='open' && event.deadline<=new Date(),'请在报名截止后锁定赛程');
       check(!await row(db,'SELECT 1 FROM event_reconfirm WHERE event_id=? AND confirm_until>NOW(3)',[id]),'仍有报名待确认，请先处理');
+      check(event.starts_at<=new Date() || !await row(db,'SELECT 1 FROM event_change_exits WHERE event_id=? LIMIT 1',[id]),
+        '重大变更前报名的球员仍可退出，请开赛后锁定赛程');
       const people=roster.filter(p=>p.checked);
       check(people.length>=2,'至少两人到场签到后才能排赛');
       const config=settings(draw.config,people.length);

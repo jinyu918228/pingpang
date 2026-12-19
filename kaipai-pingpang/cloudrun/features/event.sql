@@ -18,6 +18,13 @@ CREATE TABLE IF NOT EXISTS event_reconfirm (
   FOREIGN KEY(event_id,player_id) REFERENCES registrations(event_id,player_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS event_change_exits (
+  event_id INT NOT NULL,
+  player_id INT NOT NULL,
+  PRIMARY KEY(event_id,player_id),
+  FOREIGN KEY(event_id,player_id) REFERENCES registrations(event_id,player_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS event_payments (
   event_id INT NOT NULL,
   player_id INT NOT NULL,

@@ -451,14 +451,17 @@ export async function eventApi(ctx) {
     if (Number(data.revision)!==controls.revision) fail(409,'赛事信息已更新，请刷新后重试');
     if (mine) {
       if (e.format!=='singles') fail(409,'请从团体赛管理报名');
-      const member=await row(db,`SELECT q.confirm_until FROM registrations r LEFT JOIN event_reconfirm q
+      const member=await row(db,`SELECT q.confirm_until,EXISTS(SELECT 1 FROM event_change_exits x
+          WHERE x.event_id=r.event_id AND x.player_id=r.player_id) entitled FROM registrations r LEFT JOIN event_reconfirm q
           ON q.event_id=r.event_id AND q.player_id=r.player_id WHERE r.event_id=? AND r.player_id=?`,[id,me.id]);
       if (!member) fail(409,'报名已失效，请刷新');
       if (op==='confirm') {
         if (!member.confirm_until || member.confirm_until<=now) fail(409,'当前无需确认或已过确认期限');
+        // Include pending confirmations issued before this table was introduced.
+        await db.execute('INSERT INTO event_change_exits VALUES (?,?) ON DUPLICATE KEY UPDATE event_id=event_id',[id,me.id]);
         await db.execute('DELETE FROM event_reconfirm WHERE event_id=? AND player_id=?',[id,me.id]);
       } else {
-        if (!controls.changed_at || now>=e.starts_at) fail(409,'当前不适用变更退出');
+        if ((!member.entitled && !member.confirm_until) || now>=e.starts_at) fail(409,'当前不适用变更退出');
         await db.execute('DELETE FROM registrations WHERE event_id=? AND player_id=?',[id,me.id]);
         await advanceWaitlist(db,id);
       }
@@ -519,6 +522,10 @@ export async function eventApi(ctx) {
     await db.execute(`INSERT INTO event_details(event_id,original_start,change_reason,changed_at,revision)
       VALUES(?,?,?,NOW(3),1) ON DUPLICATE KEY UPDATE change_reason=?,changed_at=NOW(3),revision=revision+1`,[id,original,reason,reason]);
     if (major && n>0) {
+      await db.execute(`INSERT INTO event_change_exits(event_id,player_id)
+        SELECT r.event_id,r.player_id FROM registrations r LEFT JOIN event_change_exits x
+          ON x.event_id=r.event_id AND x.player_id=r.player_id
+        WHERE r.event_id=? AND x.event_id IS NULL`,[id]);
       await db.execute('DELETE FROM draw_checkins WHERE event_id=?',[id]);
       await db.execute('DELETE FROM event_roll WHERE event_id=?',[id]);
       await db.execute(`INSERT INTO event_reconfirm(event_id,player_id,confirm_until)
@@ -530,7 +537,7 @@ export async function eventApi(ctx) {
       [(e.title+' · '+display(updated)+' · '+reason+'。请重新核对候补状态，候补不代表已报名。').slice(0,500),id]);
     await advanceWaitlist(db,id);
     await notify(db,id,major?'赛事变更，请重新确认':'赛事安排已更新',
-      e.title+' · '+(major?'请在 '+local(until)+' 前确认，超时释放名额。':'保留原报名。')
+      e.title+' · '+(major?'请在 '+local(until)+' 前确认，超时释放名额。确认后仍可在实际开赛前无责退出。':'保留原报名。')
       +'原安排 '+display(e)+'。新安排 '+display(updated)+'。'+reason);
     await log({reason,from:display(e),to:display(updated),major,until:major?until:null});
     return {ok:true,major,until:major?until:null};

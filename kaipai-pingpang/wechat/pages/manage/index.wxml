@@ -70,7 +70,8 @@
       <view wx:if="{{item.comparison}}">{{item.comparison}}</view><view>{{item.detail}}</view>
       <view wx:if="{{item.payload.drawImpact}}" class="error">{{item.payload.drawImpact}}</view>
       <view wx:if="{{item.payload.awardImpact}}" class="error">{{item.payload.awardImpact}}</view>
-      <view wx:if="{{item.reply}}" class="sub-text">处理意见　{{item.reply}}</view>
+      <view wx:if="{{item.payload.firstReply}}" class="sub-text">初审意见　{{item.payload.firstReply}}</view>
+      <view wx:if="{{item.reply}}" class="sub-text">{{item.kind==='appeal'?(item.status==='closed'?'终审意见':'初审意见'):'处理意见'}}　{{item.reply}}</view>
       <view class="ops">
         <button wx:if="{{item.hasProof}}" class="plain sm" data-index="{{index}}" bindtap="evidence">查看材料</button>
         <button wx:if="{{item.event_id}}" class="plain sm" data-id="{{item.event_id}}" bindtap="visit">查看赛事</button>

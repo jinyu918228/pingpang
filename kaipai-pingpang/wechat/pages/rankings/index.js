@@ -74,12 +74,15 @@ Page({
   selectRegion(e){this.saveScope(e.currentTarget.dataset.key||'district',e.detail.value,true);},
   selectSeason(e){this.season=this.data.seasons[Number(e.detail.value)].code;this.load();},
   search(e){
-    this.setData({keyword:e.detail.value});
+    // Invalidate the previous result even during the debounce window.
+    this.revision=(this.revision||0)+1;
+    this.boards=null;
+    this.setData({keyword:e.detail.value,list:[],count:0,loading:true,loaded:false,ownSummary:null,loadError:''});
     clearTimeout(this.searchTimer);
     this.searchTimer=setTimeout(()=>this.load(),300);
   },
   clearSearch(){clearTimeout(this.searchTimer);this.setData({keyword:''});this.load();},
-  more(){if(!this.data.loading&&this.data.list.length<this.data.count) this.load(true);},
+  more(){if(this.boards&&!this.data.loading&&this.data.list.length<this.data.count) this.load(true);},
   async load(append=false){
     if(!this.me)return;
     clearTimeout(this.searchTimer);

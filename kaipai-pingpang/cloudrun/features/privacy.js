@@ -1,5 +1,6 @@
 import {checkSample,bindNicknameReview} from './moderation.js';
 import {randomBytes} from 'node:crypto';
+import {retireCandidates} from './community.js';
 import {removeFromWaitlists} from './event.js';
 import {numberOf,policy,acceptedPolicy,validPolicySql,hasPlatformRole} from './public.js';
 
@@ -43,6 +44,7 @@ async function erase(db,id,close,{row,fail}){
     fail(409,'请先退出未结束赛事或移交职责，历史赛事未结请联系隐私邮箱');
   if(await row(db,"SELECT 1 FROM casework WHERE author=? AND status IN ('pending','answered','escalated') LIMIT 1 FOR UPDATE",[id]))
     fail(409,'请先办结申请或申诉，也可直接联系隐私邮箱');
+  await retireCandidates(db,id);
   await removeFromWaitlists(db,id);
   for(const table of ['notices','club_members','club_admins','city_grants','content_checks'])
     await db.execute('DELETE FROM '+table+' WHERE player_id=?',[id]);

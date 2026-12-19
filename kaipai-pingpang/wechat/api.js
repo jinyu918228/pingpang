@@ -44,6 +44,7 @@ let policyCheck, lastReachable;
 // startup shares the longer window. An active session gets one short retry.
 const readDelays = [800, 2200, 4000, 5000, 8000, 12000];
 const quietMs = 5 * 60 * 1000;
+const probeDelays = [...readDelays, 13000];
 const wakeRead = /^(?:privacy\/status|meta|me|(?:official|draw)\/\d+|matches\?eventId=\d+)$/;
 function verifyPolicy() {
   if (!policyCheck) {
@@ -159,32 +160,43 @@ async function request(path, data, renewed=false, afterNotice=false) {
   const retryRead = method === 'GET' && (versionRead || currentEvents || wakeRead.test(path));
   const started = Date.now();
   const cold = lastReachable == null || started-lastReachable >= quietMs;
+  const probing = cold && versionRead;
+  const delays = probing ? probeDelays : readDelays;
+  const windowMs = probing ? 45000 : 32000;
   for (let attempt = 0; ; attempt++) {
     try {
       response = await send(path,method,session,data);
     } catch (err) {
       // Only classify a known signal. Never show raw gateway or SDK messages.
-      response = /\bSERVICE_NOT_READY\b/.test(String(err?.errMsg || err?.message || ''))
+      const sdkStart = /\bSERVICE_NOT_READY\b/.test(String(err?.errMsg || err?.message || ''));
+      response = sdkStart
         ? {statusCode:503, data:{code:'SERVICE_NOT_READY'}} : null;
     }
-    const unavailable = !response?.statusCode || [502,503,504].includes(response.statusCode);
+    // Only this anonymous GET has a constant answer and no business side effects.
+    // Unknown 5xx bodies must not suppress recovery. Explicit refusals still stop.
+    const gateway = probing && [500,502,503,504].includes(response?.statusCode)
+      && !response?.data?.code;
+    if (path==='auth/wechat' && data?.resumePlayer!=null && response?.statusCode===500) {
+      throw connectionError('登录状态暂时无法核对，请重新加载');
+    }
+    const unavailable = gateway || !response?.statusCode || [502,503,504].includes(response.statusCode);
     if (!unavailable) {
       if (response.statusCode >= 200 && response.statusCode < 300) lastReachable = Date.now();
       break;
     }
     const interrupted = response?.statusCode===503 && response?.data?.code==='TEMPORARY_CONNECTION';
     const starting = response?.data?.code==='SERVICE_NOT_READY' || response?.data?.error==='SERVICE_NOT_READY';
-    const transient = interrupted || starting || !response?.data?.error;
-    const remaining = 32000 - (Date.now()-started);
-    if (retryRead && transient && attempt < (cold || starting ? readDelays.length : 1) && remaining > 0) {
-      if (attempt===1) wx.showToast?.({title:'正在连接赛事服务，首次启动可能需要约半分钟',icon:'none',duration:3000});
-      await new Promise(resolve => setTimeout(resolve, Math.min(readDelays[attempt],remaining)));
+    const transient = interrupted || starting || gateway || (!response?.data?.error && !(probing && response?.data?.code));
+    const remaining = windowMs - (Date.now()-started);
+    if (retryRead && transient && attempt < (cold || starting ? delays.length : 1) && remaining > 0) {
+      if (attempt===1) wx.showToast?.({title:'正在连接赛事服务，首次启动可能需要约 45 秒',icon:'none',duration:3000});
+      await new Promise(resolve => setTimeout(resolve, Math.min(delays[attempt],remaining)));
       checkAccount();
       if (revision !== accountRevision || (!versionRead && session !== wx.getStorageSync(sessionKey))) {
         throw Error('登录状态已更新，请重新加载');
       }
       // The OS may suspend a scheduled callback while the app is in the background.
-      if (Date.now()-started < 35000) continue;
+      if (Date.now()-started < windowMs+3000) continue;
     }
     const stage = starting ? '服务启动中' : interrupted ? '服务连接中断' :
       response?.statusCode ? '网关 '+response.statusCode : '未收到响应';
@@ -192,6 +204,7 @@ async function request(path, data, renewed=false, afterNotice=false) {
       throw Object.assign(connectionError('云端连接失败（'+stage+'），提交结果未确认，请先刷新核对，勿重复提交'),{uncertainWrite:true});
     }
     if (starting) throw connectionError('赛事服务仍在启动，请稍后下拉刷新');
+    if (probing && transient) throw connectionError('暂时无法连接赛事服务，未能核对隐私协议，请稍后重新加载');
     if (versionRead && response?.statusCode) throw Error('暂时无法核对隐私协议，请稍后重试');
     const reason = versionRead ? '未能核对隐私协议' : path === 'me' ? '未能读取账号信息' :
       currentEvents ? '未能加载近期赛事' : path.startsWith('official/') ? '未能读取现场分工' :

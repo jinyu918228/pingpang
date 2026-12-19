@@ -34,7 +34,7 @@ function fields(config) {
 
 function showGame(m,names) {
   const pair=names[m.a]+'  对  '+names[m.b];
-  const result=m.games||m.partial||[];
+  const result=m.games?.length?m.games:m.partial||[];
   const score=result.map(g=>g.join(' : ')).join('  ');
   const state=m.private?'交流练习':m.withdrawn_player ? names[m.withdrawn_player]+' 弃权'+(m.reason?' · '+m.reason:'') :
     m.skip ? '退赛免打' : m.win ? '胜者 '+names[m.win] : m.reported || m.status==='reported'?'待核对':'待比赛';
@@ -101,7 +101,11 @@ Page({
       if (this.revision===revision) this.setData({page:null,preview:null,judge:null,loading:false,error:error.message});
     }
   },
-  toggleSettings(){this.setData({editing:!this.data.editing,preview:null});},
+  toggleSettings(){
+    if(this.data.busy)return;
+    const config=this.data.page.config||this.initial||initial;
+    this.setData({editing:!this.data.editing,config,fields:fields(config),preview:null,reason:'',error:''});
+  },
   input(e) {
     const key=e.currentTarget.dataset.key;
     const value=e.detail.value;
@@ -110,8 +114,10 @@ Page({
     if (field.kind==='picker') config[key]=field.choices[Number(value)].code;
     if (config.mode==='knockout' && !['rating','random'].includes(config.bye)) config.bye='random';
     if (config.mode==='group'&&config.bracket==='fixed'&&config.bye!=='fixed') {
+      const previous=this.data.config;
       return wx.showModal({title:'固定交叉将锁定轮空位置',content:'原轮空方式将不再适用。是否同步改用固定轮空位置？',
         success:r=>{
+          if(!this.data.editing||previous!==this.data.config)return;
           const next=r.confirm?{...config,bye:'fixed'}:this.data.config;
           this.setData({config:next,fields:fields(next),preview:null});
         }});
@@ -124,7 +130,7 @@ Page({
   async send(action,payload={}) {
     if (this.data.busy || !this.data.page) return;
     const revision=this.revision;
-    this.setData({busy:true,error:''});
+    this.setData({busy:true,error:'',...(action==='preview'?{preview:null}:{})});
     try {
       const response=await api(this.path+'/'+action,this.data.page.manager?{rev:this.data.page.rev,...payload}:payload);
       if (!this.data.page) return;
@@ -132,6 +138,9 @@ Page({
         if (revision!==this.revision) return;
         const names={};
         this.data.page.roster.forEach(p=>{names[p.id]=p.title;});
+        const ids=[...response.groups.flat(),...response.byes,...response.fixtures.flatMap(m=>[m.a,m.b])];
+        if(response.rev!==this.data.page.rev || ids.some(id=>id!=null&&!names[id]))
+          throw new Error('名单或赛制已变化，请刷新后重新核对');
         const s=response.summary;
         response.end=shortWhen(new Date(this.data.page.event.starts_at).getTime()+s.minutes*60000);
         response.groups=response.groups.map((g,i)=>({title:groupName(i),text:g.map(id=>names[id]).join('、')}));
@@ -190,7 +199,7 @@ Page({
     const playerId=report?.playerId??e.currentTarget.dataset.id;
     const tie=page.stage==='tie';
     const score=report?.score||['',''];
-    this.setData({judge:{title:tie?m.pair:'确认 '+(m.a===playerId?m.an:m.bn)+' 弃权',tie,table:m.table_no,matchId:m.match,
+    this.setData({judge:{title:tie&&!playerId?m.pair:'确认 '+(m.a===playerId?m.an:m.bn)+' 弃权',tie,table:m.table_no,matchId:m.match,
       rev:page.rev,a:score[0],b:score[1],pending:!!report,playerId,reason:report?.reason||'',
       partial:(report?.partial||[]).map(pair=>pair.join(':')).join(' '),
       own:!!report&&report.by===page.meId,conflict:!!report&&[m.a,m.b].includes(report.by)}});
@@ -208,14 +217,14 @@ Page({
     const j=this.data.judge;
     if(!j||j.own||j.conflict)return;
     const payload={rev:j.rev,table:j.table,playerId:j.playerId,matchId:j.matchId};
-    if(j.tie) {
+    if(j.tie&&!j.playerId) {
       if (j.a===''||j.b==='') return wx.showToast({title:'请填写双方比分',icon:'none'});
       payload.score=[Number(j.a),Number(j.b)];
     } else {
       payload.reason=j.reason;
       if(j.partial.trim()) payload.partial=j.partial.trim().split(/[，,、\s]+/).map(x=>x.split(/[:：-]/).map(Number));
     }
-    const message=j.tie?'本次只判断并列名次，不发放水平分。':'循环赛中弃权者退出循环排名，淘汰赛中对手晋级，弃权局不计水平分。';
+    const message=j.tie?(j.playerId?'本局判对方胜，未打完的比分不计入排名。':'')+'本次只判断并列名次，不发放水平分。':'循环赛中弃权者退出循环排名，淘汰赛中对手晋级，弃权局不计水平分。';
     const review=this.data.page.doubleCheck&&!j.pending?'提交后须由另一位未参赛的管理员复核。':'';
     wx.showModal({title:j.title,content:message+review,success:r=>{
       if(r.confirm)this.send('judge',payload);
